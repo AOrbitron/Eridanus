@@ -47,7 +47,7 @@ declarations = [
     },
     {
         "name": "text2img",
-        "description": f"AI文生图工具。根据用户需求生成图片或自拍。如涉及{bot_name}本人自拍或肖像，将 is_about_bot 设为 true。",
+        "description": f"AI文生图工具。根据用户需求生成图片或自拍。如涉及{bot_name}本人自拍或肖像，将 is_about_bot 设为 true。需要绘图时，必须调用此工具",
         "parameters": {
             "type": "object",
             "properties": {
