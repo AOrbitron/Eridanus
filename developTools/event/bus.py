@@ -1,6 +1,7 @@
 import asyncio
 from typing import Callable, Coroutine
 
+from developTools.event.events import is_self_message_event
 from developTools.utils import logger
 
 
@@ -20,6 +21,8 @@ class EventBus:
         return decorator
 
     def emit(self, event, *args, **kwargs) -> bool:
+        if is_self_message_event(event):
+            return False
         print(f"触发事件: {event}")  # 调试信息
         if self.handlers.get(event, None) is None:
             print(f"找不到事件 {event} 的响应器")

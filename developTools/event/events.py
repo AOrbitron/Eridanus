@@ -157,6 +157,33 @@ class GroupMessageEvent(MessageEvent):
     anonymous: Optional[Anonymous] = None
 
 
+def is_self_message_event(event: Any, bot_id: Optional[Union[int, str]] = None) -> bool:
+    """判断群聊/私聊消息事件是否由 Bot 自身发送。"""
+    if not isinstance(event, (GroupMessageEvent, PrivateMessageEvent)):
+        return False
+
+    self_ids = set()
+    event_self_id = getattr(event, "self_id", None)
+    if event_self_id not in (None, "", 0, "0"):
+        self_ids.add(str(event_self_id).strip())
+    if bot_id not in (None, "", 0, "0"):
+        self_ids.add(str(bot_id).strip())
+
+    if not self_ids:
+        return False
+
+    user_id = getattr(event, "user_id", None)
+    if user_id not in (None, "") and str(user_id).strip() in self_ids:
+        return True
+
+    sender = getattr(event, "sender", None)
+    sender_uid = sender.get("user_id") if isinstance(sender, dict) else getattr(sender, "user_id", None)
+    if sender_uid not in (None, "") and str(sender_uid).strip() in self_ids:
+        return True
+
+    return False
+
+
 # Notice Events
 class NoticeEvent(EventBase):
     """通知事件"""
@@ -332,6 +359,7 @@ __all__ = [
     "MessageEvent",
     "PrivateMessageEvent",
     "GroupMessageEvent",
+    "is_self_message_event",
     "NoticeEvent",
     "GroupUploadNoticeEvent",
     "GroupAdminNoticeEvent",

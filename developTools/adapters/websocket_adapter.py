@@ -16,6 +16,7 @@ from collections.abc import Callable, Coroutine
 
 from developTools.event.base import EventBase
 from developTools.event.eventFactory import EventFactory
+from developTools.event.events import is_self_message_event
 from developTools.message.message_chain import MessageChain
 from developTools.message.message_components import MessageComponent, Text, Reply, Node, File
 from developTools.utils.cq_code_handler import parse_message_2processed_message
@@ -115,6 +116,8 @@ class EventBus:
         return info
 
     async def emit(self, event_instance: EventBase) -> None:
+        if is_self_message_event(event_instance):
+            return
         event_type = type(event_instance)
         if handlers := self.handlers.get(event_type):
             if self.enable_monitoring:
@@ -196,8 +199,11 @@ class WebSocketBot:
                         except:
                             pass
                         if event_obj:
-                            # 创建独立任务处理事件，避免阻塞消息处理
-                            asyncio.create_task(self.event_bus.emit(event_obj))
+                            if is_self_message_event(event_obj, bot_id=getattr(self, "id", None)):
+                                self.logger.debug(f"收到 Bot 自身发送的消息事件，已作废并跳过广播: {type(event_obj).__name__}")
+                            else:
+                                # 创建独立任务处理事件，避免阻塞消息处理
+                                asyncio.create_task(self.event_bus.emit(event_obj))
                         else:
                             self.logger.warning("无法匹配事件类型，跳过处理。")
                     else:

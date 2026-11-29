@@ -4,6 +4,7 @@ from typing import Union, Optional, Set
 from developTools.adapters.websocket_adapter import WebSocketBot
 
 from developTools.event.base import EventBase
+from developTools.event.events import is_self_message_event
 from developTools.message.message_components import MessageComponent
 from framework_common.framework_util.websocket_fix import ExtendBot
 
@@ -83,6 +84,12 @@ class DualBotManager:
                             continue
 
                         if event_obj:
+                            if (
+                                is_self_message_event(event_obj, bot_id=getattr(self.primary_bot, "id", None))
+                                or is_self_message_event(event_obj, bot_id=getattr(self.secondary_bot, "id", None))
+                            ):
+                                self.secondary_bot.logger.debug(f"副Bot收到 Bot 自身发送的消息事件，已作废并跳过转发: {type(event_obj).__name__}")
+                                continue
                             # 标记事件来自副Bot：所有事件最终都在主Bot的事件总线上处理，
                             # 处理函数拿到的 bot 恒为主Bot，因此把“发自副Bot”这一来源信息打到
                             # 事件对象上，供下游(如 JM)据此跳过仅面向公开平台的脱敏处理。

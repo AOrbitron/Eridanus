@@ -8,6 +8,7 @@ import websockets
 from developTools.adapters.websocket_adapter import WebSocketBot
 from developTools.event.base import EventBase
 from developTools.event.eventFactory import EventFactory
+from developTools.event.events import is_self_message_event
 from developTools.message.message_components import MessageComponent, Reply, Text, Music, At, Poke, File, Node
 from framework_common.utils.utils import convert_list_to_type
 
@@ -86,7 +87,9 @@ class ExtendBot(WebSocketBot):
                                     self.logger.info_msg(f"Bot ID: {self.id}")
                         except:
                             pass
-                        if hasattr(event_obj, "group_id") and event_obj.group_id is not None:
+                        if is_self_message_event(event_obj, bot_id=getattr(self, "id", None)):
+                            self.logger.debug(f"收到 Bot 自身发送的消息事件，已作废并跳过广播: {type(event_obj).__name__}")
+                        elif hasattr(event_obj, "group_id") and event_obj.group_id is not None:
                             if self.config.common_config.basic_config["group_handle_logic"] == "blacklist":
                                 if event_obj.group_id not in self.config.common_config.censor_group["blacklist"]:
                                     if hasattr(event_obj, "user_id"):

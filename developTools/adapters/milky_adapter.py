@@ -20,6 +20,7 @@ from developTools.event.eventFactory import EventFactory
 from developTools.event.events import (
     GroupMessageEvent,
     PrivateMessageEvent,
+    is_self_message_event,
     LifecycleMetaEvent,
     NoticeEvent,
     GroupRecallNoticeEvent,
@@ -68,6 +69,8 @@ class EventBus:
             self.logger = get_logger()
 
     async def emit(self, event_instance: EventBase) -> None:
+        if is_self_message_event(event_instance):
+            return
         event_type = type(event_instance)
         if handlers := self.handlers.get(event_type):
             for handler in handlers:
@@ -542,6 +545,10 @@ class MilkyAdapter:
         event_obj = EventFactory.create_event(ob_event_dict)
         if not event_obj:
             self.logger.warning(f"无法解析事件类型: {ob_event_dict}")
+            return
+
+        if is_self_message_event(event_obj, bot_id=getattr(self, "id", None)):
+            self.logger.debug(f"收到 Bot 自身发送的消息事件，已作废并跳过广播: {type(event_obj).__name__}")
             return
 
         if self.config and hasattr(self.config, "common_config"):

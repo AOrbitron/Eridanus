@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request
 
 from developTools.event.base import EventBase
 from developTools.event.eventFactory import EventFactory
+from developTools.event.events import is_self_message_event
 from developTools.interface.http_sendMes import http_mailman
 from developTools.utils.logger import get_logger
 
@@ -26,6 +27,8 @@ class EventBus:
         return decorator
 
     async def emit(self, event_instance: EventBase) -> None:
+        if is_self_message_event(event_instance):
+            return
         event_type = type(event_instance)
         if handlers := self.handlers.get(event_type):
             tasks = [asyncio.create_task(handler(event_instance)) for handler in handlers]
