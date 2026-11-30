@@ -280,7 +280,7 @@ async def gptimage2_draw(
 ) -> str:
     """
     与 comfyui_draw / SdDraw0 同级的统一 GPTImage2 文生图/Bot自拍入口：
-    - 当 `is_about_bot=True` 且存在 `bot_oc`（默认 `data/system/oc.png`）参考设定图时，自动走 `/v1/images/edits` 融合设定图与衣橱穿搭；
+    - 当 `is_about_bot=True` 且存在 `bot_oc`（默认 `data/system/oc.jpg`）参考设定图时，自动走 `/v1/images/edits` 融合设定图与衣橱穿搭；
     - 否则调用标准 OpenAI `/v1/images/generations` JSON 接口。
     - 统一返回本地图片缓存路径。
     """

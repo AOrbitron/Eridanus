@@ -5,7 +5,7 @@ GPTImage2 专用自然语言提示词构建与优化器
 设计目标：
 1. 与 SD/ComfyUI 的 Danbooru tag 链路完全隔离，不影响原有 SD 工作逻辑；
 2. 针对 GPTImage2（OpenAI Images API）强自然语言理解与参考图编辑特性，构建结构化、专业级提示词；
-3. 自动联动 `data/system/oc.png` 角色设定图、`WardrobeManager` 衣橱系统与 QQ 空间动态上下文，
+3. 自动联动 `data/system/oc.jpg` 角色设定图、`WardrobeManager` 衣橱系统与 QQ 空间动态上下文，
    智能区分「第一人称 POV 摄影 / 随手 iPhone 快照 / 真人 Cosplay 摄影 / 二次元插画」，
    避免硬编码「赛璐璐」「no blur」等与写实抓拍冲突的模板词。
 """
@@ -29,7 +29,7 @@ except Exception:
 
 logger = logging.getLogger("gptimage2_prompt_optimizer")
 
-DEFAULT_OC_PATH = "data/system/oc.png"
+DEFAULT_OC_PATH = "data/system/oc.jpg"
 
 _STYLE_HYBRID_KEYWORDS = (
     "虚实结合", "实景融合", "真实背景", "外景", "vrchat", "vrc", "三次元背景", "二次元角色",
@@ -53,7 +53,7 @@ _STYLE_PHOTO_KEYWORDS = (
 
 
 def resolve_bot_oc_path(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
-    """解析 Bot 角色参考图路径，优先配置项，其次默认使用 data/system/oc.png。"""
+    """解析 Bot 角色参考图路径，优先配置项，其次默认使用 data/system/oc.jpg。"""
     candidates: List[str] = []
     if isinstance(cfg, dict):
         configured = str(cfg.get("bot_oc") or "").strip()
