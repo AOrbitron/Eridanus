@@ -1,0 +1,455 @@
+# -*- coding: utf-8 -*-
+"""
+GPTImage2 专用自然语言提示词构建与优化器
+
+设计目标：
+1. 与 SD/ComfyUI 的 Danbooru tag 链路完全隔离，不影响原有 SD 工作逻辑；
+2. 针对 GPTImage2（OpenAI Images API）强自然语言理解与参考图编辑特性，构建结构化、专业级提示词；
+3. 自动联动 `data/system/oc.png` 角色设定图、`WardrobeManager` 衣橱系统与 QQ 空间动态上下文，
+   智能区分「第一人称 POV 摄影 / 随手 iPhone 快照 / 真人 Cosplay 摄影 / 二次元插画」，
+   避免硬编码「赛璐璐」「no blur」等与写实抓拍冲突的模板词。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from run.ai_generated_art.service.prompt_optimizer import get_llm_config
+
+try:
+    from run.wardrobe.wardrobe_manager import get_wardrobe_manager
+except Exception:
+    get_wardrobe_manager = None
+
+logger = logging.getLogger("gptimage2_prompt_optimizer")
+
+DEFAULT_OC_PATH = "data/system/oc.png"
+
+_STYLE_HYBRID_KEYWORDS = (
+    "虚实结合", "实景融合", "真实背景", "外景", "vrchat", "vrc", "三次元背景", "二次元角色",
+    "ar", "真实环境", "实景",
+)
+_STYLE_ANIME_KEYWORDS = (
+    "纯二次元", "动漫", "赛璐璐", "插画", "立绘", "手绘", "漫画", "Q版", "q版",
+    "厚涂", "水彩", "像素", "anime", "illustration", "cel-shading", "chibi",
+)
+_STYLE_POV_KEYWORDS = (
+    "第一人称", "pov", "俯拍", "低头看", "拍自己", "自己的腿", "自己的脚",
+    "双腿", "视角向下", "腿部", "脚部",
+)
+_STYLE_SNAPSHOT_KEYWORDS = (
+    "随手拍", "随手自拍", "快照", "iphone", "手机拍", "凌乱", "不小心",
+    "遮挡镜头", "运动模糊", "抓拍", "对镜", "生活照", "日常照", "私拍", "自拍",
+)
+_STYLE_PHOTO_KEYWORDS = (
+    "真人", "cos", "cosplay", "摄影", "写真", "照片", "写实", "胶片", "拍立得",
+)
+
+
+def resolve_bot_oc_path(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
+    """解析 Bot 角色参考图路径，优先配置项，其次默认使用 data/system/oc.png。"""
+    candidates: List[str] = []
+    if isinstance(cfg, dict):
+        configured = str(cfg.get("bot_oc") or "").strip()
+        if configured:
+            candidates.append(configured)
+    candidates.extend([DEFAULT_OC_PATH, "data/system/bot_oc.png", "data/system/bot.png"])
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+def detect_gptimage2_style_mode(
+    prompt: str,
+    qzone_context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """识别倾向风格（仅作软提示，不限制自由发挥）：hybrid_real_anime / pov_photo / casual_snapshot / cosplay_photo / anime_illustration / auto。"""
+    text = str(prompt or "").lower()
+    if any(k in text for k in _STYLE_HYBRID_KEYWORDS):
+        return "hybrid_real_anime"
+    if any(k in text for k in _STYLE_POV_KEYWORDS):
+        return "pov_photo"
+    if any(k in text for k in _STYLE_PHOTO_KEYWORDS):
+        return "cosplay_photo"
+    if any(k in text for k in _STYLE_ANIME_KEYWORDS):
+        return "anime_illustration"
+    if any(k in text for k in _STYLE_SNAPSHOT_KEYWORDS):
+        return "casual_snapshot"
+    return "auto"
+
+
+def build_gptimage2_wardrobe_context(
+    is_about_bot: bool,
+    outfit_override: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """提取衣橱当前着装、可选服装目录或 QQ 空间当次选定穿搭。"""
+    ctx: Dict[str, Any] = {
+        "outfit_name": "",
+        "outfit_desc": "",
+        "outfit_tags": "",
+        "no_hat": False,
+        "scene_tags": "",
+        "native_hint_tags": "",
+        "catalog_summary": "",
+        "has_override": False,
+    }
+    if not is_about_bot:
+        return ctx
+
+    wm = None
+    try:
+        wm = get_wardrobe_manager() if get_wardrobe_manager else None
+    except Exception as e:
+        logger.debug(f"[GPTImage2 Optimizer] 读取 WardrobeManager 失败: {e}")
+
+    if isinstance(outfit_override, dict) and (
+        outfit_override.get("name") or outfit_override.get("clothing_tags")
+    ):
+        o_name = str(outfit_override.get("name") or "").strip()
+        o_tags = str(outfit_override.get("clothing_tags") or "").strip()
+        o_desc = str(outfit_override.get("description") or "").strip()
+        if not o_desc and wm and o_name:
+            try:
+                outfits = wm.get_outfits() if hasattr(wm, "get_outfits") else {}
+                if o_name in (outfits or {}):
+                    o_desc = str(outfits[o_name].get("description") or "").strip()
+            except Exception:
+                pass
+        ctx.update(
+            outfit_name=o_name,
+            outfit_desc=o_desc,
+            outfit_tags=o_tags,
+            no_hat=bool(outfit_override.get("no_hat", False)),
+            scene_tags=str(outfit_override.get("scene_tags") or "").strip(),
+            native_hint_tags=str(outfit_override.get("native_hint_tags") or "").strip(),
+            has_override=True,
+        )
+        return ctx
+
+    if wm:
+        try:
+            cur = wm.get_current_outfit() or {}
+            ctx["outfit_name"] = str(cur.get("name") or "").strip()
+            ctx["outfit_desc"] = str(cur.get("description") or "").strip()
+            ctx["outfit_tags"] = str(cur.get("clothing_tags") or "").strip()
+            ctx["no_hat"] = bool(cur.get("no_hat", False))
+
+            outfits = wm.get_outfits() if hasattr(wm, "get_outfits") else {}
+            lines: List[str] = []
+            for key, obj in (outfits or {}).items():
+                if not isinstance(obj, dict):
+                    continue
+                desc = str(obj.get("description") or "").strip()
+                tags = str(obj.get("clothing_tags") or "").strip()
+                cat = str(obj.get("category") or "").strip()
+                if desc or tags:
+                    lines.append(f"- {key} [{cat}]: {desc} (细节参考: {tags})")
+            ctx["catalog_summary"] = "\n".join(lines[:30])
+        except Exception as e:
+            logger.debug(f"[GPTImage2 Optimizer] 读取当前衣橱穿搭异常: {e}")
+
+    return ctx
+
+
+def _clean_sd_weights(text: str) -> str:
+    """去除 SD 专属权重语法如 (tag:1.1) -> tag，避免污染 GPTImage2 自然语言提示词。"""
+    cleaned = re.sub(r"\(([^():]+):\s*[0-9.]+\)", r"\1", str(text or ""))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _format_outfit_text(w_ctx: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if w_ctx.get("outfit_name"):
+        parts.append(f"套装名称：{w_ctx['outfit_name']}")
+    if w_ctx.get("outfit_desc"):
+        parts.append(f"中文款式说明：{w_ctx['outfit_desc']}")
+    if w_ctx.get("outfit_tags"):
+        parts.append(f"服饰细节元素：{_clean_sd_weights(w_ctx['outfit_tags'])}")
+    if w_ctx.get("no_hat"):
+        parts.append("佩戴约束：本次不戴帽子/贝雷帽，保持自然露发与发饰")
+    return "；".join(parts)
+
+
+def build_fallback_gptimage2_prompt(
+    user_prompt: str,
+    cfg: Dict[str, Any],
+    bot_display_name: str,
+    is_about_bot: bool,
+    has_ref_image: bool,
+    w_ctx: Dict[str, Any],
+    style_mode: str,
+    qzone_context: Optional[Dict[str, Any]] = None,
+) -> str:
+    """无 LLM 或 LLM 调用失败时的结构化本地提示词兜底（无 SD 冲突词）。"""
+    if not is_about_bot:
+        return user_prompt
+
+    char_anchor = str(cfg.get("character_anchor") or "").strip()
+    outfit_text = _format_outfit_text(w_ctx)
+
+    if has_ref_image:
+        base_req = (
+            f"**基础要求：**\n"
+            f"根据参考图一生成{bot_display_name}的画面。参考图一仅锁定角色身份、脸型五官、银白带淡蓝挑染/渐变长发、"
+            f"头顶呆毛、蓝瞳及标志性星形/樱花发饰等整体外貌设定；不要机械照搬参考图一的站姿、纯白棚拍背景或原图裙装，"
+            f"服装与场景完全按以下要求重新绘制。"
+        )
+    else:
+        base_req = f"**基础要求：**\n绘制{bot_display_name}（{char_anchor}）。"
+
+    outfit_block = (
+        f"\n\n**着装设定：**\n严格穿着以下服装与配饰：{outfit_text}。"
+        if outfit_text
+        else ""
+    )
+
+    extra_scene = ""
+    if qzone_context:
+        post_text = str(qzone_context.get("post_content") or "").strip()
+        task_name = str(qzone_context.get("task_name") or "").strip()
+        if post_text or task_name:
+            extra_scene = f"\n动态语境（{task_name or '日常'}）：{post_text}"
+    if w_ctx.get("native_hint_tags") or w_ctx.get("scene_tags"):
+        extra_scene += f"\n场景与动作要素参考：{w_ctx.get('native_hint_tags', '')} {w_ctx.get('scene_tags', '')}".strip()
+
+    if style_mode == "pov_photo":
+        style_block = (
+            "**构图与镜头：**\n"
+            "第一人称 POV 视角手机拍摄，强调真实的近大远小透视关系与自然身体边界；环境边缘仅保留少量真实生活物件。\n\n"
+            "**画面风格：**\n"
+            "真人 cosplay 日常私拍、iPhone 随手拍质感。真实皮肤、布料纹理与环境光影漫反射，自然干净通透，"
+            "不过度磨皮，不使用厚重滤镜，避免商业棚拍感与 AI 塑料感。"
+        )
+    elif style_mode == "casual_snapshot":
+        style_block = (
+            "**构图与镜头：**\n"
+            "iPhone 随手自拍或生活快照感，允许角度略微歪斜、构图不刻意居中或略带生活感裁剪，"
+            "呈现出真实的「随手掏出手机按下快门」的临场感。\n\n"
+            "**画面风格：**\n"
+            "真人 cosplay 日常手机快照质感，真实自然的环境光（可有轻微不均或局部高光），保留真实肌肤与衣物布料纹理，"
+            "拒绝僵硬摆拍、过度磨皮和塑料感。"
+        )
+    elif style_mode == "cosplay_photo":
+        style_block = (
+            "**画面风格与遮面原则：**\n"
+            "真人 cosplay 日常摄影质感，自然真实的环境光线与布料材质；为避免三次元人脸出戏，**务必自然遮挡或裁切面部**"
+            "（如对镜用手机挡脸、低头俯拍仅露下巴或双腿、戴口罩、用手/饮品/发丝遮挡或取侧后背影），避免直接露出完整真人正脸。"
+        )
+    elif style_mode in ("hybrid_real_anime", "auto"):
+        style_block = (
+            "**画面风格（实景与二次元虚实融合）：**\n"
+            "真实感实景外景/生活空间摄影背景（具备真实物理光影、景深虚化与环境材质），搭配保留参考图一精致二次元/3D虚拟形象画风的角色主体；"
+            "角色皮肤与服饰需真实受环境光、逆光轮廓光和阴影投射影响，呈现类似 VRChat 实景摄影或 AR 虚实融合自拍的自然沉浸感。"
+        )
+    else:
+        extra_prompt = str(cfg.get("extra_prompt") or "").strip()
+        style_block = (
+            "**画面风格：**\n"
+            f"高水准二次元插画质感，人物比例自然、表情生动、服装与环境光影和谐统一。{extra_prompt}"
+        )
+
+    return (
+        f"{base_req}{outfit_block}\n\n"
+        f"**核心画面内容：**\n{user_prompt}{extra_scene}\n\n"
+        f"{style_block}"
+    )
+
+
+def _parse_json_object(text: str) -> Dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(cleaned):
+        if ch != "{":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(cleaned[idx:])
+            if isinstance(candidate, dict):
+                return candidate
+        except json.JSONDecodeError:
+            continue
+    raise ValueError("LLM response contains no valid JSON object")
+
+
+async def optimize_prompt_for_gptimage2(
+    user_prompt: str,
+    config: Any,
+    is_about_bot: bool = False,
+    has_ref_image: bool = False,
+    outfit_override: Optional[Dict[str, Any]] = None,
+    qzone_context: Optional[Dict[str, Any]] = None,
+    aspect_ratio: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    为 GPTImage2 构建结构化、专业级自然语言提示词。
+    返回 {"prompt": str, "aspect_ratio": Optional[str], "style_mode": str, "used_llm": bool}。
+    """
+    ai_cfg = getattr(getattr(config, "ai_generated_art", None), "config", None) or {}
+    cfg = ai_cfg.get("gptimage2") or {}
+    bot_display_name = getattr(getattr(config, "common_config", None), "basic_config", {}).get("bot", "Bot")
+
+    style_mode = detect_gptimage2_style_mode(user_prompt, qzone_context=qzone_context)
+    w_ctx = build_gptimage2_wardrobe_context(is_about_bot=is_about_bot, outfit_override=outfit_override)
+
+    # 若未开启 prompt_optimize，直接走高质量结构化兜底
+    if not cfg.get("prompt_optimize", True):
+        return {
+            "prompt": build_fallback_gptimage2_prompt(
+                user_prompt, cfg, bot_display_name, is_about_bot, has_ref_image, w_ctx, style_mode, qzone_context
+            ),
+            "aspect_ratio": aspect_ratio,
+            "style_mode": style_mode,
+            "used_llm": False,
+        }
+
+    llm = get_llm_config(config)
+    if not (llm.get("base_url") and llm.get("apikey") and llm.get("model")):
+        return {
+            "prompt": build_fallback_gptimage2_prompt(
+                user_prompt, cfg, bot_display_name, is_about_bot, has_ref_image, w_ctx, style_mode, qzone_context
+            ),
+            "aspect_ratio": aspect_ratio,
+            "style_mode": style_mode,
+            "used_llm": False,
+        }
+
+    char_anchor = str(cfg.get("character_anchor") or "").strip()
+    outfit_text = _format_outfit_text(w_ctx)
+
+    ref_rule = ""
+    if is_about_bot:
+        if has_ref_image:
+            ref_rule = (
+                "1. 本次任务会附带【参考图一】（Bot 角色设定图）。你必须在提示词开头明确：**参考图一仅锁定角色身份、脸型五官、发型、发色（银白带淡蓝挑染/渐变）、呆毛、瞳色与标志性发饰；"
+                "参考图一的服装、站姿与纯白背景不要照搬**（除非用户明确要求穿原设服装）。\n"
+            )
+        else:
+            ref_rule = f"1. 本次无参考图，请在提示词中完整保留角色外貌特征：{char_anchor}。\n"
+
+        if w_ctx.get("has_override"):
+            ref_rule += (
+                f"2. 【本次已选定穿搭（必须严格执行）】：{outfit_text}。\n"
+                "   请把这些英文/中文服饰细节自然融合成一段具体、有材质感的中文着装描述（不要出现生硬英文 tag 拼接）。\n"
+            )
+        else:
+            ref_rule += (
+                f"2. 【当前衣橱着装】：{outfit_text or '未指定'}\n"
+                f"   【衣橱可选目录】：\n{w_ctx.get('catalog_summary') or '（无）'}\n"
+                "   - 若用户未指定其他服装，请沿用当前衣橱着装并转为自然中文材质/剪裁描述；\n"
+                "   - 若用户指定了目录中的风格或明确要求新服装（如睡裙、水手服、日常私服、运动服等），请优先匹配对应服装或按用户要求设计，严禁与旧衣服混穿冲突。\n"
+            )
+    else:
+        ref_rule = "1. 本次为通用画面创作（非固定 Bot 角色），请忠实并极大丰富用户的画面构想。\n"
+
+    qzone_info = ""
+    if qzone_context:
+        qzone_info = (
+            f"\n【QQ 空间动态上下文】\n"
+            f"- 动态类型：{qzone_context.get('task_name', '日常')}\n"
+            f"- 配文内容：{qzone_context.get('post_content', '')}\n"
+            f"- 场景元素参考：{w_ctx.get('native_hint_tags', '')} {w_ctx.get('scene_tags', '')}\n"
+            "注意：空间配图需要强烈的「真实少女小号随手发的生活感/活人感」，不要千篇一律的第三人称标准站桩照；"
+            "可灵活采用「真实外景/生活场景摄影 + 二次元/3D角色渲染融合（VRChat/AR虚实融合感）」、「第一人称POV」、"
+            "「遮挡面部的真人cosplay对镜/随手拍」或「略带不完美构图的手机自拍」等丰富形式。"
+        )
+
+    system_prompt = f"""你是专精于 GPTImage2（OpenAI 新一代强自然语言理解图像生成/编辑模型）的顶级摄影与画面提示词导演。
+你的任务是将简短的用户需求，扩写为结构清晰、细节极度饱满、可直接驱动 GPTImage2 生成惊艳成片的中文自然语言提示词。
+
+【必须遵守的核心原则】：
+{ref_rule}
+3. 【风格与视觉表现自由度（不局限于固定套路，严禁 SD 八股词污染）】：
+   - 绝对禁止输出 `masterpiece, best quality, absurdres, ultra detailed` 这类 SD Danbooru 标签堆砌！
+   - 根据用户需求与语境灵活选择最出彩的视觉表现形式，**不要局限于某几种固定模式**：
+     a) **实景背景 + 二次元/3D角色渲染融合（VRChat / 实景虚实融合风，强烈推荐用于外景与日常动态）**：
+        * 背景、天空、水面、街道、室内环境、景深与镜头光斑采用**高度真实的实景摄影质感**；
+        * 角色保留参考图一的**精致二次元/3D虚拟形象建模与柔和赛璐璐渲染质感**（不要强行转成三次元真人脸），但角色身上的环境光、夕阳/路灯逆光轮廓光（rim light）、阴影遮蔽与色调必须与真实背景完美融合，像角色真实生活在现实世界里拍的自拍或抓拍。
+     b) **真人 Cosplay 摄影 / 手机随手拍（含 POV、对镜拍、凌乱快照）**：
+        * **【真人 Cosplay 遮面铁律（极重要）】**：只要选择真人 cosplay 写实风格，**必须想办法自然遮挡或避开完整正脸，以免真人五官导致“出戏”**！常用自然遮面手法包括：对镜自拍时用手机挡住大半张脸、第一人称 POV 俯拍只拍双腿/身体不露脸、佩戴口罩/围巾/大帽檐遮挡下半张脸、用手/袖子/咖啡杯/花束遮挡面部，或采用背影/低头侧影。
+        * 写清机位角度（如俯拍 55°—70°、低角度、手臂伸出斜角自拍）、近大远小透视、真实皮肤/布料/地板/杂物细节、真实物理光线。
+        * **不要**出现「no blur」「完美构图」等冲突词；如果用户要“随手按到的凌乱自拍/失败快照”，主动保留“轻微运动模糊、光线不均、角度尴尬、构图混乱、手指轻微遮挡镜头边缘”等真实摄影瑕疵。
+     c) **纯二次元 / 动漫插画 / 特殊艺术风格**：
+        * 当用户明确要求纯二次元、手绘、漫画、Q版或特殊题材时，使用流畅自然的中文描述构图、光影与氛围，同样不拘泥于单一模板。
+4. 【专业结构化输出】：
+   扩写后的 `prompt` 建议包含以下层次（根据画面需要灵活增减，重点突出）：
+   - **基础要求：**（参考图锁定规则 + 总体拍摄/渲染风格 + 着装设定）
+   - **人物姿势与神态/遮面方式：**（身体姿态、四肢与手部位置、视线方向；若为真人cos写明如何自然遮挡面部）
+   - **构图与镜头：**（画幅比例、机位高度、角度、透视、主体占比与画面边界）
+   - **场景环境：**（真实外景/室内空间材质、前景/边缘少量真实生活道具）
+   - **光线与虚实融合：**（主光源方向、环境反光、角色与背景一致的轮廓光/阴影）
+   - **画面风格：**（实景+二次元融合 / 手机随手拍 / 遮面cos / 插画等具体质感要求）
+   - **重点保留：**（3~5 个绝对不能画偏的核心特征）
+{qzone_info}
+
+你必须仅输出一个合法 JSON 对象，不要包含额外解释：
+{{
+  "prompt": "完整的结构化中文自然语言提示词",
+  "suggested_aspect_ratio": "1:1 或 3:4 或 4:3 或 9:16 或 16:9（根据最合适的构图选择）"
+}}"""
+
+    user_msg = (
+        f"原始绘图需求：{user_prompt}\n"
+        f"识别风格模式：{style_mode}\n"
+        f"是否绘制 Bot 本人：{is_about_bot}\n"
+        f"调用方指定宽高比：{aspect_ratio or '未指定（请自主推荐最佳构图比例）'}"
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(
+                f"{llm['base_url']}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {llm['apikey']}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": llm["model"],
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": float(llm.get("temperature", 0.7)),
+                },
+            )
+        if resp.status_code == 200:
+            raw = resp.json()["choices"][0]["message"]["content"]
+            parsed = _parse_json_object(raw)
+            final_prompt = str(parsed.get("prompt") or "").strip()
+            suggested_ar = str(parsed.get("suggested_aspect_ratio") or "").strip()
+            if suggested_ar not in ("1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9"):
+                suggested_ar = None
+            if final_prompt:
+                return {
+                    "prompt": final_prompt,
+                    "aspect_ratio": aspect_ratio or suggested_ar,
+                    "style_mode": style_mode,
+                    "used_llm": True,
+                }
+        else:
+            logger.warning(f"[GPTImage2 Optimizer] LLM 返回非 200 状态码 ({resp.status_code})，回退本地结构化构建")
+    except Exception as e:
+        logger.warning(f"[GPTImage2 Optimizer] LLM 提示词优化异常，回退本地结构化构建: {type(e).__name__}: {e}")
+
+    return {
+        "prompt": build_fallback_gptimage2_prompt(
+            user_prompt, cfg, bot_display_name, is_about_bot, has_ref_image, w_ctx, style_mode, qzone_context
+        ),
+        "aspect_ratio": aspect_ratio,
+        "style_mode": style_mode,
+        "used_llm": False,
+    }

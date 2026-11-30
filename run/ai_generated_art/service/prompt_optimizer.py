@@ -34,7 +34,30 @@ def get_llm_config(config: Any) -> Dict[str, Any]:
     model = (llm_cfg.get("model") or "").strip()
     temperature = llm_cfg.get("temperature", 0.7)
 
-    # 若 ai_generated_art 未单独配置，尝试回退读取 core_reply 主模型配置
+    # 若 ai_generated_art 未单独配置，尝试回退读取主回复模型配置 (core_reply / ai_llm -> llm.openai)
+    if not base_url or not apikey or not model:
+        try:
+            from framework_common.framework_util.reply_config import active_llm_config
+            active_llm = active_llm_config(config) or {}
+            openai_cfg = active_llm.get("openai") if isinstance(active_llm, dict) else {}
+            if isinstance(openai_cfg, dict) and openai_cfg:
+                base_url = base_url or str(openai_cfg.get("base_url") or openai_cfg.get("api_base") or "").strip().strip('"\'“”‘’`').rstrip("/")
+                raw_keys = openai_cfg.get("api_keys")
+                first_key = ""
+                if isinstance(raw_keys, list) and raw_keys:
+                    first_key = str(raw_keys[0] or "").strip().strip('"\'“”‘’`')
+                elif isinstance(raw_keys, str):
+                    first_key = raw_keys.strip().strip('"\'“”‘’`')
+                if not first_key:
+                    first_key = str(openai_cfg.get("apikey") or openai_cfg.get("api_key") or "").strip().strip('"\'“”‘’`')
+                if first_key.lower().startswith("bearer "):
+                    first_key = first_key[7:].strip().strip('"\'“”‘’`')
+                if first_key and first_key != "xxx":
+                    apikey = apikey or first_key
+                model = model or str(openai_cfg.get("model") or "").strip()
+        except Exception:
+            pass
+
     if (not base_url or not apikey or not model) and hasattr(config, "core_reply"):
         try:
             cr_cfg = getattr(config.core_reply, "config", {}) or {}

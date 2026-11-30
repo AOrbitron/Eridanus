@@ -96,13 +96,13 @@ async def call_user_data_sign(bot,event,config):
     try:
         response = await today_check_api(today_wife_api, header)
         img = PlImage.open(BytesIO(response.content))
-        if config.system_plugin.config["user_data"]["签到附带原图"] and img != "data/system/bot.png":
+        if config.system_plugin.config["user_data"]["签到附带原图"] and img != "data/system/oc.png":
             img.save(f"data/pictures/cache/wife_{userid}.jpg")
             img = f"data/pictures/cache/wife_{userid}.jpg"
     except Exception as e:
         traceback.print_exc()
-        bot.logger.error("获取图片失败，使用预设图片: data/system/bot.png")
-        img="data/system/bot.png"
+        bot.logger.error("获取图片失败，使用预设图片: data/system/oc.png")
+        img="data/system/oc.png"
     tarottxt, tarotimg, tarots = tarotChoice(config.basic_plugin.config["tarot"]["mode"])
     r = random.randint(1, 100)
     if r <= 10:
@@ -139,7 +139,7 @@ async def call_user_data_sign(bot,event,config):
         draw_list.extend([{'type': 'img', 'subtype': 'common', 'img': [img]},])
     bot.logger.info('开始制作用户签到图片')
     await bot.send(event, Image(file=(await manshuo_draw(draw_list))))
-    if config.system_plugin.config["user_data"]["签到附带原图"] and img!= "data/system/bot.png":
+    if config.system_plugin.config["user_data"]["签到附带原图"] and img!= "data/system/oc.png":
         img = f"data/pictures/cache/wife_{userid}.jpg"
         await bot.send(event, [Text("原图已保存，请查收"), Image(file=img)])
 

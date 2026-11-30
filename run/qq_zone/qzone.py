@@ -581,7 +581,12 @@ def main(bot: ExtendBot, config: YAMLManager):
     # ---------------------------------------------------------
     # Stable Diffusion / ComfyUI / GPTImage2 绘画服务端调用 (统一读取 ai_generated_art 配置与 wardrobe 衣橱锚点)
     # ---------------------------------------------------------
-    async def call_sd_generate(prompt: str, scene_hint: str = "") -> Optional[str]:
+    async def call_sd_generate(
+        prompt: str,
+        scene_hint: str = "",
+        outfit_selection: Optional[dict] = None,
+        post_context: Optional[dict] = None,
+    ) -> Optional[str]:
         from run.wardrobe.sd_prompt import ensure_art_anchor
 
         if not prompt:
@@ -611,7 +616,13 @@ def main(bot: ExtendBot, config: YAMLManager):
                 from run.ai_generated_art.service.gptimage2_client import gptimage2_draw
                 gpt_prompt = scene_hint or prompt
                 logger.info(f"[Qzone Image] 使用 GPTImage2 生成空间动态配图: {gpt_prompt[:80]}...")
-                img_path = await gptimage2_draw(gpt_prompt, config, is_about_bot=True)
+                img_path = await gptimage2_draw(
+                    gpt_prompt,
+                    config,
+                    is_about_bot=True,
+                    outfit_override=outfit_selection,
+                    qzone_context=post_context,
+                )
                 if img_path:
                     logger.info(f"[Qzone Image] GPTImage2 生图成功并保存至: {img_path}")
                     return img_path
@@ -636,7 +647,13 @@ def main(bot: ExtendBot, config: YAMLManager):
         if not sd_url_val and draw_cfg.get("gptimage2画图", False):
             try:
                 from run.ai_generated_art.service.gptimage2_client import gptimage2_draw
-                img_path = await gptimage2_draw(scene_hint or prompt, config, is_about_bot=True)
+                img_path = await gptimage2_draw(
+                    scene_hint or prompt,
+                    config,
+                    is_about_bot=True,
+                    outfit_override=outfit_selection,
+                    qzone_context=post_context,
+                )
                 if img_path:
                     return img_path
             except Exception as ge:
@@ -1233,7 +1250,12 @@ def main(bot: ExtendBot, config: YAMLManager):
         if task_info.get("绘制图片", True):
             theme_desc = sd_theme_hint
             sd_prompt = await build_sd_prompt_for_post(post_content, theme_desc, outfit_selection, task_name=task_name)
-            img_file = await call_sd_generate(sd_prompt, scene_hint=f"{post_content}；画面场景参考：{theme_desc}")
+            img_file = await call_sd_generate(
+                sd_prompt,
+                scene_hint=f"{post_content}；画面场景参考：{theme_desc}",
+                outfit_selection=outfit_selection,
+                post_context={"task_name": task_name, "post_content": post_content},
+            )
             if img_file:
                 pic_paths.append(img_file)
 
@@ -1420,7 +1442,12 @@ def main(bot: ExtendBot, config: YAMLManager):
         pic_prob = float(vcfg.get("绘制图片概率", 0.5))
         if random.random() < pic_prob:
             sd_prompt = await build_sd_prompt_for_post(daily_content, chosen_sd_hint, outfit_selection, task_name="日常")
-            img_file = await call_sd_generate(sd_prompt, scene_hint=f"{daily_content}；画面场景参考：{chosen_sd_hint}")
+            img_file = await call_sd_generate(
+                sd_prompt,
+                scene_hint=f"{daily_content}；画面场景参考：{chosen_sd_hint}",
+                outfit_selection=outfit_selection,
+                post_context={"task_name": "日常", "post_content": daily_content},
+            )
             if img_file:
                 pic_paths.append(img_file)
 

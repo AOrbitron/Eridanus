@@ -25,6 +25,10 @@ import httpx
 from PIL import Image
 
 from framework_common.utils.utils import download_img
+from run.ai_generated_art.service.gptimage2_prompt_optimizer import (
+    optimize_prompt_for_gptimage2,
+    resolve_bot_oc_path,
+)
 
 try:
     from run.wardrobe.wardrobe_manager import get_wardrobe_manager
@@ -271,10 +275,12 @@ async def gptimage2_draw(
     is_about_bot: bool = False,
     aspect_ratio: Optional[str] = None,
     args: Optional[Dict[str, Any]] = None,
+    outfit_override: Optional[Dict[str, Any]] = None,
+    qzone_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     与 comfyui_draw / SdDraw0 同级的统一 GPTImage2 文生图/Bot自拍入口：
-    - 当 `is_about_bot=True` 且存在 `bot_oc` 参考设定图时，自动走 `/v1/images/edits` 融合设定图与衣橱穿搭；
+    - 当 `is_about_bot=True` 且存在 `bot_oc`（默认 `data/system/oc.png`）参考设定图时，自动走 `/v1/images/edits` 融合设定图与衣橱穿搭；
     - 否则调用标准 OpenAI `/v1/images/generations` JSON 接口。
     - 统一返回本地图片缓存路径。
     """
@@ -287,23 +293,37 @@ async def gptimage2_draw(
     explicit_size = args.get("size") if isinstance(args, dict) else None
     ar = (args.get("aspect_ratio") or args.get("ar")) if isinstance(args, dict) else aspect_ratio
     res_override = args.get("resolution") if isinstance(args, dict) else None
-    params = resolve_openai_image_params(cfg, aspect_ratio=ar, resolution=res_override, explicit_size=explicit_size)
 
-    if is_about_bot:
-        bot_oc = cfg.get("bot_oc", "data/system/bot_oc.png")
-        has_oc = bool(bot_oc and os.path.exists(bot_oc))
-        full_prompt = _build_bot_prompt(prompt, config, has_ref_image=has_oc)
-        if has_oc:
-            return await gptimage2_edit(
-                bot_oc,
-                full_prompt,
-                config,
-                aspect_ratio=params["aspect_ratio"],
-                resolution=params["resolution"],
-                max_retries=retries,
-            )
-    else:
-        full_prompt = prompt
+    bot_oc = resolve_bot_oc_path(cfg) if is_about_bot else None
+    has_oc = bool(bot_oc and os.path.exists(bot_oc))
+
+    opt = await optimize_prompt_for_gptimage2(
+        user_prompt=prompt,
+        config=config,
+        is_about_bot=is_about_bot,
+        has_ref_image=has_oc,
+        outfit_override=outfit_override,
+        qzone_context=qzone_context,
+        aspect_ratio=ar,
+    )
+    full_prompt = opt["prompt"]
+    effective_ar = ar or opt.get("aspect_ratio")
+    params = resolve_openai_image_params(
+        cfg,
+        aspect_ratio=effective_ar,
+        resolution=res_override,
+        explicit_size=explicit_size,
+    )
+
+    if is_about_bot and has_oc and bot_oc:
+        return await gptimage2_edit(
+            bot_oc,
+            full_prompt,
+            config,
+            aspect_ratio=params["aspect_ratio"],
+            resolution=params["resolution"],
+            max_retries=retries,
+        )
 
     headers = {
         "Authorization": f"Bearer {apikey}",
