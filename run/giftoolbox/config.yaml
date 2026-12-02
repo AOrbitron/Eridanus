@@ -1,7 +1,7 @@
 # 表情包工具箱 Eridanus 版配置
 # 改动保存后会自动热重载，无需重启 bot。
 
-enable: false                 # 总开关
+enable: true                 # 总开关
 enable_private: true         # 是否响应私聊消息
 prefixes:                   # 指令前缀，写了会先被剥掉再匹配；留空则必须原样发送
 - /
