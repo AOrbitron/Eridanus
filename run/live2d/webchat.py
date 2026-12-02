@@ -54,7 +54,7 @@ def _load_yaml(path: str) -> dict:
 def _load_core_reply_config(run_dir: str) -> dict:
     """优先读取内存中的 YAMLManager.core_reply.config（与 BreezeTTS 等插件一致），失败再回退磁盘 YAML。"""
     try:
-
+        from framework_common.framework_util.yamlLoader import YAMLManager
         mgr = YAMLManager.get_instance()
         cr = getattr(mgr, "core_reply", None)
         if cr and isinstance(getattr(cr, "config", None), dict) and cr.config:
