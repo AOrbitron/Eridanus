@@ -231,19 +231,20 @@ def download_cover_bw(
 
         if anti_nsfw == "obfuscate":
             # 开启高强度 AI 混淆
-            img = Image.open(raw_path)
-            obfuscated_img = obfuscate_cover(img)
-            obfuscated_img.save(dst, format="PNG")
+            with Image.open(raw_path) as img:
+                obfuscated_img = obfuscate_cover(img)
+                obfuscated_img.save(dst, format="PNG")
             os.remove(raw_path)
 
         elif anti_nsfw == "black_and_white":
             # 兼容旧版本：纯粹的二值化黑白处理
-            Image.open(raw_path).convert("1").save(dst)
+            with Image.open(raw_path) as img:
+                img.convert("1").save(dst)
             os.remove(raw_path)
 
         else:
             # no_censor：不作审查处理，保留原图
-            os.rename(raw_path, dst)
+            os.replace(raw_path, dst)
 
         return dst
 

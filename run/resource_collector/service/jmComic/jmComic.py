@@ -11,6 +11,7 @@ jmComic 业务逻辑封装
 """
 import pprint
 import asyncio
+import logging
 import os
 import httpx
 import re
@@ -32,6 +33,8 @@ from run.ai_generated_art.service.antiSFW import process_folder, compress_gifs
 from run.resource_collector.service.img_obfuscation import download_cover_bw, obfuscate_cover
 
 _OPTION_FILE = 'run/resource_collector/jmcomic.yml'
+_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp')
+_logger = logging.getLogger(__name__)
 
 # 月榜仍保留缓存，因为它只用于「随机本子」，不需要实时性，且数据量大
 from datetime import date,datetime,timezone
@@ -43,15 +46,75 @@ _jm_month_cache: dict = {}
 # 内部工具
 # ──────────────────────────────────────────────
 
-def _load_option(base_dir: str | None = None) -> JmOption:
+def _get_configured_proxies() -> dict[str, str] | None:
+    """从框架配置读取 HTTP 代理（未配置时返回 None，沿用 jmcomic 默认系统代理）。"""
+    try:
+        from framework_common.framework_util.yamlLoader import YAMLManager
+        cfg = YAMLManager.get_instance()
+        proxy = (cfg.common_config.basic_config.get("proxy", {}) or {}).get("http_proxy", "")
+        proxy = str(proxy).strip()
+        if proxy:
+            return {"http": proxy, "https": proxy}
+    except Exception:
+        pass
+    return None
+
+
+def _apply_common_option_settings(
+    option: JmOption,
+    base_dir: str | None = None,
+    impl: str | None = None,
+    domain_list: list[str] | None = None,
+) -> JmOption:
+    if base_dir is not None:
+        option.dir_rule.base_dir = os.path.abspath(base_dir)
+    if impl is not None:
+        option.client.impl = impl
+    if domain_list:
+        option.client.domain = list(domain_list)
+    proxies = _get_configured_proxies()
+    if proxies is not None:
+        option.client.postman.meta_data.src_dict["proxies"] = proxies
+    return option
+
+
+def _load_option(
+    base_dir: str | None = None,
+    impl: str | None = None,
+    domain_list: list[str] | None = None,
+    for_preview: bool = False,
+) -> JmOption:
     """
     从配置文件加载 Option。
     若传入 base_dir，通过代码动态覆盖，不再改写磁盘上的 YAML 文件。
     """
     option = jmcomic.create_option_by_file(_OPTION_FILE)
-    if base_dir is not None:
-        option.dir_rule.base_dir = base_dir
-    return option
+    if for_preview:
+        option.plugins.src_dict.pop("after_photo", None)
+        option.plugins.src_dict.pop("after_album", None)
+    return _apply_common_option_settings(
+        option, base_dir=base_dir, impl=impl, domain_list=domain_list
+    )
+
+
+def _get_fallback_api_domains() -> list[str]:
+    """返回除主域名外的备用 API 域名列表。"""
+    domains = list(
+        JmModuleConfig.DOMAIN_API_UPDATED_LIST
+        or JmModuleConfig.DOMAIN_API_LIST
+        or []
+    )
+    return domains[1:4] if len(domains) > 1 else []
+
+
+def _list_image_files(directory: str) -> list[str]:
+    if not os.path.isdir(directory):
+        return []
+    return sorted(
+        fname for fname in os.listdir(directory)
+        if os.path.isfile(os.path.join(directory, fname))
+        and fname.lower().endswith(_IMAGE_EXTS)
+    )
 
 
 def _make_preview_downloader(start: int, end: int, album_index: int):
@@ -67,11 +130,15 @@ def _make_preview_downloader(start: int, end: int, album_index: int):
         def do_filter(self, detail):
             if detail.is_album():
                 album: JmAlbumDetail = detail
+                if len(album) == 0:
+                    return []
                 idx = max(0, min(_album_index - 1, len(album) - 1))
                 return [album[idx]]
 
             if detail.is_photo():
                 photo: JmPhotoDetail = detail
+                if len(photo) == 0:
+                    return []
                 s = max(0, _start)
                 e = _end if _end > 0 else len(photo)
                 e = min(e, len(photo))
@@ -88,9 +155,14 @@ def _make_preview_downloader(start: int, end: int, album_index: int):
 # 搜索 API
 # ──────────────────────────────────────────────
 
+def _new_jm_client(impl: str | None = None):
+    option = _apply_common_option_settings(JmOption.default(), impl=impl)
+    return option.new_jm_client()
+
+
 def JM_search(name: str) -> str:
     """关键字站内搜索，返回格式化文本（最多 30 条）。"""
-    client = JmOption.default().new_jm_client()
+    client = _new_jm_client()
     page: JmSearchPage = client.search_site(search_query=name, page=1)
     lines = []
     for album_id, title in page:
@@ -109,7 +181,7 @@ def JM_search_with_covers(
     """
     带封面图的搜索，返回 [(album_id, title, cover_path_or_None), ...]。
     """
-    client = JmOption.default().new_jm_client()
+    client = _new_jm_client()
     page: JmSearchPage = client.search_site(search_query=name, page=1)
 
     id_title_list = []
@@ -122,11 +194,14 @@ def JM_search_with_covers(
     return download_covers_concurrent(id_title_list, anti_nsfw=anti_nsfw, max_workers=cover_workers)
 async def JM_search_id(comic_id) -> str:
     """通过车牌号查询本子标题（返回第一条结果）。"""
-    client = JmOption.default().new_jm_client()
-    page: JmSearchPage = client.search_site(search_query=str(comic_id), page=1)
-    for _, title in page:
-        return title
-    return str(comic_id)
+    def _query():
+        client = _new_jm_client()
+        page: JmSearchPage = client.search_site(search_query=str(comic_id), page=1)
+        for _, title in page:
+            return title
+        return str(comic_id)
+
+    return await asyncio.to_thread(_query)
 
 
 def JM_search_week() -> str:
@@ -141,7 +216,7 @@ def JM_search_month() -> list:
     if cache_key in _jm_month_cache:
         return _jm_month_cache[cache_key]
 
-    cl = JmOption.default().new_jm_client()
+    cl = _new_jm_client()
     result = []
     for page in cl.categories_filter_gen(
         page=1,
@@ -166,7 +241,7 @@ def JM_search_month() -> list:
 
 def JM_ranking_week(limit: int = 10) -> list[tuple[str, str]]:
     """本周热门榜，每次实时请求，返回 [(album_id, title), ...]。"""
-    cl = JmOption.default().new_jm_client()
+    cl = _new_jm_client()
     result = []
     for page in cl.categories_filter_gen(
         page=1,
@@ -184,7 +259,7 @@ def JM_ranking_week(limit: int = 10) -> list[tuple[str, str]]:
 
 def JM_ranking_today(limit: int = 10) -> list[tuple[str, str]]:
     """今日热门榜，每次实时请求，返回 [(album_id, title), ...]。"""
-    cl = JmOption.default().new_jm_client()
+    cl = _new_jm_client()
     result = []
     for page in cl.categories_filter_gen(
         page=1,
@@ -234,6 +309,36 @@ def download_covers_concurrent(
 # 下载 API
 # ──────────────────────────────────────────────
 
+def _run_with_client_fallbacks(
+    comic_id,
+    option_builder,
+    runner,
+    is_done,
+) -> None:
+    """按 默认API -> 备用API域名 -> HTML客户端 顺序尝试下载，直到产出有效结果。"""
+    attempts: list[tuple[str | None, list[str] | None, str]] = [(None, None, "default")]
+    for domain in _get_fallback_api_domains():
+        attempts.append(("api", [domain], f"api:{domain}"))
+    attempts.append(("html", None, "html"))
+
+    last_error: Exception | None = None
+    for impl, domain_list, label in attempts:
+        try:
+            option = option_builder(impl=impl, domain_list=domain_list)
+            runner(option)
+            if is_done():
+                return
+            last_error = None
+            _logger.warning("JM [%s] 使用客户端 (%s) 未获取到有效图片，尝试降级重试", comic_id, label)
+        except Exception as e:
+            last_error = e
+            _logger.warning("JM [%s] 使用客户端 (%s) 失败: %s", comic_id, label, e)
+
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"未能获取到本子 {comic_id} 的任何图片（可能该本子不存在、已下架或需要登录权限）")
+
+
 def downloadComic(
     comic_id,
     start: int = 1,
@@ -248,11 +353,13 @@ def downloadComic(
         comic_id    : 禁漫车牌号
         start       : 图片起始下标（1-based，含）
         end         : 图片结束下标（1-based，不含）；0 表示全部
-        anti_nsfw   : "black_and_white" / "gif" / "no_censor"
+        anti_nsfw   : "black_and_white" / "gif" / "no_censor" / "obfuscate"
         gif_compress: 是否压缩 gif
     """
-    temp_dir = f'data/pictures/benzi/temp{comic_id}'
+    temp_dir = os.path.abspath(f'data/pictures/benzi/temp{comic_id}_{random_str()}')
+    cache_dir = 'data/pictures/cache'
     os.makedirs(temp_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
 
     slice_start = max(0, start - 1)  # 外部 1-based → 内部 0-based
     slice_end = end
@@ -262,45 +369,68 @@ def downloadComic(
         end=slice_end,
         album_index=1,
     )
-    PreviewDownloader.use()
 
-    option = _load_option(base_dir=temp_dir)
-    jmcomic.download_album(comic_id, option)
-    jmcomic.JmDownloader.use()  # 恢复默认 Downloader
+    try:
+        _run_with_client_fallbacks(
+            comic_id=comic_id,
+            option_builder=lambda impl=None, domain_list=None: _load_option(
+                base_dir=temp_dir,
+                impl=impl,
+                domain_list=domain_list,
+                for_preview=True,
+            ),
+            runner=lambda option: jmcomic.download_album(
+                comic_id,
+                option,
+                downloader=PreviewDownloader,
+            ),
+            is_done=lambda: bool(_list_image_files(temp_dir)),
+        )
 
-    file_names = sorted(os.listdir(temp_dir))
-    new_files: list[str] = []
+        file_names = _list_image_files(temp_dir)
+        if not file_names:
+            raise RuntimeError(f"未能获取到本子 {comic_id} 的任何预览图片")
 
-    if anti_nsfw == "gif":
-        asyncio.run(process_folder(input_folder=temp_dir, output_folder=temp_dir))
-        for filename in sorted(os.listdir(temp_dir)):
-            if filename.lower().endswith('.gif'):
-                dst = f'data/pictures/cache/{random_str()}.gif'
-                shutil.move(os.path.join(temp_dir, filename), dst)
+        new_files: list[str] = []
+
+        if anti_nsfw == "gif":
+            asyncio.run(process_folder(input_folder=temp_dir, output_folder=temp_dir))
+            for filename in sorted(os.listdir(temp_dir)):
+                if filename.lower().endswith('.gif'):
+                    dst = f'{cache_dir}/{random_str()}.gif'
+                    shutil.move(os.path.join(temp_dir, filename), dst)
+                    new_files.append(dst)
+            if gif_compress and new_files:
+                asyncio.run(compress_gifs(new_files))
+
+        elif anti_nsfw == "black_and_white":
+            for fname in file_names:
+                dst = f'{cache_dir}/{random_str()}.png'
+                with Image.open(os.path.join(temp_dir, fname)) as img:
+                    img.convert('1').save(dst)
                 new_files.append(dst)
-        if gif_compress:
-            asyncio.run(compress_gifs(new_files))
 
-    elif anti_nsfw == "black_and_white":
-        for fname in file_names:
-            img = Image.open(os.path.join(temp_dir, fname)).convert('1')
-            dst = f'data/pictures/cache/{random_str()}.png'
-            img.save(dst)
-            new_files.append(dst)
+        elif anti_nsfw == "no_censor":
+            for fname in file_names:
+                ext = os.path.splitext(fname)[1] or '.jpg'
+                dst = f'{cache_dir}/{comic_id}_{random_str()}{ext}'
+                shutil.move(os.path.join(temp_dir, fname), dst)
+                new_files.append(dst)
 
-    elif anti_nsfw == "no_censor":
-        for fname in file_names:
-            dst = os.path.join('data/pictures/cache', fname)
-            shutil.move(os.path.join(temp_dir, fname), dst)
-            new_files.append(dst)
-    elif anti_nsfw == "obfuscate":
-        for fname in file_names:
-            dst = f'data/pictures/cache/{random_str()}.png'
-            img = Image.open(os.path.join(temp_dir, fname))
-            obfuscated_img = obfuscate_cover(img)
-            obfuscated_img.save(dst, format="PNG")
-            new_files.append(dst)
-    return new_files
+        elif anti_nsfw == "obfuscate":
+            for fname in file_names:
+                dst = f'{cache_dir}/{random_str()}.png'
+                with Image.open(os.path.join(temp_dir, fname)) as img:
+                    obfuscated_img = obfuscate_cover(img)
+                    obfuscated_img.save(dst, format="PNG")
+                new_files.append(dst)
+
+        else:
+            raise ValueError(f"不支持的 anti_nsfw 模式: {anti_nsfw}")
+
+        return new_files
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 def downloadALLAndToPdf(comic_id, save_path: str) -> str:
@@ -308,15 +438,38 @@ def downloadALLAndToPdf(comic_id, save_path: str) -> str:
     全本下载并导出为 PDF。
     返回值：PDF 文件路径（不含 .pdf 后缀，兼容调用方的 f"{r}.pdf" 拼接写法）。
     """
-    download_album(
-        str(comic_id),
-        extra=Feature.export_pdf(
-            pdf_dir=save_path,
-            filename_rule='Aid',
-            delete_original_file=True,
-        ),
-    )
-    return os.path.join(save_path, str(comic_id))
+    os.makedirs(save_path, exist_ok=True)
+    comic_id_str = str(comic_id)
+    work_dir = os.path.abspath(os.path.join(save_path, f".tmp_{comic_id_str}_{random_str()}"))
+    os.makedirs(work_dir, exist_ok=True)
+    temp_pdf = os.path.join(work_dir, f"{comic_id_str}.pdf")
+    final_pdf = os.path.join(save_path, f"{comic_id_str}.pdf")
+
+    try:
+        _run_with_client_fallbacks(
+            comic_id=comic_id_str,
+            option_builder=lambda impl=None, domain_list=None: _apply_common_option_settings(
+                JmOption.default(),
+                base_dir=work_dir,
+                impl=impl,
+                domain_list=domain_list,
+            ),
+            runner=lambda option: download_album(
+                comic_id_str,
+                option=option,
+                extra=Feature.export_pdf(
+                    pdf_dir=work_dir,
+                    filename_rule='Aid',
+                    delete_original_file=True,
+                ),
+            ),
+            is_done=lambda: os.path.isfile(temp_pdf) and os.path.getsize(temp_pdf) > 0,
+        )
+        shutil.move(temp_pdf, final_pdf)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    return os.path.join(save_path, comic_id_str)
 
 
 #上传下载文件至openlist指定文件夹中
@@ -445,9 +598,11 @@ class OpenListClient:
         return return_json
 
 async def get_jm_name(jm_id,client=None):
-    if client is None:
-        client = JmOption.default().new_jm_client()
-    Detail = client.get_album_detail(jm_id)
+    def _fetch():
+        c = client or _new_jm_client()
+        return c.get_album_detail(jm_id)
+
+    Detail = await asyncio.to_thread(_fetch)
     pprint.pprint(Detail)
     #print(Detail.name)
     Detail.name = Detail.name.replace('–', '-')
@@ -458,11 +613,12 @@ async def get_jm_name(jm_id,client=None):
     return Detail.name
 
 async def check_jm_multiple(jm_id,client=None):
-    if client is None:
-        client = JmOption.default().new_jm_client()
-    Detail = client.get_album_detail(jm_id)
-    if len(Detail.episode_list) > 1: return True
-    else: return False
+    def _fetch():
+        c = client or _new_jm_client()
+        return c.get_album_detail(jm_id)
+
+    Detail = await asyncio.to_thread(_fetch)
+    return len(Detail.episode_list) > 1
 
 async def test(jm_id=592082):
     headers = { "Content-Type": "application/json" }

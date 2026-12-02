@@ -283,6 +283,11 @@ class MilkyAdapter:
                 ob_segs.append({"type": "file", "data": {
                     "file": sdata.get("file_id", ""), "name": sdata.get("file_name", ""),
                     "file_id": sdata.get("file_id", ""), "file_size": sdata.get("file_size", 0)}})
+            elif stype == "forward":
+                ob_segs.append({
+                    "type": "forward",
+                    "data": {"id": str(sdata.get("forward_id") or sdata.get("id") or "")}
+                })
             elif stype == "market_face":
                 ob_segs.append({
                     "type": "mface",

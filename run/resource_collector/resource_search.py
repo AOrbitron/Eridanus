@@ -484,6 +484,32 @@ async def jm_search(bot,event,config,search_topic):
 
     asyncio.create_task(_call_search())
     return {"status": "running", "message": "任务已在后台启动，请耐心等待结果"}
+def _get_peer_id(event):
+    group_id = getattr(event, "group_id", None)
+    return group_id if group_id is not None else event.user_id
+
+
+def _is_banned_comic(comic_id, jm_cfg: dict) -> bool:
+    ban_set = {str(item) for item in (jm_cfg.get("jm_ban") or [])}
+    return str(comic_id) in ban_set
+
+
+async def _register_operating(bot, event, comic_key: str) -> bool:
+    """登记下载/预览占用；若已被占用则加入等待列表并返回 False。"""
+    global operating
+    peer_id = _get_peer_id(event)
+    if comic_key in operating:
+        waiting_peers = [pid for pid, _ in operating[comic_key]]
+        if peer_id not in waiting_peers:
+            operating[comic_key].append((peer_id, event))
+            await bot.send(event, "相关文件占用中，请等待...", True)
+        else:
+            await bot.send(event, "已有相关文件占用，请稍等", True)
+        return False
+    operating[comic_key] = [(peer_id, event)]
+    return True
+
+
 async def jm_download(bot,event,config,comic_id):
     user_info = await get_user(event.user_id)
     if user_info.permission < config.resource_collector.config["jmcomic"]["jm_comic_download_level"]:
@@ -492,77 +518,80 @@ async def jm_download(bot,event,config,comic_id):
 
     async def _call_download():
         global operating
-        if comic_id in config.resource_collector.config["JMComic"]["jm_ban"]:
-            answers = config.resource_collector.config["JMComic"]["ban_answer"]
+        jm_cfg = config.resource_collector.config["JMComic"]
+        if _is_banned_comic(comic_id, jm_cfg):
+            answers = jm_cfg["ban_answer"]
             await bot.send(event, answers[random.randint(0, len(answers) - 1)], True)
             return
 
-
-        if hasattr(event, "group_id"):
-            temp_id = event.group_id
-        else:
-            temp_id = event.user_id
-        if comic_id in operating:
-            if temp_id not in operating[comic_id]:
-                operating[comic_id].append(temp_id)
-                await bot.send(event, "相关文件占用中，请等待...", True)
-            else:
-                await bot.send(event, "本群已有相关文件占用，请稍等", True)
+        comic_key = str(comic_id)
+        if not await _register_operating(bot, event, comic_key):
             return
-        operating[comic_id] = [temp_id]
+
         try:
             msg = await bot.send(event, "已启用线程,请等待下载完成", True)
             await delay_recall(bot, msg)
             #新增一个判断，当下载的本子有多个时直接拒绝
-            if config.resource_collector.config["JMComic"]["禁止批量下载"]:
+            if jm_cfg["禁止批量下载"]:
                 if await check_jm_multiple(comic_id):
-                    msg = await bot.send(event, "检测到该jm包含多个本子，拒绝下载喵", True)
-                    #await delay_recall(bot, msg)
+                    await bot.send(event, "检测到该jm包含多个本子，拒绝下载喵", True)
                     return
 
             loop = asyncio.get_running_loop()
-            with ThreadPoolExecutor() as executor:
-                r = await loop.run_in_executor(
-                    executor, downloadALLAndToPdf, comic_id,
-                    config.resource_collector.config["JMComic"]["savePath"],
+            try:
+                with ThreadPoolExecutor() as executor:
+                    await loop.run_in_executor(
+                        executor, downloadALLAndToPdf, comic_id,
+                        jm_cfg["savePath"],
+                    )
+                bot.logger.info(
+                    f"下载完成，车牌号：{comic_id} \n保存路径：{jm_cfg['savePath']} {comic_id} "
                 )
-            bot.logger.info(
-                f"下载完成，车牌号：{comic_id} \n保存路径：{config.resource_collector.config['JMComic']['savePath']} {comic_id} "
-            )
-        except Exception as e:
-            bot.logger.error(e)
-            await bot.send(event, "下载失败", True)
-        try:
+            except Exception as e:
+                bot.logger.error(f"JM下载失败 ({comic_id}): {e}")
+                await bot.send(event, f"下载失败：{e}", True)
+                return
+
+            raw_pdf_path = f"{jm_cfg['savePath']}/{comic_id}.pdf"
+            if not os.path.isfile(raw_pdf_path):
+                bot.logger.error(f"JM下载后未找到PDF文件: {raw_pdf_path}")
+                await bot.send(event, "下载失败：未生成 PDF 文件", True)
+                return
+
             # 判断发送目标是否为 Telegram / WebUI / Android 等无审核限制渠道
             is_unrestricted_target = (
                 getattr(event, "adapter_source", None) in ("telegram", "webui", "android")
                 or getattr(event, "from_secondary", False)
-                or any(str(gid).startswith("11111") or str(gid) in ("879886836", "222222") for gid in operating.get(comic_id, []))
+                or any(
+                    str(gid).startswith("11111") or str(gid) in ("879886836", "222222")
+                    for gid, _ in operating.get(comic_key, [])
+                )
             )
 
             # TG/WebUI/Android 环境下不需要加密，直接使用原始 PDF
-            should_encrypt = config.resource_collector.config['JMComic']["autoEncrypt"] and not is_unrestricted_target
+            should_encrypt = jm_cfg["autoEncrypt"] and not is_unrestricted_target
             if should_encrypt:
                 encryptor = AsyncPDFEncryptor()
                 try:
+                    encrypted_pdf_path = f"{jm_cfg['savePath']}/{comic_id}_encrypted.pdf"
                     await encryptor.encrypt_pdf_file(
-                        f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}.pdf",
-                        f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}_encrypted.pdf",
+                        raw_pdf_path,
+                        encrypted_pdf_path,
                         f"{comic_id}",
                     )
-                    pdf_path = f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}_encrypted.pdf"
+                    pdf_path = encrypted_pdf_path
                 except Exception as e:
                     bot.logger.error(f"encrypt_pdf_file error:{e}")
                     traceback.print_exc()
-                    pdf_path = f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}.pdf"
+                    pdf_path = raw_pdf_path
             else:
                 if is_unrestricted_target:
                     bot.logger.info("JM下载：检测到目标渠道为 Telegram/WebUI/Android，已免除 PDF 加密")
-                pdf_path = f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}.pdf"
+                pdf_path = raw_pdf_path
 
             msg_pdf = f"加密成功喵，密码：{comic_id}"
             # 这里压缩PDF，以免过大
-            if config.resource_collector.config["JMComic"]["pdg_compress"] is True:
+            if jm_cfg["pdg_compress"] is True:
                 # 首先检查该库有无正确安装
                 Ghostscript_installed_check = False
                 cmds = ['gs', 'gswin64c', 'gswin32c']  # 常见Ghostscript命令
@@ -576,7 +605,7 @@ async def jm_download(bot,event,config,comic_id):
                         pass
                 if Ghostscript_installed_check:
                     bot.logger.info('开始压缩下载的pdf文件')
-                    pdf_path_cache = f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}_cache.pdf"
+                    pdf_path_cache = f"{jm_cfg['savePath']}/{comic_id}_cache.pdf"
                     dpi = 72
                     cmd = [
                         'gs',
@@ -600,62 +629,58 @@ async def jm_download(bot,event,config,comic_id):
                 else:
                     bot.logger.error("Ghostscript 未安装或命令未添加到环境变量。")
             # #重命名文件
-            if config.resource_collector.config["JMComic"]["is_rename"] is True:
+            if jm_cfg["is_rename"] is True:
                 bot.logger.info('开始重命名本子')
                 jm_name = await get_jm_name(comic_id)
-                pdf_path_rename = f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}_{jm_name}.pdf"
+                pdf_path_rename = f"{jm_cfg['savePath']}/{comic_id}_{jm_name}.pdf"
                 shutil.copy(pdf_path, pdf_path_rename)
                 pdf_path = pdf_path_rename
 
             # 新增Openlist上传方式
-            for group_id in operating[comic_id]:
-                event.group_id = group_id
-                if config.resource_collector.config["JMComic"]["openlist"]["enable"] is True:
+            targets = list(operating.get(comic_key, []))
+            for _, target_event in targets:
+                if jm_cfg["openlist"]["enable"] is True:
                     bot.logger.info('使用Openlist上传喵')
                     OpenList = OpenListClient(
-                        config.resource_collector.config["JMComic"]["openlist"]["base_url"],
-                        config.resource_collector.config["JMComic"]["openlist"]["username"],
-                        config.resource_collector.config["JMComic"]["openlist"]["password"])
+                        jm_cfg["openlist"]["base_url"],
+                        jm_cfg["openlist"]["username"],
+                        jm_cfg["openlist"]["password"])
                     info = await OpenList.login()
                     bot.logger.info('Openlist登录成功，开始上传')
                     if info['status'] is False:
-                        await bot.send(event, info['msg'])
+                        await bot.send(target_event, info['msg'])
                         return
-                    info = await OpenList.upload_file(pdf_path,
-                                                      config.resource_collector.config["JMComic"]["openlist"][
-                                                          "upload_dir"])
+                    info = await OpenList.upload_file(pdf_path, jm_cfg["openlist"]["upload_dir"])
                     if info['status'] is False:
-                        await bot.send(event, info['msg'])
+                        await bot.send(target_event, info['msg'])
                         return
-                    base_url = config.resource_collector.config["JMComic"]["openlist"]["base_url"] + \
-                               config.resource_collector.config["JMComic"]["openlist"]["upload_dir"]
+                    base_url = jm_cfg["openlist"]["base_url"] + jm_cfg["openlist"]["upload_dir"]
                     msg_pdf = f"请前往此网址查看：\n{base_url}"
-                    await bot.send(event, msg_pdf)
+                    await bot.send(target_event, msg_pdf)
                     await OpenList.logout()
                 else:
-                    msg = await bot.send(event, "下载完成了( >ρ< )。请等待上传完成。")
+                    msg = await bot.send(target_event, "下载完成了( >ρ< )。请等待上传完成。")
                     if not os.path.exists('/mnt/video_disk/temp/JM'):
-                        await bot.send(event, File(file=pdf_path))
-                    if config.resource_collector.config["JMComic"]["autoEncrypt"] and not is_unrestricted_target:
-                        await bot.send(event, msg_pdf)
+                        await bot.send(target_event, File(file=pdf_path))
+                    if jm_cfg["autoEncrypt"] and not is_unrestricted_target:
+                        await bot.send(target_event, msg_pdf)
                     await delay_recall(bot, msg)
             bot.logger.info("移除下载任务缓存")
-            operating.pop(comic_id, None)
-            if config.resource_collector.config['JMComic']["autoClearPDF"]:
+            operating.pop(comic_key, None)
+            if jm_cfg["autoClearPDF"]:
                 await wait_and_delete_file(
                     bot,
-                    file_path=f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}.pdf",
+                    file_path=raw_pdf_path,
                 )
-                if config.resource_collector.config['JMComic']["autoEncrypt"]:
+                if jm_cfg["autoEncrypt"]:
                     await wait_and_delete_file(
                         bot,
-                        file_path=f"{config.resource_collector.config['JMComic']['savePath']}/{comic_id}_encrypted.pdf",
+                        file_path=f"{jm_cfg['savePath']}/{comic_id}_encrypted.pdf",
                     )
         except Exception as e:
             bot.logger.error(e)
         finally:
-            if comic_id in operating:
-                operating.pop(comic_id)
+            operating.pop(comic_key, None)
 
 
     asyncio.create_task(_call_download())
@@ -663,86 +688,84 @@ async def jm_download(bot,event,config,comic_id):
 async def jm_preview(bot, event, config, comic_id=607279,mode_check='preview'):
     async def _call_jm():
         global operating
-        if comic_id in config.resource_collector.config["JMComic"]["jm_ban"]:
-            answers = config.resource_collector.config["JMComic"]["ban_answer"]
+        jm_cfg = config.resource_collector.config["JMComic"]
+        if _is_banned_comic(comic_id, jm_cfg):
+            answers = jm_cfg["ban_answer"]
             await bot.send(event, answers[random.randint(0, len(answers) - 1)], True)
             return
-        if hasattr(event, "group_id"):
-            temp_id = event.group_id
-        else:
-            temp_id = event.user_id
-        if comic_id in operating:
-            if event.group_id not in operating[comic_id]:
-                operating[comic_id].append(event.group_id)
-                await bot.send(event, "相关文件占用中，请等待...", True)
-            else:
-                await bot.send(event, "已有相关文件占用，请稍等", True)
+
+        comic_key = str(comic_id)
+        if not await _register_operating(bot, event, comic_key):
             return
-        event.group_id = temp_id
-        operating[comic_id] = [event.group_id]
-        bot.logger.info(f"JM验车 {comic_id}")
-        if mode_check in ['preview']:
-            msg = await bot.send(event, "下载中...稍等喵", True)
-            await delay_recall(bot, msg)
-        if config.resource_collector.config["JMComic"]["openlist"]["enable"] is True:
-            anti_nsfw = 'no_censor'
-        else:
-            # 主bot接入公开平台需对图片脱敏；副bot/Telegram/WebUI/Android 等内部通道无需，直接返回原图。
-            anti_nsfw = config.resource_collector.config["JMComic"]["anti_nsfw"]
-            if getattr(event, "adapter_source", None) in ("telegram", "webui", "android") or getattr(event, "from_secondary", False):
-                anti_nsfw = "no_censor"
-                bot.logger.info("JM预览：来源为 Telegram/WebUI/Android，免除图片混淆，返回原图")
+
         try:
-            loop = asyncio.get_running_loop()
-            with ThreadPoolExecutor() as executor:
-                png_files = await loop.run_in_executor(
-                    executor, downloadComic, comic_id, 1,
-                    config.resource_collector.config["JMComic"]["previewPages"],
-                    anti_nsfw,
-                    config.resource_collector.config["JMComic"]["gif_compress"],
-                )
-        except Exception as e:
-            bot.logger.error(e)
-            await bot.send(event, "下载失败", True)
-            operating.pop(comic_id)
-            return
-        if config.resource_collector.config["JMComic"]["openlist"]["enable"] is True:
-            bot.logger.info('使用Openlist上传喵')
-            OpenList = OpenListClient(
-                config.resource_collector.config["JMComic"]["openlist"]["base_url"],
-                config.resource_collector.config["JMComic"]["openlist"]["username"],
-                config.resource_collector.config["JMComic"]["openlist"]["password"])
-            info = await OpenList.login()
-            bot.logger.info('Openlist登录成功，开始上传')
-            if info['status'] is False:
-                await bot.send(event, info['msg'])
+            bot.logger.info(f"JM验车 {comic_id}")
+            if mode_check in ['preview']:
+                msg = await bot.send(event, "下载中...稍等喵", True)
+                await delay_recall(bot, msg)
+            if jm_cfg["openlist"]["enable"] is True:
+                anti_nsfw = 'no_censor'
+            else:
+                # 主bot接入公开平台需对图片脱敏；副bot/Telegram/WebUI/Android 等内部通道无需，直接返回原图。
+                anti_nsfw = jm_cfg["anti_nsfw"]
+                if getattr(event, "adapter_source", None) in ("telegram", "webui", "android") or getattr(event, "from_secondary", False):
+                    anti_nsfw = "no_censor"
+                    bot.logger.info("JM预览：来源为 Telegram/WebUI/Android，免除图片混淆，返回原图")
+            try:
+                loop = asyncio.get_running_loop()
+                with ThreadPoolExecutor() as executor:
+                    png_files = await loop.run_in_executor(
+                        executor, downloadComic, comic_id, 1,
+                        jm_cfg["previewPages"],
+                        anti_nsfw,
+                        jm_cfg["gif_compress"],
+                    )
+            except Exception as e:
+                bot.logger.error(f"JM预览下载失败 ({comic_id}): {e}")
+                await bot.send(event, f"下载失败：{e}", True)
                 return
-            # msg = await bot.send(event, "下载完成了，请等待上传完成喵。")
-            folder_path = config.resource_collector.config["JMComic"]["openlist"]["upload_dir"] + f'/cache/{comic_id}'
-            for img_path in png_files:
-                info = await OpenList.upload_file(img_path, folder_path)
+
+            if not png_files:
+                bot.logger.warning(f"JM预览未获取到图片: {comic_id}")
+                await bot.send(event, f"未能获取到本子 {comic_id} 的预览图片（可能不存在、已下架或需要登录）", True)
+                return
+
+            if jm_cfg["openlist"]["enable"] is True:
+                bot.logger.info('使用Openlist上传喵')
+                OpenList = OpenListClient(
+                    jm_cfg["openlist"]["base_url"],
+                    jm_cfg["openlist"]["username"],
+                    jm_cfg["openlist"]["password"])
+                info = await OpenList.login()
+                bot.logger.info('Openlist登录成功，开始上传')
                 if info['status'] is False:
                     await bot.send(event, info['msg'])
                     return
-            base_url = config.resource_collector.config["JMComic"]["openlist"]["base_url"] + folder_path
-            msg_pdf = f"请前往此网址查看：\n{base_url}"
-            await bot.send(event, msg_pdf)
-            # await delay_recall(bot, msg)
-            await OpenList.logout()
-        else:
-            cmList = []
-            bot.logger.info(png_files)
-            cmList.append(Node(content=[Text(
-                f"车牌号：{comic_id} \nbot仅提供本子部分页面预览。\n图片已经过处理，但不保证百分百不被吞。预览是黑色是正常的，点进去查看"
-            )]))
-            shutil.rmtree(f"data/pictures/benzi/temp{comic_id}")
-
-            for path in png_files:
-                cmList.append(Node(content=[Image(file=path)]))
-            for group_id in operating[comic_id]:
-                event.group_id = group_id
-                await bot.send(event, cmList)
-        operating.pop(comic_id)
+                folder_path = jm_cfg["openlist"]["upload_dir"] + f'/cache/{comic_id}'
+                for img_path in png_files:
+                    info = await OpenList.upload_file(img_path, folder_path)
+                    if info['status'] is False:
+                        await bot.send(event, info['msg'])
+                        return
+                base_url = jm_cfg["openlist"]["base_url"] + folder_path
+                msg_pdf = f"请前往此网址查看：\n{base_url}"
+                for _, target_event in list(operating.get(comic_key, [])):
+                    await bot.send(target_event, msg_pdf)
+                await OpenList.logout()
+            else:
+                cmList = []
+                bot.logger.info(png_files)
+                cmList.append(Node(content=[Text(
+                    f"车牌号：{comic_id} \nbot仅提供本子部分页面预览。\n图片已经过处理，但不保证百分百不被吞。预览是黑色是正常的，点进去查看"
+                )]))
+                for path in png_files:
+                    cmList.append(Node(content=[Image(file=path)]))
+                for _, target_event in list(operating.get(comic_key, [])):
+                    await bot.send(target_event, cmList)
+        except Exception as e:
+            bot.logger.error(f"JM预览异常 ({comic_id}): {e}")
+        finally:
+            operating.pop(comic_key, None)
 
 
     user_info = await get_user(event.user_id)
@@ -903,8 +926,8 @@ def main(bot, config):
                     context = ['正在随机ing，请稍等喵~~', '正在翻找好看的本子喵~', '嘿嘿，JM，启动！！！！', '正在翻找JM.jpg',
                                '有色色！我来了', 'hero来了喵~~', '了解~', '全力色色ing~']
                     await bot.send(event, random.choice(context))
-                    context = JM_search_month()
-                    comic_id = context[random.randint(1, len(context)) - 1]
+                    context = await asyncio.to_thread(JM_search_month)
+                    comic_id = random.choice(context)
                     mode_check = 'random'
             except Exception as e:
                 logger.error(e)
