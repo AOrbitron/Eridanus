@@ -1,0 +1,37 @@
+# meme-generator 表情包插件（默认关闭）
+# 内置生成引擎：用 Pillow 兼容层直接执行 meme 定义，无需外部服务或额外依赖。
+# 本文件由 YAMLManager 加载为 config.giftoolbox["meme.config"]；改动后会自动热重载插件。
+
+enable: false                  # 默认关闭，改成 true 才会加载功能、扫描 memes 与响应指令
+enable_private: true           # 是否响应私聊消息
+
+host: "http://127.0.0.1:2233"  # 预留：当前使用内置引擎，此地址不再请求；保留供未来扩展
+
+# 表情素材 / 定义目录：相对路径基于 Eridanus 根目录。
+# 服务自身的 meme 定义（Python 模块，来自 meme-generator 的“加载其他表情”机制）也放在这里，
+# 通过服务 config.toml 的 [meme] meme_dirs 指向本目录。
+memes_dir: "data/pictures/giftoolbox/memes"
+
+# 生成结果缓存目录（与 giftoolbox 其他缓存同处一个父目录）
+cache_dir: "data/pictures/giftoolbox"
+
+# 帮助指令触发词（需完整匹配，防止误触）
+help_triggers:
+- meme帮助
+- meme菜单
+refresh_triggers:
+- meme刷新
+prefixes:
+- /
+- '#'
+- ＃
+help_debounce_seconds: 3
+
+# 每页菜单图片显示多少条指令；一张图容纳不下时自动分页，以聊天记录形式发送
+menu_page_size: 100
+
+# 菜单索引缓存文件名（记录扫描到的 memes 指纹，避免每次重复生成菜单）
+menu_index_name: "meme_menu_index.json"
+
+# 请求 meme-generator 服务时的超时（秒）
+request_timeout: 30
