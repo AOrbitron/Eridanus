@@ -254,17 +254,12 @@ class _MemeFeature:
         await self.bot.send(event, [Image(file=path)])
 
     def _match(self, text):
-        """最长关键词优先，避免 '摸' 抢先匹配 '摸头'。"""
-        best = None
+        """整句精确匹配关键词，避免 '撅（）' 这类以指令开头的聊天误触。"""
         for meme in self.memes:
             for keyword in meme.get("keywords") or []:
-                if text.startswith(keyword) and (best is None or len(keyword) > len(best[0])):
-                    best = (keyword, meme)
-        if not best:
-            return None
-        keyword, meme = best
-        args = text[len(keyword):].strip()
-        return {"key": meme.get("key") or keyword, "args": args, "meme": meme}
+                if text == str(keyword).strip():
+                    return {"key": meme.get("key") or keyword, "args": "", "meme": meme}
+        return None
 
     async def _download(self, source, cfg):
         source = str(source)
