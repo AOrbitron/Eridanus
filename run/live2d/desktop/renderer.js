@@ -1174,9 +1174,39 @@ function restartProactiveCopilotLoop() {
   }, intervalMs);
 }
 
-// ---------- webui /api/ws ----------
+// ---------- webui /api/ws（单连接防叠加 + 帧去重） ----------
+
+let _wsGen = 0;
+let _wsReconnectTimer = 0;
+const _recentBotFrames = new Map();
+
+function _isDuplicateBotFrame(m, segs) {
+  const now = Date.now();
+  for (const [k, ts] of _recentBotFrames.entries()) {
+    if (now - ts > 5000) _recentBotFrames.delete(k);
+  }
+  const key = (m && m.echo ? `e:${m.echo}` : `s:${JSON.stringify(segs)}`);
+  if (_recentBotFrames.has(key)) return true;
+  _recentBotFrames.set(key, now);
+  return false;
+}
 
 function connectWebui() {
+  if (_wsReconnectTimer) {
+    window.clearTimeout(_wsReconnectTimer);
+    _wsReconnectTimer = 0;
+  }
+  if (state.webuiWs) {
+    const old = state.webuiWs;
+    state.webuiWs = null;
+    old.onopen = null;
+    old.onmessage = null;
+    old.onclose = null;
+    old.onerror = null;
+    try { old.close(); } catch (e) { /* ignore */ }
+  }
+  const gen = ++_wsGen;
+
   let url;
   if (IS_WEB) {
     const proto = location.protocol === "https:" ? "wss" : "ws";
@@ -1190,21 +1220,25 @@ function connectWebui() {
     const w = state.config.webui || { host: "127.0.0.1", port: 5007 };
     url = `ws://${w.host || "127.0.0.1"}:${w.port || 5007}/api/ws`;
   }
-  let ws;
 
   const connect = () => {
-    ws = new WebSocket(url);
+    if (gen !== _wsGen) return;
+    const ws = new WebSocket(url);
     state.webuiWs = ws;
     ws.onopen = () => {
+      if (gen !== _wsGen) { try { ws.close(); } catch (e) { /* ignore */ } return; }
       console.log("[live2d] 已连接对话后端", url);
     };
     ws.onmessage = (msg) => {
+      if (gen !== _wsGen) return;
       let frame;
       try { frame = JSON.parse(msg.data); } catch (err) { return; }
       handleWebuiFrame(frame);
     };
     ws.onclose = () => {
-      window.setTimeout(connect, 2000);
+      if (gen !== _wsGen) return;
+      if (state.webuiWs === ws) state.webuiWs = null;
+      _wsReconnectTimer = window.setTimeout(connect, 2000);
     };
     ws.onerror = () => {
       try { ws.close(); } catch (e) { /* ignore */ }
@@ -1230,7 +1264,7 @@ function handleWebuiFrame(t) {
   const m = t.action ? t : t.message;
   if (!m || Array.isArray(m) || typeof m !== "object") return;
   const segs = extractBotSegments(m);
-  if (segs.length) renderBotSegments(segs);
+  if (segs.length && !_isDuplicateBotFrame(m, segs)) renderBotSegments(segs);
 }
 
 function extractBotSegments(m) {

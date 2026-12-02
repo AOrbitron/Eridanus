@@ -106,8 +106,7 @@ async def trigger_live2d_action(
         expression=expression,
         reset_expression=reset_expression,
     )
-    # 成功执行时返回 None：若本轮已有正文输出，llm_client 会直接结束工具循环，
-    # 避免把 {"ok": true} 回传给模型触发第二轮重复生成相同回复；仅在无正文时续聊。
-    if res.get("ok"):
-        return None
-    return json.dumps(res, ensure_ascii=False)
+    if not res.get("ok"):
+        logger.debug(f"[Live2DBridge] 动作/表情控制跳过: {res.get('error')}")
+    # 始终返回 None：动作属于旁路效果，避免返回 JSON 导致大模型在已有正文后继续二轮吐出重复吐槽
+    return None

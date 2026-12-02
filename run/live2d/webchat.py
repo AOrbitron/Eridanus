@@ -14,6 +14,7 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -499,6 +500,10 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         except Exception as e:
             return jsonify({"error": str(e)}), 502
 
+    _tts_dedup_lock = threading.Lock()
+    _tts_inflight: dict[tuple[str, str, str], dict] = {}
+    _tts_cache: dict[tuple[str, str, str], tuple[float, bytes]] = {}
+
     @app.route("/live2dchat/tts", methods=["POST"])
     @_require_auth(allow_loopback=True)
     def live2dchat_tts():
@@ -513,6 +518,31 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         speaker = str(body.get("speaker") or tts_ep.get("speaker") or "").strip()
         provider = str(body.get("provider") or tts_ep.get("provider") or "auto").lower()
 
+        cache_key = (provider, speaker, text)
+        now = time.time()
+        is_owner = False
+        slot: Optional[dict] = None
+        with _tts_dedup_lock:
+            expired = [k for k, (ts, _) in _tts_cache.items() if now - ts > 15.0]
+            for k in expired:
+                _tts_cache.pop(k, None)
+            cached = _tts_cache.get(cache_key)
+            if cached and (now - cached[0]) <= 15.0:
+                return Response(cached[1], mimetype="audio/wav")
+            slot = _tts_inflight.get(cache_key)
+            if slot is None:
+                slot = {"ev": threading.Event(), "bytes": None, "err": None}
+                _tts_inflight[cache_key] = slot
+                is_owner = True
+
+        if not is_owner and slot is not None:
+            slot["ev"].wait(timeout=45.0)
+            if slot["err"] is not None:
+                return jsonify({"error": str(slot["err"])}), 502
+            if slot["bytes"] is not None:
+                return Response(slot["bytes"], mimetype="audio/wav")
+            return jsonify({"error": "TTS 等待超时"}), 504
+
         try:
             if provider == "gpt_sovits" and tts_ep.get("api_base"):
                 audio_bytes = _synthesize_with_sovits(text, tts_ep)
@@ -521,11 +551,21 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
             elif tts_ep.get("api_base"):
                 audio_bytes = _synthesize_with_sovits(text, tts_ep)
             else:
-                return jsonify({"error": "TTS 端点或 API Key 未配置"}), 503
+                slot["err"] = "TTS 端点或 API Key 未配置"
+                return jsonify({"error": slot["err"]}), 503
+            slot["bytes"] = audio_bytes
+            with _tts_dedup_lock:
+                _tts_cache[cache_key] = (time.time(), audio_bytes)
             return Response(audio_bytes, mimetype="audio/wav")
         except Exception as e:
+            slot["err"] = str(e)
             logger.warning(f"[Live2D TTS] 合成失败: {e}")
             return jsonify({"error": str(e)}), 502
+        finally:
+            with _tts_dedup_lock:
+                if _tts_inflight.get(cache_key) is slot:
+                    _tts_inflight.pop(cache_key, None)
+            slot["ev"].set()
 
     _last_copilot_state = {"sig": "", "ts": 0.0}
     _IGNORED_COPILOT_PROCS = {
