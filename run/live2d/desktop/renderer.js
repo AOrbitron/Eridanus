@@ -560,7 +560,7 @@ async function synthesizeTTS(text) {
   return await resp.arrayBuffer();
 }
 
-// ---------- 气泡 ----------
+// ---------- 气泡（智能避让面部，避免表情包遮脸） ----------
 
 function _extendBubbleTimeout(durationMs) {
   if (state.bubbleTimer) window.clearTimeout(state.bubbleTimer);
@@ -575,26 +575,115 @@ function _showBubbleEl(durationMs) {
   _extendBubbleTimeout(durationMs);
 }
 
+function rectIntersectionArea(a, b) {
+  if (!a || !b) return 0;
+  const x0 = Math.max(a.x, b.x);
+  const y0 = Math.max(a.y, b.y);
+  const x1 = Math.min(a.x + a.width, b.x + b.width);
+  const y1 = Math.min(a.y + a.height, b.y + b.height);
+  return Math.max(0, x1 - x0) * Math.max(0, y1 - y0);
+}
+
+function getHeadViewportRect(model, modelBounds) {
+  try {
+    const im = model && model.internalModel;
+    const core = im && im.coreModel;
+    if (im && core && im.localTransform && model.transform && model.transform.worldTransform) {
+      let idx = -1;
+      for (const id of ["DREFTouchBoxHead", "face", "lian", "H_qianfa1", "toufa5"]) {
+        const cand = typeof core.getDrawableIndex === "function" ? core.getDrawableIndex(id) : -1;
+        if (cand >= 0) { idx = cand; break; }
+      }
+      if (idx >= 0 && typeof im.getDrawableBounds === "function") {
+        const db = im.getDrawableBounds(idx);
+        const p1 = new PIXI.Point(db.x, db.y);
+        const p2 = new PIXI.Point(db.x + db.width, db.y + db.height);
+        im.localTransform.apply(p1, p1);
+        model.transform.worldTransform.apply(p1, p1);
+        im.localTransform.apply(p2, p2);
+        model.transform.worldTransform.apply(p2, p2);
+        const minX = Math.min(p1.x, p2.x);
+        const minY = Math.min(p1.y, p2.y);
+        const w = Math.max(24, Math.abs(p2.x - p1.x));
+        const h = Math.max(24, Math.abs(p2.y - p1.y));
+        return { x: minX - 10, y: minY - 6, width: w + 20, height: h + 16 };
+      }
+    }
+  } catch (e) { /* fallback below */ }
+  return {
+    x: modelBounds.x + modelBounds.width * 0.28,
+    y: modelBounds.y,
+    width: modelBounds.width * 0.44,
+    height: modelBounds.height * 0.28,
+  };
+}
+
+function computeBubblePlacement({ bw, bh, vw, vh, headRect, bottomReserved = 60 }) {
+  const pad = 8;
+  const safeBottom = Math.max(pad + 40, vh - bottomReserved);
+  const maxLeft = Math.max(pad, vw - bw - pad);
+  const maxTop = Math.max(pad, safeBottom - bh);
+
+  const aboveTop = headRect.y - bh - 12;
+  if (aboveTop >= pad) {
+    const cx = headRect.x + headRect.width / 2 - bw / 2;
+    return { left: clamp(cx, pad, maxLeft), top: aboveTop, posClass: "pos-top" };
+  }
+
+  const sideTop = clamp(headRect.y + 6, pad, maxTop);
+  const rightLeft = headRect.x + headRect.width + 14;
+  if (rightLeft + bw <= vw - pad) {
+    return { left: rightLeft, top: sideTop, posClass: "pos-right" };
+  }
+
+  const leftLeft = headRect.x - bw - 14;
+  if (leftLeft >= pad) {
+    return { left: leftLeft, top: sideTop, posClass: "pos-left" };
+  }
+
+  const chestTop = clamp(headRect.y + headRect.height + 12, pad, maxTop);
+  const spots = [
+    { left: maxLeft, top: pad, posClass: "pos-float" },
+    { left: pad, top: pad, posClass: "pos-float" },
+    { left: maxLeft, top: chestTop, posClass: "pos-float" },
+    { left: pad, top: chestTop, posClass: "pos-float" },
+  ];
+  let best = spots[0];
+  let bestOverlap = Infinity;
+  for (const s of spots) {
+    const overlap = rectIntersectionArea({ x: s.left, y: s.top, width: bw, height: bh }, headRect);
+    if (overlap < bestOverlap) {
+      bestOverlap = overlap;
+      best = s;
+    }
+  }
+  return best;
+}
+
 function positionBubble() {
   if (!state.model || !bubbleEl.classList.contains("visible")) return;
   let b;
   try { b = state.model.getBounds(); } catch (e) { return; }
-  const bw = bubbleEl.offsetWidth;
-  const bh = bubbleEl.offsetHeight;
-  const headX = b.x + b.width / 2;
-  let left = headX - bw / 2;
-  let top = b.y - bh - 12;
-  left = clamp(left, 6, Math.max(6, window.innerWidth - bw - 6));
-  top = clamp(top, 6, Math.max(6, window.innerHeight - bh - 6));
-  bubbleEl.style.left = left + "px";
-  bubbleEl.style.top = top + "px";
+  const bw = bubbleEl.offsetWidth || 120;
+  const bh = bubbleEl.offsetHeight || 44;
+  const headRect = getHeadViewportRect(state.model, b);
+  const placed = computeBubblePlacement({
+    bw,
+    bh,
+    vw: window.innerWidth || 520,
+    vh: window.innerHeight || 680,
+    headRect,
+    bottomReserved: 60,
+  });
+  bubbleEl.classList.remove("pos-top", "pos-left", "pos-right", "pos-float");
+  bubbleEl.classList.add(placed.posClass);
+  bubbleEl.style.left = Math.round(placed.left) + "px";
+  bubbleEl.style.top = Math.round(placed.top) + "px";
   bubbleEl.style.transform = "none";
 }
 
 function showBubble(text, durationMs) {
-  bubbleEl.textContent = String(text || "");
-  const dur = Number.isFinite(durationMs) ? durationMs : Math.max(5500, String(text).length * 220);
-  _showBubbleEl(dur);
+  showBubbleMedia(text, [], durationMs);
 }
 
 function showBubbleImage(url, durationMs) {
@@ -605,21 +694,28 @@ function showBubbleMedia(text, images, durationMs) {
   bubbleEl.textContent = "";
   const cleanText = String(text || "").trim();
   const imgList = Array.isArray(images) ? images.filter(Boolean).slice(0, 4) : [];
+  bubbleEl.classList.toggle("has-media", imgList.length > 0);
   if (cleanText) {
     const p = document.createElement("div");
     p.textContent = cleanText;
     bubbleEl.appendChild(p);
   }
-  for (const url of imgList) {
-    const img = document.createElement("img");
-    img.src = url;
-    bubbleEl.appendChild(img);
+  if (imgList.length) {
+    const wrap = document.createElement("div");
+    wrap.className = imgList.length > 1 ? "bubble-media multi" : "bubble-media";
+    for (const url of imgList) {
+      const img = document.createElement("img");
+      img.src = url;
+      img.addEventListener("load", positionBubble, { once: true });
+      wrap.appendChild(img);
+    }
+    bubbleEl.appendChild(wrap);
   }
   const baseDur = cleanText ? Math.max(5500, cleanText.length * 220) : 6500;
   _showBubbleEl(Number.isFinite(durationMs) ? durationMs : baseDur);
 }
 
-// ---------- 动作 / 表情 / HitAreas 点击交互 ----------
+// ---------- 动作 / 表情 / 精确网格 HitAreas 点击交互 ----------
 
 async function playMotionWithMedia(group, forcedIndex, allowNativeMedia) {
   if (!group || !state.model) return false;
@@ -655,17 +751,20 @@ async function playMotionWithMedia(group, forcedIndex, allowNativeMedia) {
 }
 
 let _lastTouchAiTs = 0;
+const GENERIC_MOTION_GROUP_RE = /^(Start|Idle|Tap|TapBody|Flick|Shake|Touch)$/i;
 
 function formatTouchInteractionPrompt(areaLabel, motionGroup) {
-  const key = String(areaLabel || motionGroup || "").trim();
+  const rawArea = String(areaLabel || "").trim();
+  const rawMotion = String(motionGroup || "").trim();
+  const key = rawArea || (GENERIC_MOTION_GROUP_RE.test(rawMotion) ? "" : rawMotion);
   if (/头|摸头/.test(key)) return "（主人在桌面轻轻摸了摸你的头）";
   if (/左手/.test(key)) return "（主人在桌面轻轻牵住了你的左手）";
   if (/右手/.test(key)) return "（主人在桌面轻轻碰了碰你的右手）";
   if (/胸|乳/.test(key)) return "（主人在桌面戳了戳你的胸口）";
-  if (/腿/.test(key)) return "（主人在桌面轻轻碰了碰你的腿）";
+  if (/腿|摸腿/.test(key)) return "（主人在桌面轻轻碰了碰你的腿）";
   if (/下体/.test(key)) return "（主人在桌面触碰到了你的敏感部位）";
-  if (key) return `（主人在桌面互动，碰了碰你的「${key}」）`;
-  return "（主人在桌面轻轻戳了戳你）";
+  if (rawArea && !GENERIC_MOTION_GROUP_RE.test(rawArea)) return `（主人在桌面互动，碰了碰你的「${rawArea}」）`;
+  return "（主人在桌面轻轻碰了碰你）";
 }
 
 function triggerAiTouchInteraction(areaLabel, motionGroup) {
@@ -684,12 +783,110 @@ function triggerAiTouchInteraction(areaLabel, motionGroup) {
   addHistory("user", "text", text);
 }
 
+function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
+  const v0x = cx - ax;
+  const v0y = cy - ay;
+  const v1x = bx - ax;
+  const v1y = by - ay;
+  const v2x = px - ax;
+  const v2y = py - ay;
+  const dot00 = v0x * v0x + v0y * v0y;
+  const dot01 = v0x * v1x + v0y * v1y;
+  const dot02 = v0x * v2x + v0y * v2y;
+  const dot11 = v1x * v1x + v1y * v1y;
+  const dot12 = v1x * v2x + v1y * v2y;
+  const denom = dot00 * dot11 - dot01 * dot01;
+  if (Math.abs(denom) < 1e-10) return false;
+  const inv = 1 / denom;
+  const u = (dot11 * dot02 - dot01 * dot12) * inv;
+  const v = (dot00 * dot12 - dot01 * dot02) * inv;
+  return u >= -1e-4 && v >= -1e-4 && u + v <= 1 + 1e-4;
+}
+
+function isPointInDrawableMesh(vertices, indices, mx, my) {
+  if (!vertices || !indices || indices.length < 3) return false;
+  for (let i = 0; i + 2 < indices.length; i += 3) {
+    const i0 = indices[i] * 2;
+    const i1 = indices[i + 1] * 2;
+    const i2 = indices[i + 2] * 2;
+    if (
+      pointInTriangle(
+        mx,
+        my,
+        vertices[i0],
+        vertices[i0 + 1],
+        vertices[i1],
+        vertices[i1 + 1],
+        vertices[i2],
+        vertices[i2 + 1]
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function rankHitAreaCandidates(candidates) {
+  return candidates.slice().sort((a, b) => {
+    if (a.triHit !== b.triHit) return a.triHit ? -1 : 1;
+    if (a.isHelperBox !== b.isHelperBox) return a.isHelperBox ? 1 : -1;
+    if (a.renderOrder !== b.renderOrder) return b.renderOrder - a.renderOrder;
+    return a.area - b.area;
+  });
+}
+
+function resolveModelHitNames(model, clientX, clientY) {
+  let rawHits = [];
+  try {
+    rawHits = model.hitTest(clientX, clientY) || [];
+  } catch (e) { rawHits = []; }
+  if (!rawHits.length) return [];
+
+  const im = model.internalModel;
+  const core = im && im.coreModel;
+  if (!im || !core || typeof model.toModelPosition !== "function") return rawHits;
+
+  let pt;
+  try {
+    pt = model.toModelPosition(new PIXI.Point(clientX, clientY));
+  } catch (e) {
+    return rawHits;
+  }
+
+  const orders = typeof core.getDrawableRenderOrders === "function" ? core.getDrawableRenderOrders() : null;
+  const scored = [];
+  for (const hitName of rawHits) {
+    const ha = im.hitAreas && im.hitAreas[hitName];
+    const idx = ha ? ha.index : -1;
+    if (idx < 0) continue;
+    const op = typeof core.getDrawableOpacity === "function" ? core.getDrawableOpacity(idx) : 1;
+    if (Number.isFinite(op) && op <= 0.05) continue;
+
+    let triHit = false;
+    try {
+      const verts = im.getDrawableVertices(idx);
+      const idxs = core.getDrawableVertexIndices(idx);
+      triHit = isPointInDrawableMesh(verts, idxs, pt.x, pt.y);
+    } catch (e) { /* fallback */ }
+
+    let area = 1e9;
+    try {
+      const b = im.getDrawableBounds(idx);
+      area = Math.max(1, b.width * b.height);
+    } catch (e) { /* ignore */ }
+
+    const isHelperBox = /^DREFTouchBox/i.test((ha && ha.id) || "");
+    const renderOrder = orders ? Number(orders[idx] || 0) : 0;
+    scored.push({ name: hitName, triHit, isHelperBox, renderOrder, area });
+  }
+  if (!scored.length) return [];
+  return rankHitAreaCandidates(scored).map((item) => item.name);
+}
+
 function handleModelTap(clientX, clientY) {
   if (!state.model || !state.interaction.hit_areas) return;
-  let hits = [];
-  try {
-    hits = state.model.hitTest(clientX, clientY) || [];
-  } catch (e) { hits = []; }
+  const hits = resolveModelHitNames(state.model, clientX, clientY);
 
   if (hits.length) {
     const defs = state.modelMeta.hitAreas || [];
@@ -723,10 +920,8 @@ function handleModelTap(clientX, clientY) {
       if (nonIdle.length) {
         const pick = nonIdle[Math.floor(Math.random() * nonIdle.length)];
         playMotionWithMedia(pick);
-        triggerAiTouchInteraction("", pick);
-      } else {
-        triggerAiTouchInteraction("", "");
       }
+      triggerAiTouchInteraction("", "");
     }
   } catch (e) { /* ignore */ }
 }

@@ -93,12 +93,30 @@
   "HitAreas": [
     {
       "Name": "头",
-      "Id": "H_qianfa1",
+      "Id": "face",
       "Motion": "头"
     },
     {
       "Name": "头#2",
+      "Id": "H_qianfa1",
+      "Motion": "头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#3",
       "Id": "H_toushi2",
+      "Motion": "头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#4",
+      "Id": "H_toushi1",
+      "Motion": "头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#5",
+      "Id": "DREFTouchBoxHead",
       "Motion": "头",
       "GroupName": "头"
     },
@@ -108,9 +126,45 @@
       "Motion": "左手"
     },
     {
+      "Name": "左手#2",
+      "Id": "Lhand_A6",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
+      "Name": "左手#3",
+      "Id": "Lhand_B4",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
+      "Name": "左手#4",
+      "Id": "Lhand_xiu2",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
       "Name": "右手",
       "Id": "Rhand_A1",
       "Motion": "右手"
+    },
+    {
+      "Name": "右手#2",
+      "Id": "Rhand_A6",
+      "Motion": "右手",
+      "GroupName": "右手"
+    },
+    {
+      "Name": "右手#3",
+      "Id": "Rhand_B2",
+      "Motion": "右手",
+      "GroupName": "右手"
+    },
+    {
+      "Name": "右手#4",
+      "Id": "Rhand_xiu2",
+      "Motion": "右手",
+      "GroupName": "右手"
     },
     {
       "Name": "乳",
@@ -124,17 +178,59 @@
       "GroupName": "乳"
     },
     {
+      "Name": "乳#3",
+      "Id": "Body4",
+      "Motion": "乳",
+      "GroupName": "乳"
+    },
+    {
+      "Name": "乳#4",
+      "Id": "Body5",
+      "Motion": "乳",
+      "GroupName": "乳"
+    },
+    {
+      "Name": "乳#5",
+      "Id": "DREFTouchBoxBra",
+      "Motion": "乳",
+      "GroupName": "乳"
+    },
+    {
       "Name": "下体",
       "Id": "Body8",
       "Motion": "下体"
     },
     {
       "Name": "腿",
-      "Id": "R_foot2",
+      "Id": "R_foot1",
       "Motion": "腿"
     },
     {
       "Name": "腿#2",
+      "Id": "L_foot1",
+      "Motion": "腿",
+      "GroupName": "腿"
+    },
+    {
+      "Name": "腿#3",
+      "Id": "R_footYY",
+      "Motion": "腿",
+      "GroupName": "腿"
+    },
+    {
+      "Name": "腿#4",
+      "Id": "L_footYY",
+      "Motion": "腿",
+      "GroupName": "腿"
+    },
+    {
+      "Name": "腿#5",
+      "Id": "R_foot2",
+      "Motion": "腿",
+      "GroupName": "腿"
+    },
+    {
+      "Name": "腿#6",
       "Id": "L_foot2",
       "Motion": "腿",
       "GroupName": "腿"

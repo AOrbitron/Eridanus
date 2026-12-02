@@ -24,19 +24,19 @@
       height: 100%;
     }
 
-    /* 头顶气泡：展示回复文字 / 动作台词 / 媒体缩略 */
+    /* 气泡：智能避让角色面部，图片保持精致小巧不遮脸 */
     #bubble {
       position: absolute;
       left: 50%;
       top: 10px;
       transform: translateX(-50%);
-      max-width: 88%;
-      padding: 8px 12px;
+      max-width: min(260px, calc(100% - 20px));
+      padding: 8px 11px;
       border-radius: 14px;
       background: rgba(255, 255, 255, 0.94);
       color: #222;
       font-size: 13px;
-      line-height: 1.5;
+      line-height: 1.48;
       box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
       opacity: 0;
       transition: opacity 0.2s ease;
@@ -45,18 +45,56 @@
       word-break: break-word;
       z-index: 6;
     }
+    #bubble.has-media {
+      max-width: min(230px, calc(100% - 20px));
+      padding: 7px 10px;
+    }
     #bubble.visible { opacity: 1; }
     #bubble::after {
       content: "";
       position: absolute;
+      border-style: solid;
+    }
+    #bubble.pos-top::after,
+    #bubble:not(.pos-left):not(.pos-right):not(.pos-float)::after {
       left: 50%;
       bottom: -7px;
       transform: translateX(-50%);
       border-width: 7px 7px 0 7px;
-      border-style: solid;
       border-color: rgba(255, 255, 255, 0.94) transparent transparent transparent;
     }
-    #bubble img { max-width: 180px; max-height: 180px; border-radius: 8px; display: block; object-fit: contain; margin-top: 4px; }
+    #bubble.pos-right::after {
+      left: -7px;
+      top: 16px;
+      border-width: 6px 7px 6px 0;
+      border-color: transparent rgba(255, 255, 255, 0.94) transparent transparent;
+    }
+    #bubble.pos-left::after {
+      right: -7px;
+      top: 16px;
+      border-width: 6px 0 6px 7px;
+      border-color: transparent transparent transparent rgba(255, 255, 255, 0.94);
+    }
+    #bubble.pos-float::after { display: none; }
+    #bubble .bubble-media {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 5px;
+      align-items: flex-start;
+    }
+    #bubble .bubble-media:first-child { margin-top: 0; }
+    #bubble img {
+      max-width: 96px;
+      max-height: 96px;
+      border-radius: 8px;
+      display: block;
+      object-fit: contain;
+    }
+    #bubble .bubble-media.multi img {
+      max-width: 78px;
+      max-height: 78px;
+    }
 
     /* 控制面板：底部操作条正上方居中展开，不跑偏、不贴边 */
     #ctl-toggle.active {

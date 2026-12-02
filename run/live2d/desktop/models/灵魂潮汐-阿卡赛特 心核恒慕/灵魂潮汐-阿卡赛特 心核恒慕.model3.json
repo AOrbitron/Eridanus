@@ -94,14 +94,62 @@
       "Motion": "左手"
     },
     {
+      "Name": "左手#2",
+      "Id": "LAHand2",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
+      "Name": "左手#3",
+      "Id": "LBHand",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
+      "Name": "左手#4",
+      "Id": "H_LAHandxiu1",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
+      "Name": "左手#5",
+      "Id": "DREFTouchBoxHandL",
+      "Motion": "左手",
+      "GroupName": "左手"
+    },
+    {
       "Name": "右手",
       "Id": "ArtMesh14",
       "Motion": "右手"
     },
     {
+      "Name": "右手#2",
+      "Id": "RAHand2",
+      "Motion": "右手",
+      "GroupName": "右手"
+    },
+    {
+      "Name": "右手#3",
+      "Id": "RBHand",
+      "Motion": "右手",
+      "GroupName": "右手"
+    },
+    {
+      "Name": "右手#4",
+      "Id": "DREFTouchBoxHandR",
+      "Motion": "右手",
+      "GroupName": "右手"
+    },
+    {
       "Name": "左腿",
       "Id": "zuotui6",
       "Motion": "摸腿"
+    },
+    {
+      "Name": "左腿#2",
+      "Id": "zuotui5",
+      "Motion": "摸腿",
+      "GroupName": "左腿"
     },
     {
       "Name": "右腿",
@@ -110,29 +158,59 @@
     },
     {
       "Name": "头",
-      "Id": "toufa6",
+      "Id": "lian",
       "Motion": "摸头"
     },
     {
       "Name": "头#2",
-      "Id": "toufa5",
+      "Id": "toufa6",
       "Motion": "摸头",
       "GroupName": "头"
     },
     {
       "Name": "头#3",
+      "Id": "toufa5",
+      "Motion": "摸头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#4",
       "Id": "toufa2",
       "Motion": "摸头",
       "GroupName": "头"
     },
     {
+      "Name": "头#5",
+      "Id": "toufading",
+      "Motion": "摸头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#6",
+      "Id": "DREFTouchBoxHead",
+      "Motion": "摸头",
+      "GroupName": "头"
+    },
+    {
       "Name": "胸",
-      "Id": "H_neiqun2",
+      "Id": "bra",
       "Motion": "胸"
     },
     {
       "Name": "胸#2",
+      "Id": "H_neiqun2",
+      "Motion": "胸",
+      "GroupName": "胸"
+    },
+    {
+      "Name": "胸#3",
       "Id": "H_neiqun3",
+      "Motion": "胸",
+      "GroupName": "胸"
+    },
+    {
+      "Name": "胸#4",
+      "Id": "DREFTouchBoxBra",
       "Motion": "胸",
       "GroupName": "胸"
     }
