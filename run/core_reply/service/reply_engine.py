@@ -369,7 +369,7 @@ class ReplyEngine:
 
                 recent_speaker_memories = self.context.get_recent_speaker_memories(group_id, exclude_user_id=user_id)
 
-            group_name = await self._get_group_name(bot, group_id) if is_group else "私聊"
+            group_name = await self._get_group_name(bot, group_id, event=event) if is_group else "私聊"
             system_prompt = self.prompt_builder.build_system_prompt(
                 bot_name=bot_name,
                 user_name=user_name,
@@ -655,20 +655,36 @@ class ReplyEngine:
         return override or name or "Bot"
 
     # ------------------------------------------------------------------
-    # 辅助：获取群名称（带缓存）
+    # 辅助：获取群名称（仅使用本地事件/被动缓存，不主动调平台接口）
     # ------------------------------------------------------------------
-    async def _get_group_name(self, bot, group_id: int) -> str:
+    async def _get_group_name(self, bot, group_id: int, event=None) -> str:
+        from developTools.adapters.info_cache import is_virtual_event, virtual_group_label
+        if is_virtual_event(event=event, bot=bot, group_id=group_id):
+            return virtual_group_label(group_id, event=event)
+
         cache_key = f"group:{group_id}"
         cached = self._cache_get(cache_key)
         if cached is not None:
             return cached
 
-        try:
-            info = await bot.get_group_info(group_id=group_id)
-            name = info["data"]["group_name"]
-            name = name.strip() or str(group_id)
-        except Exception:
-            name = str(group_id)
+        name = ""
+        event_gname = getattr(event, "group_name", None) if event is not None else None
+        if isinstance(event_gname, str) and event_gname.strip():
+            name = event_gname.strip()
 
+        if not name:
+            info_cache = getattr(bot, "_info_ttl_cache", None)
+            if info_cache is not None:
+                try:
+                    hit, info = info_cache.get(("group_info", int(group_id)))
+                    if hit and isinstance(info, dict):
+                        data = info.get("data", info)
+                        gname = data.get("group_name") if isinstance(data, dict) else None
+                        if isinstance(gname, str) and gname.strip():
+                            name = gname.strip()
+                except Exception:
+                    pass
+
+        name = name or str(group_id)
         self._cache_set(cache_key, name)
         return name

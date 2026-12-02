@@ -197,11 +197,14 @@ function extractModelMeta(model) {
       ? settingsJson.Controllers.KeyTrigger.Items
       : [];
 
+  const hiddenParts = Array.isArray(settingsJson.HiddenParts) ? settingsJson.HiddenParts.filter(Boolean) : [];
+
   state.modelMeta = {
     expressions: exprs,
     motions,
     hitAreas,
     keyTriggers: kt,
+    hiddenParts,
   };
 }
 
@@ -237,24 +240,23 @@ function layoutModel() {
   state.model.position.set(cx, cy);
 }
 
-// 随当前缩放动态调整桌宠透明窗大小，确保放大后头部/头纱/脚部不被窗口边缘裁切
+// 随当前缩放动态调整桌宠透明窗大小，滚轮缩放期间防抖动不实时改窗口尺寸
 let _resizeWindowTimer = 0;
 function syncDesktopWindowSizeToModel(immediate) {
   if (IS_WEB || !state.model || typeof HOST.resizeWindow !== "function") return;
   const im = state.model.internalModel;
   const natW = (im && im.width) || 1800;
   const natH = (im && im.height) || 2600;
-  const needW = Math.max(380, Math.round(natW * state.scale + 90));
-  const needH = Math.max(520, Math.round(natH * state.scale + 110));
-  const needsGrow = needW > window.innerWidth + 4 || needH > window.innerHeight + 4;
+  const needW = Math.max(520, Math.round(natW * state.scale + 90));
+  const needH = Math.max(680, Math.round(natH * state.scale + 110));
   if (_resizeWindowTimer) window.clearTimeout(_resizeWindowTimer);
-  if (immediate || needsGrow) {
+  if (immediate) {
     HOST.resizeWindow(needW, needH);
     return;
   }
   _resizeWindowTimer = window.setTimeout(() => {
     HOST.resizeWindow(needW, needH);
-  }, 180);
+  }, 260);
 }
 
 function fitModelToViewport() {
@@ -324,7 +326,13 @@ function attachLipSyncHook(model) {
 
   state.lipSyncHook = function () {
     const coreModel = internalModel.coreModel;
-    if (!coreModel || typeof coreModel.setParameterValueById !== "function") return;
+    if (!coreModel) return;
+    if (Array.isArray(state.modelMeta.hiddenParts) && typeof coreModel.setPartOpacityById === "function") {
+      state.modelMeta.hiddenParts.forEach((pid) => {
+        try { coreModel.setPartOpacityById(pid, 0); } catch (err) { /* ignore */ }
+      });
+    }
+    if (typeof coreModel.setParameterValueById !== "function") return;
     state.lipSyncIds.forEach((id) => {
       try {
         coreModel.setParameterValueById(id, state.currentMouthValue);
@@ -646,6 +654,36 @@ async function playMotionWithMedia(group, forcedIndex, allowNativeMedia) {
   return true;
 }
 
+let _lastTouchAiTs = 0;
+
+function formatTouchInteractionPrompt(areaLabel, motionGroup) {
+  const key = String(areaLabel || motionGroup || "").trim();
+  if (/头|摸头/.test(key)) return "（主人在桌面轻轻摸了摸你的头）";
+  if (/左手/.test(key)) return "（主人在桌面轻轻牵住了你的左手）";
+  if (/右手/.test(key)) return "（主人在桌面轻轻碰了碰你的右手）";
+  if (/胸|乳/.test(key)) return "（主人在桌面戳了戳你的胸口）";
+  if (/腿/.test(key)) return "（主人在桌面轻轻碰了碰你的腿）";
+  if (/下体/.test(key)) return "（主人在桌面触碰到了你的敏感部位）";
+  if (key) return `（主人在桌面互动，碰了碰你的「${key}」）`;
+  return "（主人在桌面轻轻戳了戳你）";
+}
+
+function triggerAiTouchInteraction(areaLabel, motionGroup) {
+  const ws = state.webuiWs;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const now = Date.now();
+  if (now - _lastTouchAiTs < 3000) return;
+  _lastTouchAiTs = now;
+  const text = formatTouchInteractionPrompt(areaLabel, motionGroup);
+  const payload = [
+    { msg_id: now, copilot: false },
+    { type: "at", data: { qq: "1000000", name: "Eridanus" } },
+    { type: "text", data: { text } },
+  ];
+  ws.send(JSON.stringify(payload));
+  addHistory("user", "text", text);
+}
+
 function handleModelTap(clientX, clientY) {
   if (!state.model || !state.interaction.hit_areas) return;
   let hits = [];
@@ -657,17 +695,22 @@ function handleModelTap(clientX, clientY) {
     const defs = state.modelMeta.hitAreas || [];
     for (const hitName of hits) {
       const def = defs.find((d) => d && d.Name === hitName);
+      const areaLabel = (def && (def.GroupName || def.Name)) || hitName;
       const motionGroup = (def && (def.Motion || def.GroupName || def.Name)) || hitName;
       if (state.modelMeta.motions && state.modelMeta.motions[motionGroup]) {
         playMotionWithMedia(motionGroup);
+        triggerAiTouchInteraction(areaLabel, motionGroup);
         return;
       }
       for (const cand of [`Tap@${motionGroup}`, "Tap", motionGroup]) {
         if (state.modelMeta.motions && state.modelMeta.motions[cand]) {
           playMotionWithMedia(cand);
+          triggerAiTouchInteraction(areaLabel, cand);
           return;
         }
       }
+      triggerAiTouchInteraction(areaLabel, motionGroup);
+      return;
     }
   }
 
@@ -680,6 +723,9 @@ function handleModelTap(clientX, clientY) {
       if (nonIdle.length) {
         const pick = nonIdle[Math.floor(Math.random() * nonIdle.length)];
         playMotionWithMedia(pick);
+        triggerAiTouchInteraction("", pick);
+      } else {
+        triggerAiTouchInteraction("", "");
       }
     }
   } catch (e) { /* ignore */ }

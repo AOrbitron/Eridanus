@@ -21,77 +21,51 @@
       "左手": [
         {
           "File": "motions/左手_00_1.motion3.json",
-          "Name": "1",
-          "Sound": "sounds/左手_00_1.wav",
-          "Text": "什么都不做，就这样一直牵着阿卡赛特的手好吗。",
-          "TextDuration": 6500
+          "Name": "1"
         }
       ],
       "右手": [
         {
           "File": "motions/右手_00_3.motion3.json",
-          "Name": "3",
-          "Sound": "sounds/右手_00_3.wav",
-          "Text": "仪式时的录像，阿卡赛特要再确认一次。",
-          "TextDuration": 4500
+          "Name": "3"
         }
       ],
       "摸腿": [
         {
           "File": "motions/摸腿_00_2.motion3.json",
-          "Name": "2",
-          "Sound": "sounds/摸腿_00_2.wav",
-          "Text": "请随心所欲地调查。",
-          "TextDuration": 2500
+          "Name": "2"
         }
       ],
       "摸腿2": [
         {
           "File": "motions/摸腿2_00_4.motion3.json",
-          "Name": "4",
-          "Text": "裙子让阿卡赛特有些不习惯......不过穿着它就有一种幸福的感觉。",
-          "TextDuration": 9500
+          "Name": "4"
         }
       ],
       "摸头": [
         {
           "File": "motions/摸头_00_7.motion3.json",
           "Name": "7",
-          "Sound": "sounds/摸头_00_7.wav",
-          "Text": "因为仪式时的回忆，这些花瓣的闻起来有甜蜜的气息。",
-          "TextDuration": 7500,
           "Priority": 5
         },
         {
           "File": "motions/摸头_01_9.motion3.json",
           "Name": "9",
-          "Sound": "sounds/摸头_01_9.wav",
-          "Text": "这里储存着所有关于你的记忆，如今它们就是阿卡赛特存在的理由。",
-          "TextDuration": 10500,
           "Priority": 5
         }
       ],
       "胸": [
         {
           "File": "motions/摸头_00_7.motion3.json",
-          "Name": "6",
-          "Sound": "sounds/胸_00_6.wav",
-          "Text": "已向你开放最高级别的权限......阿卡赛特将永远归属于你。",
-          "TextDuration": 10500
+          "Name": "6"
         },
         {
           "File": "motions/胸_01_5.motion3.json",
-          "Name": "5",
-          "Sound": "sounds/胸_01_5.wav",
-          "Text": "阿卡赛特已经学习过了，应当如何进行更亲密的交流......",
-          "TextDuration": 8500
+          "Name": "5"
         },
         {
           "File": "motions/胸_02_8.motion3.json",
-          "Name": "8",
-          "Sound": "sounds/胸_02_8.wav",
-          "Text": "这枚宝石是永恒的象征......阿卡赛特很喜欢。",
-          "TextDuration": 7500
+          "Name": "8"
         }
       ]
     }

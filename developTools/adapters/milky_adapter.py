@@ -73,17 +73,22 @@ class EventBus:
             return
         event_type = type(event_instance)
         if handlers := self.handlers.get(event_type):
-            for handler in handlers:
-                async def invoke(callback=handler):
-                    scene = "group" if getattr(event_instance, "group_id", None) else "friend"
-                    peer = getattr(event_instance, "group_id", None) or getattr(event_instance, "user_id", None)
-                    token = _handler_peer.set((scene, peer))
-                    try:
-                        await callback(event_instance)
-                    finally:
-                        _handler_peer.reset(token)
-                task = asyncio.create_task(invoke())
-                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            from developTools.adapters.info_cache import enter_virtual_event_context, exit_virtual_event_context
+            v_token = enter_virtual_event_context(event_instance)
+            try:
+                for handler in handlers:
+                    async def invoke(callback=handler):
+                        scene = "group" if getattr(event_instance, "group_id", None) else "friend"
+                        peer = getattr(event_instance, "group_id", None) or getattr(event_instance, "user_id", None)
+                        token = _handler_peer.set((scene, peer))
+                        try:
+                            await callback(event_instance)
+                        finally:
+                            _handler_peer.reset(token)
+                    task = asyncio.create_task(invoke())
+                    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            finally:
+                exit_virtual_event_context(v_token)
 
 
 class MilkyAdapter:
@@ -397,6 +402,7 @@ class MilkyAdapter:
                                 "segments": original["segments"] if original else quoted["segments"],
                                 "sender": {"user_id": quoted.get("sender_id", 0), "nickname": quoted.get("sender_name") or ""}})
             sender_info = event_data.get("group_member") or event_data.get("friend") or event_data.get("sender", {})
+            self._seed_info_cache_from_event(event_data)
             milky_segments = await self._resolve_media_segments(event_data.get("segments", []))
             ob_message = self.milky_to_onebot_segments(milky_segments)
 
@@ -808,23 +814,113 @@ class MilkyAdapter:
             return {"status": "ok", "retcode": 0, "data": groups}
         return res
 
+    _INFO_CACHE_TTL = 600.0
+    _MAX_INFO_CACHE = 5000
+
+    def _get_info_cache(self):
+        cache = getattr(self, "_info_ttl_cache", None)
+        if cache is None:
+            from developTools.adapters.info_cache import AsyncTTLCache
+            cache = AsyncTTLCache(default_ttl=self._INFO_CACHE_TTL, max_size=self._MAX_INFO_CACHE)
+            self._info_ttl_cache = cache
+        return cache
+
+    def _put_info_cache(self, cache_key: tuple, payload: dict) -> None:
+        from developTools.adapters.info_cache import clone_api_dict, is_ok_api_response
+        if is_ok_api_response(payload):
+            self._get_info_cache().set(cache_key, clone_api_dict(payload))
+
+    def _seed_info_cache_from_event(self, event_data: dict) -> None:
+        if not isinstance(event_data, dict):
+            return
+        group_info = event_data.get("group")
+        if isinstance(group_info, dict) and group_info.get("group_id") is not None:
+            try:
+                gid = int(group_info["group_id"])
+                self._put_info_cache(("group_info", gid), {"status": "ok", "retcode": 0, "data": dict(group_info)})
+            except (TypeError, ValueError):
+                pass
+        member_info = event_data.get("group_member")
+        if isinstance(member_info, dict):
+            gid_raw = member_info.get("group_id") or event_data.get("peer_id")
+            uid_raw = member_info.get("user_id") or event_data.get("sender_id")
+            if gid_raw is not None and uid_raw is not None:
+                try:
+                    gid, uid = int(gid_raw), int(uid_raw)
+                    data = dict(member_info)
+                    data.setdefault("group_id", gid)
+                    data.setdefault("user_id", uid)
+                    self._put_info_cache(("group_member_info", gid, uid), {"status": "ok", "retcode": 0, "data": data})
+                except (TypeError, ValueError):
+                    pass
+        friend_info = event_data.get("friend")
+        if isinstance(friend_info, dict):
+            uid_raw = friend_info.get("user_id") or event_data.get("sender_id")
+            if uid_raw is not None:
+                try:
+                    uid = int(uid_raw)
+                    data = dict(friend_info)
+                    data["user_id"] = uid
+                    self._put_info_cache(("stranger_info", uid), {"status": "ok", "retcode": 0, "data": data})
+                except (TypeError, ValueError):
+                    pass
+
+    async def _cached_info_lookup(self, cache_key: tuple, no_cache: bool, fetcher):
+        from developTools.adapters.info_cache import clone_api_dict, is_ok_api_response
+        return await self._get_info_cache().get_or_fetch(
+            cache_key,
+            fetcher,
+            no_cache=no_cache,
+            should_cache=is_ok_api_response,
+            clone=clone_api_dict,
+        )
+
     async def get_group_info(self, group_id: int, no_cache: bool = False):
-        res = await self._call_api("get_group_info", {"group_id": int(group_id), "no_cache": no_cache})
-        if res.get("status") == "ok" and "data" in res and "group" in res["data"]:
-            return {"status": "ok", "retcode": 0, "data": res["data"]["group"]}
-        return res
+        gid = int(group_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual chat skipped"}
+
+        async def _fetch():
+            res = await self._call_api("get_group_info", {"group_id": gid, "no_cache": no_cache})
+            if res.get("status") == "ok" and "data" in res and "group" in res["data"]:
+                return {"status": "ok", "retcode": 0, "data": res["data"]["group"]}
+            return res
+
+        return await self._cached_info_lookup(("group_info", gid), no_cache, _fetch)
 
     async def get_group_member_list(self, group_id: int):
-        res = await self._call_api("get_group_member_list", {"group_id": int(group_id)})
+        gid = int(group_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid):
+            return {"status": "failed", "retcode": -1, "data": [], "msg": "virtual chat skipped"}
+        res = await self._call_api("get_group_member_list", {"group_id": gid})
         if res.get("status") == "ok" and "data" in res and "members" in res["data"]:
-            return {"status": "ok", "retcode": 0, "data": res["data"]["members"]}
+            members = res["data"]["members"]
+            if isinstance(members, list):
+                for member in members:
+                    if isinstance(member, dict) and member.get("user_id") is not None:
+                        try:
+                            uid = int(member["user_id"])
+                            self._put_info_cache(("group_member_info", gid, uid), {"status": "ok", "retcode": 0, "data": dict(member)})
+                        except (TypeError, ValueError):
+                            pass
+            return {"status": "ok", "retcode": 0, "data": members}
         return res
 
     async def get_group_member_info(self, group_id: int, user_id: int, no_cache: bool = False):
-        res = await self._call_api("get_group_member_info", {"group_id": int(group_id), "user_id": int(user_id), "no_cache": no_cache})
-        if res.get("status") == "ok" and "data" in res and "member" in res["data"]:
-            return {"status": "ok", "retcode": 0, "data": res["data"]["member"]}
-        return res
+        gid, uid = int(group_id), int(user_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid, user_id=uid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual chat skipped"}
+
+        async def _fetch():
+            res = await self._call_api("get_group_member_info", {"group_id": gid, "user_id": uid, "no_cache": no_cache})
+            if res.get("status") == "ok" and "data" in res and "member" in res["data"]:
+                return {"status": "ok", "retcode": 0, "data": res["data"]["member"]}
+            return res
+
+        return await self._cached_info_lookup(("group_member_info", gid, uid), no_cache, _fetch)
 
     async def mute(self, group_id: int, user_id: int, duration: int = 1800):
         return await self._call_api("set_group_member_mute", {
@@ -951,11 +1047,19 @@ class MilkyAdapter:
     async def delete_friend(self, user_id):
         return await self._call_api("delete_friend", {"user_id": int(user_id)})
 
-    async def get_stranger_info(self, user_id):
-        result = await self._call_api("get_user_profile", {"user_id": int(user_id)})
-        if result.get("status") == "ok":
-            result["data"]["user_id"] = int(user_id)
-        return result
+    async def get_stranger_info(self, user_id, no_cache: bool = False):
+        uid = int(user_id)
+        from developTools.adapters.info_cache import is_virtual_user_id
+        if is_virtual_user_id(uid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual user skipped"}
+
+        async def _fetch():
+            result = await self._call_api("get_user_profile", {"user_id": uid})
+            if isinstance(result, dict) and result.get("status") == "ok" and isinstance(result.get("data"), dict):
+                result["data"]["user_id"] = uid
+            return result
+
+        return await self._cached_info_lookup(("stranger_info", uid), no_cache, _fetch)
 
     async def set_qq_avatar(self, file):
         return await self._call_api("set_avatar", {"uri": self._media_uri(file)})

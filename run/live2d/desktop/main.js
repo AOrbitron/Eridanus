@@ -23,8 +23,8 @@ function readRuntimeConfig() {
       copilot_interval_sec: 45,
     },
     window: {
-      width: 420,
-      height: 640,
+      width: 520,
+      height: 680,
       scale: 0.22,
       always_on_top: true,
       x: null,
@@ -128,9 +128,9 @@ ipcMain.on("live2d:resize-window", (_event, reqW, reqH) => {
   const b = mainWindow.getBounds();
   const display = screen.getDisplayMatching(b);
   const wa = display.workArea;
-  const newW = Math.min(wa.width, Math.max(380, Math.round(reqW || targetSize.width)));
-  const newH = Math.min(wa.height, Math.max(480, Math.round(reqH || targetSize.height)));
-  if (newW === targetSize.width && newH === targetSize.height) return;
+  const newW = Math.min(wa.width, Math.max(520, Math.round(reqW || targetSize.width)));
+  const newH = Math.min(wa.height, Math.max(680, Math.round(reqH || targetSize.height)));
+  if (Math.abs(newW - targetSize.width) <= 12 && Math.abs(newH - targetSize.height) <= 12) return;
 
   const centerX = b.x + b.width / 2;
   const bottom = b.y + b.height;
@@ -142,7 +142,7 @@ ipcMain.on("live2d:resize-window", (_event, reqW, reqH) => {
   try {
     mainWindow.setBounds({ x: newX, y: newY, width: newW, height: newH });
   } finally {
-    setTimeout(() => { isProgrammaticResize = false; }, 60);
+    setTimeout(() => { isProgrammaticResize = false; }, 120);
   }
 });
 

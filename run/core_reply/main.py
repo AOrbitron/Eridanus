@@ -556,8 +556,13 @@ def main(bot: ExtendBot, config: YAMLManager):
 
         # ------------------------------------------------------------------ 触发判断
         triggered_by_llm = False  # 标记是否由 trigger_llm 语义判断触发
+        event_self_id = getattr(event, "self_id", None)
+        effective_bot_id = event_self_id or bot.id
+        is_at_bot = trigger._has_at(event, bot.id) or (
+            event_self_id is not None and str(event_self_id) != str(bot.id) and trigger._has_at(event, event_self_id)
+        )
 
-        if trigger._has_at(event, bot.id):
+        if is_at_bot:
             should_reply = True
             pure_text, content = await extract_message_content(event, bot, message_text=message_context_text)
             clean_text = pure_text or "(艾特了你)"
@@ -581,7 +586,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                     return
             should_reply, clean_text = await trigger.check(
                 event=event,
-                bot_self_id=bot.id,
+                bot_self_id=effective_bot_id,
                 bot_name=config.common_config.basic_config["bot"],
                 pure_text=text,
                 message_text=message_context_text,

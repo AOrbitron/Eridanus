@@ -120,19 +120,24 @@ class EventBus:
             return
         event_type = type(event_instance)
         if handlers := self.handlers.get(event_type):
-            if self.enable_monitoring:
-                # 监控模式
-                for handler in handlers:
-                    task = asyncio.create_task(
-                        self._execute_handler_with_monitoring(handler, event_instance),
-                        name=f"handler-{handler.__name__ if hasattr(handler, '__name__') else 'unknown'}"
-                    )
-                    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-            else:
-                # 原版模式（零开销）
-                for handler in handlers:
-                    task = asyncio.create_task(handler(event_instance))
-                    task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            from developTools.adapters.info_cache import enter_virtual_event_context, exit_virtual_event_context
+            v_token = enter_virtual_event_context(event_instance)
+            try:
+                if self.enable_monitoring:
+                    # 监控模式
+                    for handler in handlers:
+                        task = asyncio.create_task(
+                            self._execute_handler_with_monitoring(handler, event_instance),
+                            name=f"handler-{handler.__name__ if hasattr(handler, '__name__') else 'unknown'}"
+                        )
+                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                else:
+                    # 原版模式（零开销）
+                    for handler in handlers:
+                        task = asyncio.create_task(handler(event_instance))
+                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            finally:
+                exit_virtual_event_context(v_token)
         else:
             pass
 
@@ -569,14 +574,41 @@ class WebSocketBot:
         return await self._call_api("set_friend_category", data)
 
 
-    async def get_stranger_info(self,user_id: int):
+    def _get_info_cache(self):
+        cache = getattr(self, "_info_ttl_cache", None)
+        if cache is None:
+            from developTools.adapters.info_cache import AsyncTTLCache
+            cache = AsyncTTLCache(default_ttl=600.0, max_size=5000)
+            self._info_ttl_cache = cache
+        return cache
+
+    async def _cached_info_lookup(self, cache_key: tuple, no_cache: bool, fetcher):
+        from developTools.adapters.info_cache import clone_api_dict, is_ok_api_response
+        return await self._get_info_cache().get_or_fetch(
+            cache_key,
+            fetcher,
+            no_cache=no_cache,
+            should_cache=is_ok_api_response,
+            clone=clone_api_dict,
+        )
+
+    async def get_stranger_info(self,user_id: int, no_cache: bool = False):
         """
         获取陌生人信息
         :param user_id:
+        :param no_cache:
         :return:
         """
-        data={"user_id":user_id}
-        return await self._call_api("get_stranger_info", data)
+        uid = int(user_id)
+        from developTools.adapters.info_cache import is_virtual_user_id
+        if is_virtual_user_id(uid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual user skipped"}
+        data = {"user_id": uid, "no_cache": no_cache}
+        return await self._cached_info_lookup(
+            ("stranger_info", uid),
+            no_cache,
+            lambda: self._call_api("get_stranger_info", data),
+        )
 
     async def set_qq_avatar(self,file: str):
         """
@@ -622,32 +654,66 @@ class WebSocketBot:
         data={"no_cache": False}
         return await self._call_api("get_group_list", data)
 
-    async def get_group_info(self,group_id: int):
+    async def get_group_info(self, group_id: int, no_cache: bool = False):
         """
         获取群信息
         :param group_id:
+        :param no_cache:
         :return:
         """
-        data={"group_id":group_id}
-        return await self._call_api("get_group_info", data)
-    async def get_group_member_list(self,group_id: int):
+        gid = int(group_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual chat skipped"}
+        data = {"group_id": gid, "no_cache": no_cache}
+        return await self._cached_info_lookup(
+            ("group_info", gid),
+            no_cache,
+            lambda: self._call_api("get_group_info", data),
+        )
+
+    async def get_group_member_list(self, group_id: int):
         """
         获取群成员列表
         :param group_id:
         :return:
         """
-        data={"group_id":group_id,"no_cache": True}
-        return await self._call_api("get_group_member_list", data)
+        gid = int(group_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid):
+            return {"status": "failed", "retcode": -1, "data": [], "msg": "virtual chat skipped"}
+        data = {"group_id": gid, "no_cache": True}
+        res = await self._call_api("get_group_member_list", data)
+        if isinstance(res, dict) and res.get("status") == "ok" and isinstance(res.get("data"), list):
+            from developTools.adapters.info_cache import clone_api_dict
+            cache = self._get_info_cache()
+            for member in res["data"]:
+                if isinstance(member, dict) and member.get("user_id") is not None:
+                    try:
+                        uid = int(member["user_id"])
+                        cache.set(("group_member_info", gid, uid), clone_api_dict({"status": "ok", "retcode": 0, "data": member}))
+                    except (TypeError, ValueError):
+                        pass
+        return res
 
-    async def get_group_member_info(self,group_id: int,user_id: int):
+    async def get_group_member_info(self, group_id: int, user_id: int, no_cache: bool = False):
         """
         获取群成员信息
         :param group_id:
         :param user_id:
+        :param no_cache:
         :return:
         """
-        data={"group_id":group_id,"user_id":user_id}
-        return await self._call_api("get_group_member_info", data)
+        gid, uid = int(group_id), int(user_id)
+        from developTools.adapters.info_cache import is_virtual_event
+        if is_virtual_event(bot=self, group_id=gid, user_id=uid):
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "virtual chat skipped"}
+        data = {"group_id": gid, "user_id": uid, "no_cache": no_cache}
+        return await self._cached_info_lookup(
+            ("group_member_info", gid, uid),
+            no_cache,
+            lambda: self._call_api("get_group_member_info", data),
+        )
 
     async def group_poke(self,group_id: int,user_id: int):
         """

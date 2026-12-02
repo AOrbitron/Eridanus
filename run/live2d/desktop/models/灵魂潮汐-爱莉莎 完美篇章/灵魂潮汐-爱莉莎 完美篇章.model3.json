@@ -1,0 +1,196 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "灵魂潮汐-爱莉莎 完美篇章.moc3",
+    "Textures": [
+      "textures/texture_00.png"
+    ],
+    "Physics": "灵魂潮汐-爱莉莎 完美篇章.physics3.json",
+    "Expressions": [
+      {
+        "Name": "戒指",
+        "File": "expressions/戒指.exp3.json"
+      }
+    ],
+    "Motions": {
+      "Idle": [
+        {
+          "File": "motions/Idle_00.motion3.json"
+        }
+      ],
+      "Start": [
+        {
+          "File": "motions/Start_00.motion3.json"
+        },
+        {
+          "File": "motions/Start_01.motion3.json"
+        },
+        {
+          "File": "motions/Start_01.motion3.json"
+        }
+      ],
+      "头": [
+        {
+          "File": "motions/头_00.motion3.json"
+        },
+        {
+          "File": "motions/头_01.motion3.json"
+        }
+      ],
+      "左手": [
+        {
+          "File": "motions/头_01.motion3.json"
+        },
+        {
+          "File": "motions/左手_01.motion3.json"
+        }
+      ],
+      "右手": [
+        {
+          "File": "motions/头_00.motion3.json"
+        },
+        {
+          "File": "motions/右手_01.motion3.json"
+        }
+      ],
+      "乳": [
+        {
+          "File": "motions/Start_01.motion3.json"
+        },
+        {
+          "File": "motions/头_01.motion3.json"
+        }
+      ],
+      "下体": [
+        {
+          "File": "motions/Start_01.motion3.json"
+        }
+      ],
+      "腿": [
+        {
+          "File": "motions/Start_00.motion3.json"
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ],
+  "HitAreas": [
+    {
+      "Name": "头",
+      "Id": "H_qianfa1",
+      "Motion": "头"
+    },
+    {
+      "Name": "头#2",
+      "Id": "H_toushi2",
+      "Motion": "头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "左手",
+      "Id": "Lhand_A5",
+      "Motion": "左手"
+    },
+    {
+      "Name": "右手",
+      "Id": "Rhand_A1",
+      "Motion": "右手"
+    },
+    {
+      "Name": "乳",
+      "Id": "Body6",
+      "Motion": "乳"
+    },
+    {
+      "Name": "乳#2",
+      "Id": "Body7",
+      "Motion": "乳",
+      "GroupName": "乳"
+    },
+    {
+      "Name": "下体",
+      "Id": "Body8",
+      "Motion": "下体"
+    },
+    {
+      "Name": "腿",
+      "Id": "R_foot2",
+      "Motion": "腿"
+    },
+    {
+      "Name": "腿#2",
+      "Id": "L_foot2",
+      "Motion": "腿",
+      "GroupName": "腿"
+    }
+  ],
+  "Controllers": {
+    "ParamHit": {},
+    "ParamLoop": {},
+    "KeyTrigger": {
+      "Items": [
+        {
+          "Input": 49,
+          "DownMtn": "戒指",
+          "ToggleExpression": "戒指"
+        }
+      ],
+      "Enabled": true
+    },
+    "ParamTrigger": {},
+    "AreaTrigger": {},
+    "HandTrigger": {},
+    "EyeBlink": {
+      "MinInterval": 500,
+      "MaxInterval": 6000
+    },
+    "LipSync": {
+      "Gain": 5.0
+    },
+    "MouseTracking": {
+      "SmoothTime": 0.15,
+      "Enabled": true
+    },
+    "AutoBreath": {},
+    "ExtraMotion": {},
+    "Accelerometer": {},
+    "Microphone": {},
+    "Transform": {},
+    "FaceTracking": {
+      "Enabled": true
+    },
+    "HandTracking": {},
+    "ParamValue": {},
+    "PartOpacity": {},
+    "ArtmeshOpacity": {},
+    "ArtmeshColor": {},
+    "ArtmeshCulling": {
+      "DefaultMode": 0
+    },
+    "IntimacySystem": {}
+  },
+  "ExpressionTriggers": {
+    "戒指": "戒指"
+  },
+  "HiddenParts": [
+    "Part5",
+    "Part6",
+    "Part7"
+  ]
+}

@@ -21,6 +21,10 @@ class DualBotManager:
         else:
             self.target_group_ids: Set[int] = {int(target_group_id)}
         self.target_group_id = target_group_id
+        try:
+            self.primary_bot._virtual_group_ids = self.target_group_ids
+        except Exception:
+            pass
 
         # 设置消息转发
         self._setup_message_forwarding()
@@ -118,6 +122,12 @@ class DualBotManager:
                                 else:
                                     src = "webui"
                             event_obj.adapter_source = src
+                            gid = getattr(event_obj, "group_id", None)
+                            if gid is not None:
+                                try:
+                                    self.target_group_ids.add(int(gid))
+                                except (TypeError, ValueError):
+                                    pass
 
                             asyncio.create_task(self.primary_bot.event_bus.emit(event_obj))
                         else:
