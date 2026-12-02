@@ -25,6 +25,7 @@ import httpx
 from flask import Response, abort, jsonify, make_response, request, send_from_directory
 
 from framework_common.framework_util.live2d_webchat_state import get_state, set_runtime
+from framework_common.framework_util.yamlLoader import YAMLManager
 from framework_common.utils.system_logger import get_logger
 
 logger = get_logger("Live2DWebChat")
@@ -45,16 +46,32 @@ def _load_yaml(path: str) -> dict:
         import yaml
         with open(path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f) or {}
-    except Exception:
+    except Exception as e:
+        logger.warning(f"读取配置文件失败 ({path}): {e}")
         return {}
 
 
+def _load_core_reply_config(run_dir: str) -> dict:
+    """优先读取内存中的 YAMLManager.core_reply.config（与 BreezeTTS 等插件一致），失败再回退磁盘 YAML。"""
+    try:
+
+        mgr = YAMLManager.get_instance()
+        cr = getattr(mgr, "core_reply", None)
+        if cr and isinstance(getattr(cr, "config", None), dict) and cr.config:
+            return cr.config
+    except Exception:
+        pass
+    return _load_yaml(os.path.join(run_dir, "core_reply", "config.yaml"))
+
+
 def resolve_expr_endpoint(live_cfg: dict, mai_cfg: dict | None = None) -> dict:
-    """解析表情控制 LLM 端点：环境变量 > live2d.expression > core_reply.trigger_llm > core_reply.llm.openai。"""
+    """解析表情控制 LLM 端点：环境变量 > live2d.expression > core_reply.trigger_llm > core_reply.llm。"""
     exp = (live_cfg.get("expression") or {}) if live_cfg else {}
     mai = mai_cfg or {}
     tl = (mai.get("trigger_llm") or {})
-    main_llm = ((mai.get("llm") or {}).get("openai") or {})
+    llm_sec = (mai.get("llm") or {})
+    main_llm = (llm_sec.get("openai") or {})
+    gemini_llm = (llm_sec.get("gemini") or {})
 
     env_key = (
         os.environ.get("ERIDANUS_LIVE2D_EXPR_API_KEY")
@@ -75,12 +92,23 @@ def resolve_expr_endpoint(live_cfg: dict, mai_cfg: dict | None = None) -> dict:
         or ""
     ).strip()
 
-    base_url = env_url or (exp.get("base_url") or "").strip() or (tl.get("base_url") or "").strip() or (main_llm.get("base_url") or "").strip()
+    base_url = (
+        env_url
+        or (exp.get("base_url") or "").strip()
+        or (tl.get("base_url") or "").strip()
+        or (main_llm.get("base_url") or "").strip()
+    )
     api_key = env_key or (exp.get("api_key") or "").strip() or (tl.get("api_key") or "").strip()
     if not api_key:
         aks = [k for k in (main_llm.get("api_keys") or []) if k and str(k).strip() not in ("", "xxx")]
         api_key = str(aks[0]).strip() if aks else ""
-    model = env_model or (exp.get("model") or "").strip() or (tl.get("model") or "").strip() or (main_llm.get("model") or "").strip() or "gpt-4o-mini"
+    model = (
+        env_model
+        or (exp.get("model") or "").strip()
+        or (tl.get("model") or "").strip()
+        or (main_llm.get("model") or "").strip()
+        or (gemini_llm.get("model") or "").strip()
+    )
 
     return {
         "enable": exp.get("enable", True),
@@ -148,7 +176,7 @@ def _build_runtime_from_files() -> tuple[dict, dict, dict]:
     run_dir = os.path.dirname(PLUGIN_DIR)
     live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
     tts_v2 = _load_yaml(os.path.join(run_dir, "tts_v2", "config.yaml"))
-    mai = _load_yaml(os.path.join(run_dir, "core_reply", "config.yaml"))
+    mai = _load_core_reply_config(run_dir)
 
     expr_ep = resolve_expr_endpoint(live, mai)
     tts_ep = resolve_tts_endpoint(live, tts_v2)
@@ -167,7 +195,7 @@ def _get_live_and_endpoints() -> tuple[dict, dict, dict, dict]:
     run_dir = os.path.dirname(PLUGIN_DIR)
     live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
     tts_v2 = _load_yaml(os.path.join(run_dir, "tts_v2", "config.yaml"))
-    mai = _load_yaml(os.path.join(run_dir, "core_reply", "config.yaml"))
+    mai = _load_core_reply_config(run_dir)
     expr_ep = resolve_expr_endpoint(live, mai)
     tts_ep = resolve_tts_endpoint(live, tts_v2)
     st = get_state()
@@ -471,9 +499,11 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         _live, _runtime, expr_ep, _tts_ep = _get_live_and_endpoints()
         base_url = (expr_ep.get("base_url") or "").rstrip("/")
         api_key = (expr_ep.get("api_key") or "").strip()
-        model = (expr_ep.get("model") or "gpt-4o-mini").strip()
+        model = (expr_ep.get("model") or "").strip()
         if not base_url:
             return jsonify({"error": "LLM base_url 未配置"}), 503
+        if not model:
+            return jsonify({"error": "LLM model 未配置（请在 trigger_llm.model 或 live2d.expression.model 中设置）"}), 503
 
         body = request.get_json(silent=True) or {}
         messages = body.get("messages")

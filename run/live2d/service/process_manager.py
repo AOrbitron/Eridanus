@@ -280,7 +280,7 @@ def sanitize_runtime_for_disk(runtime: dict) -> dict:
 class Live2DProcessManager:
     def __init__(self, config: dict, expression_endpoint: dict = None, tts_endpoint: dict = None):
         self.config = config or {}
-        self.expression_endpoint = expression_endpoint or {"enable": True, "base_url": "", "api_key": "", "model": "gpt-4o-mini"}
+        self.expression_endpoint = expression_endpoint or {"enable": True, "base_url": "", "api_key": "", "model": ""}
         self.tts_endpoint = tts_endpoint or {"enable": True, "provider": "auto", "api_base": ""}
         self.proc = None
         self._lock = threading.Lock()
