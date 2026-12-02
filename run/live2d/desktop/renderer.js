@@ -50,6 +50,12 @@ const state = {
   stickyExpr: "",
   expressionResetTimer: 0,
   bubbleTimer: 0,
+  bubbleSide: "",
+  bubbleBurstAt: 0,
+  bubbleBurstLines: [],
+  bubbleBurstImages: [],
+  lastBubbleMaxW: 0,
+  lastBubblePosKey: "",
   // 音频播放队列
   audioContext: null,
   audioQueue: [],
@@ -118,16 +124,73 @@ function resolveRelativeToModel(relPath) {
   return dir + encodedRel;
 }
 
+const _imageFallbackMap = new Map();
+const _bubbleBlobUrls = [];
+const _historyBlobUrls = [];
+
 function mediaUrl(fileOrUrl, name) {
   const raw = String(fileOrUrl || "").trim();
   if (!raw) return raw;
-  if (/^https?:\/\//i.test(raw) || raw.startsWith("data:")) return raw;
-  if (raw.startsWith("base64://")) return "data:image/png;base64," + raw.slice("base64://".length);
-  // 统一走服务端 /api/chat/file，保证本机桌面端与跨设备独立端均能拉取 JM / ASMR / 图片资源
-  const p = raw.startsWith("file://") ? raw : "file://" + raw;
-  let q = "path=" + encodeURIComponent(p);
+  if (/^https?:\/\//i.test(raw) || raw.startsWith("data:") || raw.startsWith("blob:")) return raw;
+  if (raw.startsWith("base64://")) return "data:image/png;base64," + raw.slice("base64://".length).replace(/\s+/g, "");
+  if (raw.startsWith("/api/")) return apiUrl(raw);
+  // 统一走服务端 /api/chat/file；Windows 盘符统一规范为 file:///X:/... 三斜杠形式
+  let normalized = raw.replace(/\\/g, "/");
+  if (normalized.startsWith("file://")) {
+    let rest = normalized.slice(7);
+    if (/^[A-Za-z]:\//.test(rest)) rest = "/" + rest;
+    else if (!rest.startsWith("/")) rest = "/" + rest;
+    normalized = "file://" + rest;
+  } else {
+    if (/^[A-Za-z]:\//.test(normalized)) normalized = "/" + normalized;
+    normalized = (normalized.startsWith("/") ? "file://" : "file:///") + normalized;
+  }
+  let q = "path=" + encodeURIComponent(normalized);
   if (name) q += "&name=" + encodeURIComponent(name);
   return apiUrl("/api/chat/file?" + q);
+}
+
+function attachImageWithFallback(img, primaryUrl, onLoad, blobRegistry) {
+  const tryOrder = [primaryUrl];
+  const fb = _imageFallbackMap.get(primaryUrl);
+  if (fb && fb !== primaryUrl) tryOrder.push(fb);
+
+  const isLocalApi = (u) => u.startsWith(apiUrl("/")) || u.startsWith("/");
+  let idx = 0;
+  let fetchedCurrent = false;
+
+  const setImgSrc = (url) => {
+    fetchedCurrent = false;
+    img.referrerPolicy = isLocalApi(url) ? "" : "no-referrer";
+    img.src = url;
+  };
+
+  if (typeof onLoad === "function") img.addEventListener("load", onLoad);
+  img.addEventListener("error", async () => {
+    const cur = tryOrder[idx];
+    if (!cur) return;
+    if (!fetchedCurrent && (/^https?:\/\//i.test(cur) || cur.startsWith("/"))) {
+      fetchedCurrent = true;
+      try {
+        const resp = await fetch(cur, isLocalApi(cur) ? fetchOpts() : {});
+        if (resp.ok) {
+          const blob = await resp.blob();
+          const ctype = String(blob.type || "").toLowerCase();
+          if (blob.size > 0 && (!ctype || ctype.startsWith("image/") || ctype === "application/octet-stream")) {
+            const objUrl = URL.createObjectURL(blob);
+            if (Array.isArray(blobRegistry)) blobRegistry.push(objUrl);
+            img.src = objUrl;
+            return;
+          }
+        }
+      } catch (e) { /* try fallback candidate */ }
+    }
+    if (idx + 1 < tryOrder.length) {
+      idx += 1;
+      setImgSrc(tryOrder[idx]);
+    }
+  });
+  setImgSrc(primaryUrl);
 }
 
 // ---------- 模型加载与元数据提取 ----------
@@ -418,7 +481,11 @@ function resetModelPose() {
 
 // ---------- 音频播放与口型分析 ----------
 
+let _ttsGen = 0;
+let _ttsOrderChain = Promise.resolve();
+
 function stopCurrentAudio() {
+  _ttsGen += 1;
   state.audioQueue = [];
   if (state.activeSource) {
     try { state.activeSource.stop(); } catch (e) { /* ignore */ }
@@ -560,17 +627,31 @@ async function synthesizeTTS(text) {
   return await resp.arrayBuffer();
 }
 
-// ---------- 气泡（智能避让面部，避免表情包遮脸） ----------
+// ---------- 气泡（侧边锚定防乱飘 + 同轮多句合并 + 避让面部） ----------
+
+function _revokeBubbleBlobs() {
+  while (_bubbleBlobUrls.length) {
+    try { URL.revokeObjectURL(_bubbleBlobUrls.pop()); } catch (e) { /* ignore */ }
+  }
+}
+
+function clearBubbleBurst() {
+  state.bubbleBurstAt = 0;
+  state.bubbleBurstLines = [];
+  state.bubbleBurstImages = [];
+}
 
 function _extendBubbleTimeout(durationMs) {
   if (state.bubbleTimer) window.clearTimeout(state.bubbleTimer);
   state.bubbleTimer = window.setTimeout(() => {
     bubbleEl.classList.remove("visible");
+    clearBubbleBurst();
   }, durationMs);
 }
 
 function _showBubbleEl(durationMs) {
   bubbleEl.classList.add("visible");
+  state.lastBubblePosKey = "";
   positionBubble();
   _extendBubbleTimeout(durationMs);
 }
@@ -590,7 +671,7 @@ function getHeadViewportRect(model, modelBounds) {
     const core = im && im.coreModel;
     if (im && core && im.localTransform && model.transform && model.transform.worldTransform) {
       let idx = -1;
-      for (const id of ["DREFTouchBoxHead", "face", "lian", "H_qianfa1", "toufa5"]) {
+      for (const id of ["face", "lian", "H_qianfa1", "toufa5", "DREFTouchBoxHead"]) {
         const cand = typeof core.getDrawableIndex === "function" ? core.getDrawableIndex(id) : -1;
         if (cand >= 0) { idx = cand; break; }
       }
@@ -606,23 +687,54 @@ function getHeadViewportRect(model, modelBounds) {
         const minY = Math.min(p1.y, p2.y);
         const w = Math.max(24, Math.abs(p2.x - p1.x));
         const h = Math.max(24, Math.abs(p2.y - p1.y));
-        return { x: minX - 10, y: minY - 6, width: w + 20, height: h + 16 };
+        return { x: minX - 4, y: minY - 4, width: w + 8, height: h + 10 };
       }
     }
   } catch (e) { /* fallback below */ }
   return {
-    x: modelBounds.x + modelBounds.width * 0.28,
+    x: modelBounds.x + modelBounds.width * 0.34,
     y: modelBounds.y,
-    width: modelBounds.width * 0.44,
-    height: modelBounds.height * 0.28,
+    width: modelBounds.width * 0.32,
+    height: modelBounds.height * 0.24,
   };
 }
 
-function computeBubblePlacement({ bw, bh, vw, vh, headRect, bottomReserved = 60 }) {
+function chooseBubbleSide({ headRect, vw, prevSide, screenCenterRatio = 0.5 }) {
   const pad = 8;
+  const gap = 14;
+  const rightSpace = Math.max(0, (vw - pad) - (headRect.x + headRect.width + gap));
+  const leftSpace = Math.max(0, (headRect.x - gap) - pad);
+
+  if (prevSide === "right" || prevSide === "left") {
+    const curSpace = prevSide === "right" ? rightSpace : leftSpace;
+    const altSpace = prevSide === "right" ? leftSpace : rightSpace;
+    if (curSpace >= 110 || altSpace < curSpace + 48) {
+      return { side: prevSide, space: curSpace };
+    }
+    const nextSide = prevSide === "right" ? "left" : "right";
+    return { side: nextSide, space: altSpace };
+  }
+
+  let side;
+  if (screenCenterRatio > 0.58 && leftSpace >= 120) side = "left";
+  else if (screenCenterRatio < 0.42 && rightSpace >= 120) side = "right";
+  else side = leftSpace > rightSpace + 24 ? "left" : "right";
+  return { side, space: side === "right" ? rightSpace : leftSpace };
+}
+
+function computeBubblePlacement({ bw, bh, vw, vh, headRect, side, space, bottomReserved = 60 }) {
+  const pad = 8;
+  const gap = 14;
   const safeBottom = Math.max(pad + 40, vh - bottomReserved);
   const maxLeft = Math.max(pad, vw - bw - pad);
   const maxTop = Math.max(pad, safeBottom - bh);
+
+  if (space >= 110) {
+    const rawLeft = side === "right" ? (headRect.x + headRect.width + gap) : (headRect.x - bw - gap);
+    const left = clamp(rawLeft, pad, maxLeft);
+    const top = clamp(headRect.y + 4, pad, maxTop);
+    return { left, top, posClass: side === "right" ? "pos-right" : "pos-left" };
+  }
 
   const aboveTop = headRect.y - bh - 12;
   if (aboveTop >= pad) {
@@ -630,60 +742,94 @@ function computeBubblePlacement({ bw, bh, vw, vh, headRect, bottomReserved = 60 
     return { left: clamp(cx, pad, maxLeft), top: aboveTop, posClass: "pos-top" };
   }
 
-  const sideTop = clamp(headRect.y + 6, pad, maxTop);
-  const rightLeft = headRect.x + headRect.width + 14;
-  if (rightLeft + bw <= vw - pad) {
-    return { left: rightLeft, top: sideTop, posClass: "pos-right" };
-  }
-
-  const leftLeft = headRect.x - bw - 14;
-  if (leftLeft >= pad) {
-    return { left: leftLeft, top: sideTop, posClass: "pos-left" };
-  }
-
-  const chestTop = clamp(headRect.y + headRect.height + 12, pad, maxTop);
-  const spots = [
-    { left: maxLeft, top: pad, posClass: "pos-float" },
-    { left: pad, top: pad, posClass: "pos-float" },
-    { left: maxLeft, top: chestTop, posClass: "pos-float" },
-    { left: pad, top: chestTop, posClass: "pos-float" },
-  ];
-  let best = spots[0];
-  let bestOverlap = Infinity;
-  for (const s of spots) {
-    const overlap = rectIntersectionArea({ x: s.left, y: s.top, width: bw, height: bh }, headRect);
-    if (overlap < bestOverlap) {
-      bestOverlap = overlap;
-      best = s;
-    }
-  }
-  return best;
+  const cornerLeft = side === "right" ? maxLeft : pad;
+  return { left: cornerLeft, top: pad, posClass: "pos-float" };
 }
 
 function positionBubble() {
   if (!state.model || !bubbleEl.classList.contains("visible")) return;
   let b;
   try { b = state.model.getBounds(); } catch (e) { return; }
+  const vw = window.innerWidth || 520;
+  const vh = window.innerHeight || 680;
+  const headRect = getHeadViewportRect(state.model, b);
+  const availW = (window.screen && Number(window.screen.availWidth)) || 0;
+  const screenCenterRatio = availW > 0 ? ((window.screenX || 0) + vw / 2) / availW : 0.5;
+  const { side, space } = chooseBubbleSide({
+    headRect,
+    vw,
+    prevSide: state.bubbleSide,
+    screenCenterRatio,
+  });
+  state.bubbleSide = side;
+
+  const targetMaxW = space >= 110
+    ? Math.max(120, Math.min(220, Math.floor(space)))
+    : Math.max(120, Math.min(210, vw - 24));
+  if (state.lastBubbleMaxW !== targetMaxW) {
+    state.lastBubbleMaxW = targetMaxW;
+    bubbleEl.style.maxWidth = targetMaxW + "px";
+  }
+
   const bw = bubbleEl.offsetWidth || 120;
   const bh = bubbleEl.offsetHeight || 44;
-  const headRect = getHeadViewportRect(state.model, b);
   const placed = computeBubblePlacement({
     bw,
     bh,
-    vw: window.innerWidth || 520,
-    vh: window.innerHeight || 680,
+    vw,
+    vh,
     headRect,
+    side,
+    space,
     bottomReserved: 60,
   });
+  const rx = Math.round(placed.left);
+  const ry = Math.round(placed.top);
+  const key = `${placed.posClass}:${rx}:${ry}`;
+  if (state.lastBubblePosKey === key) return;
+  state.lastBubblePosKey = key;
   bubbleEl.classList.remove("pos-top", "pos-left", "pos-right", "pos-float");
   bubbleEl.classList.add(placed.posClass);
-  bubbleEl.style.left = Math.round(placed.left) + "px";
-  bubbleEl.style.top = Math.round(placed.top) + "px";
+  bubbleEl.style.left = rx + "px";
+  bubbleEl.style.top = ry + "px";
   bubbleEl.style.transform = "none";
 }
 
+function _renderBubbleContent(lines, imgList, durationMs) {
+  _revokeBubbleBlobs();
+  bubbleEl.textContent = "";
+  const cleanLines = (Array.isArray(lines) ? lines : []).map((s) => String(s || "").trim()).filter(Boolean);
+  const imgs = Array.isArray(imgList) ? imgList.filter(Boolean).slice(0, 4) : [];
+  bubbleEl.classList.toggle("has-media", imgs.length > 0);
+
+  for (let i = 0; i < cleanLines.length; i += 1) {
+    const p = document.createElement("div");
+    if (i > 0) p.style.marginTop = "4px";
+    p.textContent = cleanLines[i];
+    bubbleEl.appendChild(p);
+  }
+  if (imgs.length) {
+    const wrap = document.createElement("div");
+    wrap.className = imgs.length > 1 ? "bubble-media multi" : "bubble-media";
+    for (const url of imgs) {
+      const img = document.createElement("img");
+      attachImageWithFallback(img, url, () => {
+        state.lastBubblePosKey = "";
+        positionBubble();
+      }, _bubbleBlobUrls);
+      wrap.appendChild(img);
+    }
+    bubbleEl.appendChild(wrap);
+  }
+  const totalLen = cleanLines.join("").length;
+  const baseDur = totalLen ? Math.max(5800, totalLen * 220) : 6500;
+  _showBubbleEl(Number.isFinite(durationMs) ? durationMs : baseDur);
+}
+
 function showBubble(text, durationMs) {
-  showBubbleMedia(text, [], durationMs);
+  clearBubbleBurst();
+  const cleanText = String(text || "").trim();
+  _renderBubbleContent(cleanText ? [cleanText] : [], [], durationMs);
 }
 
 function showBubbleImage(url, durationMs) {
@@ -691,28 +837,33 @@ function showBubbleImage(url, durationMs) {
 }
 
 function showBubbleMedia(text, images, durationMs) {
-  bubbleEl.textContent = "";
+  clearBubbleBurst();
   const cleanText = String(text || "").trim();
   const imgList = Array.isArray(images) ? images.filter(Boolean).slice(0, 4) : [];
-  bubbleEl.classList.toggle("has-media", imgList.length > 0);
-  if (cleanText) {
-    const p = document.createElement("div");
-    p.textContent = cleanText;
-    bubbleEl.appendChild(p);
-  }
-  if (imgList.length) {
-    const wrap = document.createElement("div");
-    wrap.className = imgList.length > 1 ? "bubble-media multi" : "bubble-media";
-    for (const url of imgList) {
-      const img = document.createElement("img");
-      img.src = url;
-      img.addEventListener("load", positionBubble, { once: true });
-      wrap.appendChild(img);
+  _renderBubbleContent(cleanText ? [cleanText] : [], imgList, durationMs);
+}
+
+function showBotBurstMedia(text, images, durationMs) {
+  const cleanText = String(text || "").trim();
+  const imgList = Array.isArray(images) ? images.filter(Boolean).slice(0, 4) : [];
+  const now = Date.now();
+  const inBurst = bubbleEl.classList.contains("visible") && state.bubbleBurstAt && (now - state.bubbleBurstAt < 4500);
+
+  if (inBurst) {
+    if (cleanText) state.bubbleBurstLines.push(cleanText);
+    while (state.bubbleBurstLines.length > 3 || (state.bubbleBurstLines.length > 1 && state.bubbleBurstLines.join("").length > 96)) {
+      state.bubbleBurstLines.shift();
     }
-    bubbleEl.appendChild(wrap);
+    if (imgList.length) {
+      state.bubbleBurstImages = imgList.slice(0, 2);
+      if (state.bubbleBurstLines.length > 2) state.bubbleBurstLines = state.bubbleBurstLines.slice(-2);
+    }
+  } else {
+    state.bubbleBurstLines = cleanText ? [cleanText] : [];
+    state.bubbleBurstImages = imgList;
   }
-  const baseDur = cleanText ? Math.max(5500, cleanText.length * 220) : 6500;
-  _showBubbleEl(Number.isFinite(durationMs) ? durationMs : baseDur);
+  state.bubbleBurstAt = now;
+  _renderBubbleContent(state.bubbleBurstLines, state.bubbleBurstImages, durationMs);
 }
 
 // ---------- 动作 / 表情 / 精确网格 HitAreas 点击交互 ----------
@@ -773,6 +924,7 @@ function triggerAiTouchInteraction(areaLabel, motionGroup) {
   const now = Date.now();
   if (now - _lastTouchAiTs < 3000) return;
   _lastTouchAiTs = now;
+  clearBubbleBurst();
   const text = formatTouchInteractionPrompt(areaLabel, motionGroup);
   const payload = [
     { msg_id: now, copilot: false },
@@ -1491,6 +1643,7 @@ function segmentsToBuckets(segments) {
   const images = [];
   const files = [];
   const labels = [];
+  const looksLikePathOrUrl = (v) => /^(https?:\/\/|data:|base64:\/\/|file:\/\/|\/api\/)/i.test(v) || /[\\/]/.test(v);
   for (const seg of segments || []) {
     if (!seg || !seg.type) continue;
     const data = seg.data || {};
@@ -1498,9 +1651,19 @@ function segmentsToBuckets(segments) {
       case "text":
         if (data.text) texts.push(String(data.text));
         break;
-      case "image": {
-        const url = mediaUrl(data.file || data.url);
-        if (url) images.push(url);
+      case "image":
+      case "mface": {
+        const rawFile = String(data.file || "").trim();
+        const rawUrl = String(data.url || "").trim();
+        const preferUrl = seg.type === "mface" || (!looksLikePathOrUrl(rawFile) && looksLikePathOrUrl(rawUrl));
+        const primaryRaw = preferUrl ? (rawUrl || rawFile) : (rawFile || rawUrl);
+        const secondaryRaw = preferUrl ? rawFile : rawUrl;
+        const primary = mediaUrl(primaryRaw);
+        const secondary = secondaryRaw && secondaryRaw !== primaryRaw ? mediaUrl(secondaryRaw) : "";
+        if (primary) {
+          if (secondary && secondary !== primary) _imageFallbackMap.set(primary, secondary);
+          images.push(primary);
+        }
         break;
       }
       case "video":
@@ -1547,28 +1710,36 @@ async function renderBotSegments(segments) {
   }
   for (const f of files) {
     if (!images.length && !texts.length) {
-      showBubble("📎 文件" + (f.name ? `：${f.name}` : "") + "（可在历史记录中点击保存）");
+      showBotBurstMedia("📎 文件" + (f.name ? `：${f.name}` : "") + "（可在历史记录中点击保存）", []);
     }
     addHistory("bot", "file", f.url, { name: f.name });
   }
 
   const joined = texts.join("\n");
   if (joined || images.length) {
-    showBubbleMedia(joined, images);
+    showBotBurstMedia(joined, images);
   }
   if (joined) {
     addHistory("bot", "text", joined);
 
     const speakText = stripParenthetical(joined);
-    const ttsPromise = speakText
-      ? synthesizeTTS(speakText)
-          .then((buf) => { if (buf) playAudioBuffer(buf, false); })
-          .catch((e) => {
-            console.error("[live2d] TTS 合成失败:", e);
-            setStatus("语音失败: " + (e && e.message ? e.message : e));
-            window.setTimeout(() => setStatus(""), 4000);
-          })
-      : Promise.resolve();
+    let ttsPromise = Promise.resolve();
+    if (speakText) {
+      const myGen = _ttsGen;
+      const synthPromise = synthesizeTTS(speakText);
+      // 并发合成、顺序入队播放：防止短句后发先至造成倒叙播放
+      ttsPromise = (_ttsOrderChain = _ttsOrderChain
+        .catch(() => {})
+        .then(async () => {
+          const buf = await synthPromise;
+          if (buf && myGen === _ttsGen && !state.muted) playAudioBuffer(buf, false);
+        })
+        .catch((e) => {
+          console.error("[live2d] TTS 合成失败:", e);
+          setStatus("语音失败: " + (e && e.message ? e.message : e));
+          window.setTimeout(() => setStatus(""), 4000);
+        }));
+    }
 
     const exprPromise = classifyEmotion(joined)
       .then((plan) => { if (plan) applyEmotionPlan(plan); })
@@ -1578,7 +1749,7 @@ async function renderBotSegments(segments) {
   }
 
   for (const label of labels) {
-    showBubble(label);
+    showBotBurstMedia(label, []);
     addHistory("bot", "text", label);
   }
 }
@@ -1808,6 +1979,7 @@ function setupChatUI() {
       { type: "text", data: { text } },
     ];
     ws.send(JSON.stringify(payload));
+    clearBubbleBurst();
     addHistory("user", "text", text);
     input.value = "";
   };
@@ -1922,13 +2094,16 @@ async function downloadUrl(url, suggestedName) {
 function renderHistory() {
   const log = document.getElementById("history-log");
   if (!log) return;
+  while (_historyBlobUrls.length) {
+    try { URL.revokeObjectURL(_historyBlobUrls.pop()); } catch (e) { /* ignore */ }
+  }
   log.innerHTML = "";
   for (const item of state.history || []) {
     const line = document.createElement("div");
     line.className = `h-line ${item.role === "user" ? "h-user" : "h-bot"}`;
     if (item.kind === "image") {
       const img = document.createElement("img");
-      img.src = item.content;
+      attachImageWithFallback(img, item.content, null, _historyBlobUrls);
       img.style.cursor = "pointer";
       img.title = "点击保存图片";
       img.addEventListener("click", () => downloadUrl(item.content, item.name));

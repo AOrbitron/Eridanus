@@ -866,9 +866,14 @@ def _resolve_chat_file_path(raw_path: str) -> str:
         return ""
     if p.startswith("file://"):
         parsed = urllib.parse.urlsplit(p)
-        p = urllib.parse.unquote(parsed.path or p[7:])
-        if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
-            p = p[1:]
+        raw_unquoted = urllib.parse.unquote(parsed.path or p[7:])
+        # 兼容 Windows 两斜杠形式 file://D:/path：urlsplit 会把盘符 D: 解析进 netloc
+        if os.name == "nt" and parsed.netloc and len(parsed.netloc) == 2 and parsed.netloc[1] == ":":
+            p = parsed.netloc + raw_unquoted
+        else:
+            p = raw_unquoted
+            if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
+                p = p[1:]
     repo_root = os.path.abspath(os.path.join(BASE_DIR, ".."))
     cand = os.path.abspath(p if os.path.isabs(p) else os.path.join(repo_root, p))
     allowed_roots = [
