@@ -389,19 +389,30 @@ class AsyncBreezeTTSClient:
     @property
     def connection_mode(self) -> str:
         """'gateway' 或 'direct'"""
-        mode = str(self._cfg.get("connection_mode", "gateway")).lower().strip()
+        raw = os.environ.get("ERIDANUS_BREEZE_CONNECTION_MODE") or self._cfg.get("connection_mode", "gateway")
+        mode = str(raw).lower().strip()
         return "direct" if mode in ["direct", "直连", "local"] else "gateway"
 
     @property
     def gateway_url(self) -> str:
-        return (self._cfg.get("gateway_url") or DEFAULT_GATEWAY_URL).rstrip("/")
+        raw = os.environ.get("ERIDANUS_BREEZE_GATEWAY_URL") or self._cfg.get("gateway_url") or DEFAULT_GATEWAY_URL
+        return str(raw).rstrip("/")
 
     @property
     def direct_url(self) -> str:
-        return (self._cfg.get("direct_url") or DEFAULT_DIRECT_URL).rstrip("/")
+        raw = os.environ.get("ERIDANUS_BREEZE_DIRECT_URL") or self._cfg.get("direct_url") or DEFAULT_DIRECT_URL
+        # 兼容部分用户将直连端口地址填在 gateway_url 而连接模式切换为 direct 的情况
+        if not raw and self.connection_mode == "direct":
+            gw = str(os.environ.get("ERIDANUS_BREEZE_GATEWAY_URL") or self._cfg.get("gateway_url") or "").strip()
+            if gw.startswith(("http://", "https://")):
+                raw = gw
+        return str(raw).rstrip("/")
 
     @property
     def api_key(self) -> str:
+        env_key = (os.environ.get("ERIDANUS_BREEZE_API_KEY") or "").strip()
+        if env_key:
+            return env_key
         key = self._cfg.get("api_key")
         if key:
             return key
@@ -417,7 +428,8 @@ class AsyncBreezeTTSClient:
                     return k
         except Exception:
             pass
-        return DEFAULT_API_KEY
+        env_fallback = (os.environ.get("ERIDANUS_TRIGGER_API_KEY") or "").strip()
+        return env_fallback or DEFAULT_API_KEY
 
     @property
     def mode(self) -> str:
@@ -426,7 +438,7 @@ class AsyncBreezeTTSClient:
     @property
     def default_mode(self) -> str:
         """'breeze_tts' 或 'openai_speech'"""
-        m = str(self._cfg.get("mode", "breeze_tts")).lower().strip()
+        m = str(os.environ.get("ERIDANUS_BREEZE_MODE") or self._cfg.get("mode", "breeze_tts")).lower().strip()
         if "speech" in m or "openai" in m:
             return "openai_speech"
         return "breeze_tts"
@@ -461,7 +473,7 @@ class AsyncBreezeTTSClient:
 
     @property
     def default_voice(self) -> str:
-        return self._cfg.get("voice", "dania")
+        return self._cfg.get("voice", "达妮娅")
 
     @property
     def default_model(self) -> str:
@@ -572,25 +584,26 @@ class AsyncBreezeTTSClient:
         if not need_instruction and not need_tags:
             return text, (instruction or self.default_instruction)
 
-        llm_api_key = self.api_key
-        llm_base_url = f"{self.gateway_url}/v1"
-        llm_model = "gemini-2.5-flash"
+        llm_api_key = (os.environ.get("ERIDANUS_TRIGGER_API_KEY") or os.environ.get("ERIDANUS_OPENAI_API_KEY") or self.api_key or "").strip()
+        llm_base_url = (os.environ.get("ERIDANUS_TRIGGER_BASE_URL") or os.environ.get("ERIDANUS_OPENAI_BASE_URL") or f"{self.gateway_url}/v1").rstrip("/")
+        llm_model = (os.environ.get("ERIDANUS_TRIGGER_MODEL") or os.environ.get("ERIDANUS_OPENAI_MODEL") or "gemini-2.5-flash").strip()
 
         try:
             cfg_obj = config or YAMLManager.get_instance()
             mai_cfg = getattr(cfg_obj, "core_reply", None)
             if mai_cfg:
                 t_cfg = mai_cfg.config.get("trigger_llm", {}) or {}
-                if t_cfg.get("api_key"):
+                if not (os.environ.get("ERIDANUS_TRIGGER_API_KEY") or os.environ.get("ERIDANUS_OPENAI_API_KEY")) and t_cfg.get("api_key"):
                     llm_api_key = t_cfg.get("api_key")
-                if t_cfg.get("base_url"):
+                if not (os.environ.get("ERIDANUS_TRIGGER_BASE_URL") or os.environ.get("ERIDANUS_OPENAI_BASE_URL")) and t_cfg.get("base_url"):
                     llm_base_url = t_cfg.get("base_url").rstrip("/")
-                if t_cfg.get("model"):
-                    llm_model = t_cfg.get("model")
-                else:
-                    openai_cfg = mai_cfg.config.get("llm", {}).get("openai", {})
-                    if openai_cfg.get("model"):
-                        llm_model = openai_cfg.get("model")
+                if not (os.environ.get("ERIDANUS_TRIGGER_MODEL") or os.environ.get("ERIDANUS_OPENAI_MODEL")):
+                    if t_cfg.get("model"):
+                        llm_model = t_cfg.get("model")
+                    else:
+                        openai_cfg = mai_cfg.config.get("llm", {}).get("openai", {})
+                        if openai_cfg.get("model"):
+                            llm_model = openai_cfg.get("model")
         except Exception as e:
             logger.debug(f"[BreezeTTS] 读取 trigger_llm 配置异常: {e}")
 
@@ -720,10 +733,10 @@ class AsyncBreezeTTSClient:
         else:
             scale = float(self.default_cfg_scale)
 
-        # 发音人音色解析：支持自选传入更多 speaker
+        # 发音人音色解析：支持自选传入更多 speaker（服务端注册音色为“达妮娅”）
         chosen_speaker = speaker or voice or self.default_voice
-        if str(chosen_speaker).lower() in ["breeze", "breeze-tts", "breeze-tts-2", "breeze_tts"]:
-            target_speaker = "dania"
+        if str(chosen_speaker).lower() in ["dania", "breeze", "breeze-tts", "breeze-tts-2", "breeze_tts"]:
+            target_speaker = "达妮娅"
         else:
             target_speaker = str(chosen_speaker).strip()
 

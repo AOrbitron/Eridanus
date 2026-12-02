@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import urllib
@@ -334,6 +335,23 @@ def save_yaml(file_path, data):
     # logger.server(f"数据: {data}")
     return conflict_file_dealer(data["data"], file_path)
 
+def _extract_server_auth_token():
+    """提取认证令牌，返回 (token, from_cookie)。"""
+    cookie_tok = request.cookies.get("auth_token") or ""
+    if cookie_tok and cookie_tok not in {"null", "undefined"}:
+        return cookie_tok, True
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            return tok, False
+    for cand in (request.headers.get("X-Auth-Token"), request.args.get("auth_token")):
+        tok = str(cand or "").strip()
+        if tok and tok not in {"null", "undefined"}:
+            return tok, False
+    return "", False
+
+
 # 鉴权
 def auth(func):
     @functools.wraps(func)
@@ -343,12 +361,12 @@ def auth(func):
         if request.remote_addr in ip_whitelist:
             return func(*args, **kwargs)
         global auth_info
-        recv_token = request.cookies.get('auth_token')
+        recv_token, _ = _extract_server_auth_token()
         try:
             if auth_info[recv_token] < int(time.time()):  # 如果存在token且过期
-                return jsonify({"error": "Unauthorized"})
+                return jsonify({"error": "Unauthorized"}), 401
         except:  # 不存在token
-            return jsonify({"error": "Unauthorized"})
+            return jsonify({"error": "Unauthorized"}), 401
         return func(*args, **kwargs)
     return wrapper
 
@@ -841,34 +859,73 @@ def upload_file():
     except Exception as e:
         return jsonify({"error": str(e)})
 
-# webui对话需要保存聊天记录，从缓存文件夹移动文件到聊天文件文件夹(done)；聊天文件可以通过webUI的文件管理器管理(todo)
+def _resolve_chat_file_path(raw_path: str) -> str:
+    """规范化 WebUI/Live2D 聊天文件路径，并限制仅允许访问仓库目录、上传目录或系统临时目录内的文件。"""
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    if p.startswith("file://"):
+        parsed = urllib.parse.urlsplit(p)
+        p = urllib.parse.unquote(parsed.path or p[7:])
+        if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
+            p = p[1:]
+    repo_root = os.path.abspath(os.path.join(BASE_DIR, ".."))
+    cand = os.path.abspath(p if os.path.isabs(p) else os.path.join(repo_root, p))
+    allowed_roots = [
+        os.path.abspath(UPLOAD_FOLDER),
+        repo_root,
+        os.path.abspath(tempfile.gettempdir()),
+    ]
+    for root in allowed_roots:
+        try:
+            if os.path.commonpath([cand, root]) == root:
+                return cand
+        except ValueError:
+            continue
+    return ""
+
+
+# webui对话需要保存聊天记录，从缓存文件夹归纳到聊天文件文件夹并支持跨设备 HTTP 下载
 @app.route("/api/chat/file", methods=["GET"])
 @auth
 def get_file():
     try:
         origin_file_path = request.args.get("path", "")
         file_name = request.args.get("name", "")
-        if origin_file_path.startswith("file://"):
-            # 查询数据库有没有存入文件
-            file_name = asyncio.run(get_file_storage(origin_file_path))
-            # 若有
-            if file_name:
-                return send_file(os.path.join(UPLOAD_FOLDER, file_name))
-            else :
-                file_path = origin_file_path[7:]  # 去掉 "file://"
-            # 从指定目录移动文件
-                file_name = os.path.basename(file_path)
-                dest_path = os.path.join(UPLOAD_FOLDER, file_name)
-            # logger.server(f"目标路径: {dest_path} 原始路径: {file_path}")
-                if file_path != dest_path:
-                    dest_path = os.path.join(UPLOAD_FOLDER, gen_file_name(file_name))
-                    shutil.move(file_path, dest_path)  # 移动文件
-            # 储存文件信息到键值对
-                asyncio.run(update_file_storage(origin_file_path,file_name))
-            # 返回文件
-        return send_file(os.path.join(UPLOAD_FOLDER, file_name))
+        as_att = request.args.get("download", "") in {"1", "true", "yes"}
+        if origin_file_path:
+            # 1. 先查已归档映射（兼容历史 file:// 键与规范化路径）
+            stored_name = asyncio.run(get_file_storage(origin_file_path))
+            if stored_name:
+                stored_path = os.path.join(UPLOAD_FOLDER, stored_name)
+                if os.path.isfile(stored_path):
+                    return send_file(stored_path, as_attachment=as_att, download_name=file_name or stored_name)
+
+            # 2. 解析并校验路径安全边界，归档到 UPLOAD_FOLDER（保留原缓存文件以防并发/重复下载失败）
+            resolved_path = _resolve_chat_file_path(origin_file_path)
+            if not resolved_path or not os.path.isfile(resolved_path):
+                return jsonify({"error": "File not found or access denied"}), 404
+
+            upload_abs = os.path.abspath(UPLOAD_FOLDER)
+            if os.path.commonpath([resolved_path, upload_abs]) == upload_abs:
+                saved_name = os.path.basename(resolved_path)
+                return send_file(resolved_path, as_attachment=as_att, download_name=file_name or saved_name)
+
+            base_name = os.path.basename(file_name or resolved_path) or "download"
+            saved_name = gen_file_name(base_name)
+            dest_path = os.path.join(UPLOAD_FOLDER, saved_name)
+            shutil.copy2(resolved_path, dest_path)
+            asyncio.run(update_file_storage(origin_file_path, saved_name))
+            return send_file(dest_path, as_attachment=as_att, download_name=file_name or base_name)
+
+        if file_name:
+            safe_name = os.path.basename(file_name)
+            direct_path = os.path.join(UPLOAD_FOLDER, safe_name)
+            if os.path.isfile(direct_path):
+                return send_file(direct_path, as_attachment=as_att, download_name=safe_name)
+        return jsonify({"error": "Missing file path or name"}), 400
     except Exception as e:
-        return jsonify({"error":str(e)})
+        return jsonify({"error": str(e)}), 500
 
 # 获取音乐卡片，如果能解决前端请求不发options就不用这个。
 @app.route("/api/chat/music", methods=["POST"])
@@ -1571,9 +1628,10 @@ def android_ask():
         }), 504
 
 def websocket_authenticated():
-    """浏览器仅校验登录 Cookie；兼容本机无 Origin 的内部 Bot 连接。"""
-    token = request.cookies.get("auth_token", "")
-    if not token and "Origin" not in request.headers:
+    """浏览器校验登录 Cookie 与来源；兼容本机桌宠及携带 Bearer/Query token 的远程独立客户端。"""
+    token, from_cookie = _extract_server_auth_token()
+    origin = request.headers.get("Origin")
+    if not token and (not origin or origin in {"file://", "null"}):
         try:
             is_loopback = ipaddress.ip_address(request.remote_addr or "").is_loopback
         except ValueError:
@@ -1583,13 +1641,21 @@ def websocket_authenticated():
     if not token or token in {"null", "undefined"}:
         return False
 
-    # Cookie 会被浏览器自动携带，因此校验来源，阻止跨站 WebSocket 劫持。
-    origin = request.headers.get("Origin")
+    if auth_info.get(token, 0) <= time.time():
+        return False
+
+    # 浏览器 Cookie 会自动携带，因此必须严格校验证书来源阻止 CSWSH；
+    # 显式传递的 Bearer/Query token 允许 file:// 等桌面客户端跨网络接入。
     if origin:
-        parsed = urllib.parse.urlsplit(origin)
-        if parsed.scheme not in {"http", "https"} or parsed.netloc != request.host:
-            return False
-    return auth_info.get(token, 0) > time.time()
+        if from_cookie:
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.host:
+                return False
+        elif origin not in {"file://", "null"} and not origin.startswith("file://"):
+            parsed = urllib.parse.urlsplit(origin)
+            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.host:
+                return False
+    return True
 
 
 @sock.route('/api/ws')
@@ -1644,6 +1710,17 @@ def handle_websocket(ws):
             target_group_id = 879886836
             # 区分消息发起者
             role = 'end'
+
+            # 1.5 Live2D 实时动作/表情控制帧：广播给所有前端但不写入聊天数据库
+            if isinstance(message, dict) and message.get("action") == "live2d_control":
+                ctrl_json = json.dumps(message, ensure_ascii=False)
+                for client in list(clients):
+                    if client != ws:
+                        try:
+                            client.send(ctrl_json)
+                        except Exception:
+                            clients.discard(client)
+                continue
 
             # 1. 转发主程序 Eridanus 发出的 Action 指令至所有外部客户端（包括 TG）
             if isinstance(message, dict) and message.get("action") in valid_message_actions:
@@ -1736,22 +1813,34 @@ def handle_websocket(ws):
             elif isinstance(message, list):
                 is_update = True
                 message_id = time_now
+                copilot_flag = False
+                proactive_copilot_flag = False
+                copilot_image = None
+                copilot_window = None
                 if message and isinstance(message[0], dict) and "msg_id" in message[0] and "type" not in message[0]:
                     message_id = message[0]["msg_id"]
+                    copilot_flag = bool(message[0].get("copilot", False))
+                    proactive_copilot_flag = bool(message[0].get("proactive_copilot", False))
+                    raw_img = message[0].get("copilot_image")
+                    if isinstance(raw_img, str) and raw_img.startswith("data:image/") and len(raw_img) <= 6 * 1024 * 1024:
+                        copilot_image = raw_img
+                    if isinstance(message[0].get("copilot_window"), dict):
+                        copilot_window = message[0].get("copilot_window")
                     del message[0]
                 role = 'end'
-                try:
-                    asyncio.run(
-                        update_msg(
-                            time_now, json.dumps({
-                                "role": role,
-                                "message_id": message_id,
-                                "message": message
-                            })
+                if not proactive_copilot_flag:
+                    try:
+                        asyncio.run(
+                            update_msg(
+                                time_now, json.dumps({
+                                    "role": role,
+                                    "message_id": message_id,
+                                    "message": message
+                                })
+                            )
                         )
-                    )
-                except Exception as ex:
-                    logger.warning(f"消息记录更新失败: {ex}")
+                    except Exception as ex:
+                        logger.warning(f"消息记录更新失败: {ex}")
 
                 onebot_event = {
                     'self_id': 1000000,
@@ -1775,8 +1864,14 @@ def handle_websocket(ws):
                     'message_format': 'array',
                     'post_type': 'message',
                     'group_id': 879886836,
-                    'adapter_source': 'webui'
+                    'adapter_source': 'webui',
+                    'copilot': copilot_flag,
+                    'proactive_copilot': proactive_copilot_flag,
                 }
+                if copilot_image:
+                    onebot_event['copilot_image'] = copilot_image
+                if copilot_window:
+                    onebot_event['copilot_window'] = copilot_window
 
                 event_json = json.dumps(onebot_event, ensure_ascii=False)
                 for client in list(clients):
@@ -1792,6 +1887,25 @@ def handle_websocket(ws):
         # 总有人看见红色就害怕，干脆不要了，不搞这么多提示
         # logger.server("WebSocket 客户端断开连接")
         clients.discard(ws)
+
+
+# Live2D 网页版与桌宠后端桥接路由（/live2dchat/*）
+try:
+    from run.live2d.webchat import register_live2d_webchat
+    from run.live2d.service.live2d_bridge import register_ws_broadcaster
+
+    def _broadcast_ws_payload(payload_str: str):
+        for client in list(clients):
+            try:
+                client.send(payload_str)
+            except Exception:
+                clients.discard(client)
+
+    register_ws_broadcaster(_broadcast_ws_payload)
+    register_live2d_webchat(app, auth_info=auth_info)
+    logger.server("🔧 Live2D 网页版路由已注册：/live2dchat（需 live2d 配置 webui_enable: true）")
+except Exception as e:
+    logger.warning(f"Live2D /live2dchat 注册失败（不影响 WebUI）：{e}")
 
 
 # 启动webUI

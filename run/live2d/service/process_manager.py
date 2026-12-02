@@ -1,5 +1,9 @@
 """
-Electron 桌宠子进程管理：定位 node/npm、首次按需安装依赖、拉起 / 关闭渲染进程。
+Electron 桌宠子进程管理与模型标准化准备：
+- 定位 node/npm、首次按需安装依赖、拉起 / 关闭渲染进程；
+- 扫描可用模型（desktop/models 与 data 下模型）、递归补全表情/动作；
+- 规范化模型配置（Version=3、EyeBlink/LipSync Groups、去重 HitAreas），
+  构建脱敏的 runtime_config.json（绝不把任何 API Key 写入磁盘）。
 """
 
 import json
@@ -10,6 +14,7 @@ import sys
 import threading
 
 from framework_common.utils.system_logger import get_logger
+from run.live2d.service.wpk_importer import infer_cubism_groups_from_moc3
 
 logger = get_logger("Live2DProcess")
 
@@ -17,6 +22,7 @@ logger = get_logger("Live2DProcess")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 DESKTOP_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "desktop")
 MODELS_DIR = os.path.join(DESKTOP_DIR, "models")
+DATA_DIR = os.path.join(PROJECT_ROOT, "data")
 IS_WIN = sys.platform == "win32"
 
 
@@ -45,25 +51,73 @@ def resolve_model_dir(config):
     return os.path.join(MODELS_DIR, config.get("model", "hiyori_pro_en"))
 
 
-AUG_SUFFIX = ".eridanus.model3.json"  # 我们生成的增强模型文件后缀
+AUG_SUFFIX = ".eridanus.model3.json"  # 自动生成的增强模型文件后缀
 
 
 def find_model_entry_in(base):
     """在目录下递归找第一个原始 *.model3.json（排除我们生成的增强文件），返回绝对路径。"""
     if not os.path.isdir(base):
         return None
-    for root, _dirs, files in os.walk(base):
-        for f in files:
+    for root, dirs, files in os.walk(base):
+        dirs.sort()
+        for f in sorted(files):
             if f.endswith(".model3.json") and not f.endswith(AUG_SUFFIX):
                 return os.path.join(root, f)
     return None
 
 
+def list_available_models():
+    """扫描 builtin models 与 data 下的可用 Live2D 模型，返回清单供前端/桌宠切换。"""
+    found = []
+    seen_dirs = set()
+
+    def _scan_parent(parent_dir, is_builtin):
+        if not os.path.isdir(parent_dir):
+            return
+        for name in sorted(os.listdir(parent_dir)):
+            cand_dir = os.path.join(parent_dir, name)
+            if not os.path.isdir(cand_dir):
+                continue
+            entry = find_model_entry_in(cand_dir)
+            if not entry:
+                continue
+            norm_dir = os.path.normcase(os.path.abspath(cand_dir))
+            if norm_dir in seen_dirs:
+                continue
+            seen_dirs.add(norm_dir)
+            rel_to_root = os.path.relpath(cand_dir, PROJECT_ROOT).replace("\\", "/")
+            found.append({
+                "id": name if is_builtin else rel_to_root,
+                "name": name,
+                "dir": os.path.abspath(cand_dir),
+                "is_builtin": is_builtin,
+                "model_path": "" if is_builtin else rel_to_root,
+                "model": name if is_builtin else "",
+            })
+
+    _scan_parent(MODELS_DIR, True)
+    _scan_parent(DATA_DIR, False)
+    return found
+
+
+def _collect_relative_assets(model_dir, suffix):
+    """递归收集 model_dir 下的指定后缀文件，返回按路径排序的相对 POSIX 路径列表。"""
+    items = []
+    for root, dirs, files in os.walk(model_dir):
+        dirs.sort()
+        for fn in sorted(files):
+            if fn.endswith(suffix):
+                abs_p = os.path.join(root, fn)
+                items.append(os.path.relpath(abs_p, model_dir).replace("\\", "/"))
+    return items
+
+
 def prepare_model(base):
     """
-    准备模型：自动发现同目录下散落的 *.exp3.json / *.motion3.json，把它们补进
-    model3.json 的 FileReferences（生成一个**非破坏性**的增强副本），使
-    model.expression(name) / model.motion(group) 可用。
+    准备模型：
+    1. 规范化 Version=3、缺失的 EyeBlink/LipSync Groups（从 .moc3 推断）与去重 HitAreas；
+    2. 递归发现 *.exp3.json / *.motion3.json 并补进 FileReferences（非破坏性写入 *.eridanus.model3.json）；
+    3. 保留动作内建 Sound / Text / TextDuration / Controllers / ExpressionTriggers 供升级渲染器消费。
 
     返回 (model_url, expr_names, motion_names)；找不到模型返回 (None, [], [])。
     """
@@ -81,34 +135,102 @@ def prepare_model(base):
     fr = data.setdefault("FileReferences", {})
     changed = False
 
-    # 补充表情：目录下所有 *.exp3.json
+    if not data.get("Version"):
+        data["Version"] = 3
+        changed = True
+
+    # 递归补充表情
     if not fr.get("Expressions"):
         exprs = []
-        for fn in sorted(os.listdir(model_dir)):
-            if fn.endswith(".exp3.json"):
-                exprs.append({"Name": fn[: -len(".exp3.json")], "File": fn})
+        for rel in _collect_relative_assets(model_dir, ".exp3.json"):
+            name = os.path.basename(rel)[: -len(".exp3.json")]
+            exprs.append({"Name": name, "File": rel})
         if exprs:
             fr["Expressions"] = exprs
             changed = True
 
-    # 补充动作：目录下所有 *.motion3.json，每个文件单独成组（组名=文件名）
+    # 递归补充动作
     if not fr.get("Motions"):
         motions = {}
-        for fn in sorted(os.listdir(model_dir)):
-            if fn.endswith(".motion3.json"):
-                motions[fn[: -len(".motion3.json")]] = [{"File": fn}]
+        for rel in _collect_relative_assets(model_dir, ".motion3.json"):
+            group_name = os.path.basename(rel)[: -len(".motion3.json")]
+            motions[group_name] = [{"File": rel}]
         if motions:
             fr["Motions"] = motions
             changed = True
 
-    expr_names = [e.get("Name") for e in fr.get("Expressions", []) if e.get("Name")]
-    motion_names = list(fr.get("Motions", {}).keys())
+    # 剥离仅含 Expression 的非标准伪动作（避免 Cubism 4 动作管理器报错），转存为 ExpressionTriggers
+    raw_motions = fr.get("Motions") or {}
+    if isinstance(raw_motions, dict):
+        clean_motions = {}
+        expr_triggers = dict(data.get("ExpressionTriggers") or {})
+        stripped_any = False
+        for grp, items in raw_motions.items():
+            if not isinstance(items, list):
+                continue
+            valid_items = []
+            for it in items:
+                if isinstance(it, dict) and not it.get("File") and it.get("Expression"):
+                    expr_triggers[grp] = str(it["Expression"]).removesuffix(".exp3")
+                    stripped_any = True
+                elif isinstance(it, dict) and it.get("File"):
+                    valid_items.append(it)
+            if valid_items:
+                clean_motions[grp] = valid_items
+        # 为 Idle 动作补上零淡入淡出，减少待机循环过渡时的卡顿感
+        idle_changed = False
+        for idle_item in clean_motions.get("Idle", []):
+            if "FadeInTime" not in idle_item:
+                idle_item["FadeInTime"] = 0.0
+                idle_changed = True
+            if "FadeOutTime" not in idle_item:
+                idle_item["FadeOutTime"] = 0.0
+                idle_changed = True
+        if stripped_any or idle_changed:
+            fr["Motions"] = clean_motions
+            if expr_triggers:
+                data["ExpressionTriggers"] = expr_triggers
+            changed = True
+
+    # 缺失 Groups 时扫描 .moc3 补全 EyeBlink / LipSync
+    if not data.get("Groups") and fr.get("Moc"):
+        moc_abs = os.path.join(model_dir, fr["Moc"])
+        if os.path.isfile(moc_abs):
+            try:
+                with open(moc_abs, "rb") as mf:
+                    data["Groups"] = infer_cubism_groups_from_moc3(mf.read())
+                changed = True
+            except Exception:
+                pass
+
+    # HitAreas 重名去重（保留全部点击网格）
+    raw_hits = data.get("HitAreas")
+    if isinstance(raw_hits, list) and raw_hits:
+        seen_names = {}
+        deduped = []
+        hit_changed = False
+        for ha in raw_hits:
+            if not isinstance(ha, dict):
+                continue
+            item = dict(ha)
+            base_name = str(item.get("Name") or "HitArea")
+            cnt = seen_names.get(base_name, 0) + 1
+            seen_names[base_name] = cnt
+            if cnt > 1:
+                item.setdefault("GroupName", base_name)
+                item["Name"] = f"{base_name}#{cnt}"
+                hit_changed = True
+            deduped.append(item)
+        if hit_changed:
+            data["HitAreas"] = deduped
+            changed = True
+
+    expr_names = [e.get("Name") for e in fr.get("Expressions", []) if isinstance(e, dict) and e.get("Name")]
+    motion_names = list((fr.get("Motions") or {}).keys())
 
     if not changed:
-        # 原模型已自带表情/动作引用，直接用原文件
         return _to_file_url(orig), expr_names, motion_names
 
-    # 写出增强副本（与原文件同目录，相对路径仍可解析）
     out = os.path.join(model_dir, os.path.basename(orig)[: -len(".model3.json")] + AUG_SUFFIX)
     try:
         with open(out, "w", encoding="utf-8") as f:
@@ -140,54 +262,84 @@ def find_model_entry(folder_or_path):
     return url
 
 
+def sanitize_runtime_for_disk(runtime: dict) -> dict:
+    """剔除敏感字段（api_key 等），确保 runtime_config.json 不落盘任何密钥。"""
+    safe = json.loads(json.dumps(runtime, ensure_ascii=False))
+    expr = safe.get("expression")
+    if isinstance(expr, dict):
+        expr["has_endpoint"] = bool(expr.get("base_url") or expr.get("llm"))
+        expr.pop("api_key", None)
+        expr.pop("base_url", None)
+    tts = safe.get("tts")
+    if isinstance(tts, dict):
+        tts["has_endpoint"] = bool(tts.get("api_base") or tts.get("provider") == "breeze_tts")
+        tts.pop("api_key", None)
+    return safe
+
+
 class Live2DProcessManager:
     def __init__(self, config: dict, expression_endpoint: dict = None, tts_endpoint: dict = None):
         self.config = config or {}
-        # 已解析好的表情控制 LLM 端点 {enable, base_url, api_key, model}，写入 runtime_config 供渲染端用
         self.expression_endpoint = expression_endpoint or {"enable": True, "base_url": "", "api_key": "", "model": "gpt-4o-mini"}
-        # 已解析好的本地语音合成端点（GPT-SoVITS），渲染端拿到文本后直接调它合成并播放
-        self.tts_endpoint = tts_endpoint or {"enable": False, "api_base": ""}
+        self.tts_endpoint = tts_endpoint or {"enable": True, "provider": "auto", "api_base": ""}
         self.proc = None
         self._lock = threading.Lock()
 
-    # ---------- 运行时配置 ----------
-
     def build_runtime_config(self):
-        """构建渲染端运行时配置 dict（Electron 与网页版共用）。
-
-        额外带上 model_dir / model_entry：网页版 /live2dchat/model 需要据此把模型
-        目录的贴图/动作/表情按 HTTP 发给浏览器（Electron 走 file:// 不需要）。
-        """
+        """构建渲染端运行时配置 dict（Electron 与网页版共用，不含密钥）。"""
         model_url, expr_names, motion_names = get_model_assets(self.config)
         if model_url is None:
             logger.warning(f"未找到模型 *.model3.json：{resolve_model_dir(self.config)}")
         model_dir = resolve_model_dir(self.config)
-        # 从 file:// URL 还原入口文件名（网页版用它拼 /live2dchat/model/<entry>）
         model_entry = os.path.basename(model_url) if model_url else None
+
+        expr_public = {
+            "enable": bool(self.expression_endpoint.get("enable", True)),
+            "llm": bool(self.expression_endpoint.get("base_url")),
+            "model": self.expression_endpoint.get("model", ""),
+            "emotions": self.expression_endpoint.get("emotions", {}) or {},
+            "scenes": self.expression_endpoint.get("scenes", {}) or {},
+            "reset_delay_ms": self.expression_endpoint.get("reset_delay_ms", 6000),
+        }
+        tts_public = {
+            "enable": bool(self.tts_endpoint.get("enable", True)),
+            "provider": self.tts_endpoint.get("provider", "auto"),
+            "speaker": self.tts_endpoint.get("speaker", ""),
+        }
+        default_interaction = {
+            "gaze_tracking": True,
+            "auto_idle": True,
+            "hit_areas": True,
+            "motion_sound": True,
+            "suppress_model_media": True,
+            "key_triggers": True,
+            "copilot_chat": True,
+            "copilot_proactive": False,
+            "copilot_interval_sec": 45,
+        }
+        interaction = {**default_interaction, **(self.config.get("interaction") or {})}
+
         return {
             "model_url": model_url,
             "webui": self.config.get("webui", {"host": "127.0.0.1", "port": 5007}),
             "window": self.config.get("window", {}),
             "chat": self.config.get("chat", {"enable": True}),
+            "interaction": interaction,
             "lip_sync_parameter_ids": self.config.get("lip_sync_parameter_ids", ["ParamMouthOpenY"]),
-            # 表情/动作自动控制：渲染端收到文字回复后用快速 LLM 挑选并本地应用
-            "expression": self.expression_endpoint,
-            # 本地语音合成：渲染端拿到文本（过滤括号内描写）后直接调 GPT-SoVITS /tts 合成并播放
-            "tts": self.tts_endpoint,
-            # 兜底清单（渲染端优先从已加载模型直接读取可用表情/动作，读不到才用这里）
+            "expression": expr_public,
+            "tts": tts_public,
             "expr_names": expr_names,
             "motion_names": motion_names,
-            # 网页版专用：模型目录与入口文件名
+            "available_models": list_available_models(),
+            "current_model": os.path.basename(model_dir),
             "model_dir": model_dir,
             "model_entry": model_entry,
         }
 
     def _write_runtime_config(self):
-        runtime = self.build_runtime_config()
+        runtime = sanitize_runtime_for_disk(self.build_runtime_config())
         with open(os.path.join(DESKTOP_DIR, "runtime_config.json"), "w", encoding="utf-8") as f:
             json.dump(runtime, f, ensure_ascii=False, indent=2)
-
-    # ---------- 依赖安装 ----------
 
     def _deps_installed(self):
         return os.path.isdir(os.path.join(DESKTOP_DIR, "node_modules", "electron"))
@@ -203,7 +355,6 @@ class Live2DProcessManager:
             logger.error("未找到 npm，请先安装 Node.js (https://nodejs.org)")
             return False
         logger.server("🔧 首次启用 Live2D：正在执行 npm install（将下载 Electron，约百 MB，请耐心等待）…")
-        # Electron 二进制默认从 github 下载，国内常超时；用可配置镜像兜底
         env = os.environ.copy()
         env.setdefault(
             "ELECTRON_MIRROR",
@@ -217,7 +368,7 @@ class Live2DProcessManager:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                shell=IS_WIN,  # Windows 下 npm.cmd 需要 shell
+                shell=IS_WIN,
                 env=env,
             )
             if result.returncode != 0:
@@ -228,8 +379,6 @@ class Live2DProcessManager:
         except Exception as e:
             logger.error(f"npm install 执行异常：{e}")
             return False
-
-    # ---------- 启动 / 关闭 ----------
 
     def is_running(self):
         return self.proc is not None and self.proc.poll() is None
@@ -248,13 +397,8 @@ class Live2DProcessManager:
                 logger.error("未找到 npx，无法启动 Electron")
                 return False
 
-            creationflags = 0
-            preexec_fn = None
-            if IS_WIN:
-                # 新建进程组，便于整组终止
-                creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
-            else:
-                preexec_fn = os.setsid
+            creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if IS_WIN else 0
+            preexec_fn = None if IS_WIN else os.setsid
 
             try:
                 self.proc = subprocess.Popen(
@@ -278,7 +422,6 @@ class Live2DProcessManager:
                 return
             try:
                 if IS_WIN:
-                    # 用 taskkill 终止整个进程树（electron 会派生多个子进程）
                     subprocess.run(
                         ["taskkill", "/F", "/T", "/PID", str(self.proc.pid)],
                         stdout=subprocess.DEVNULL,
@@ -297,6 +440,5 @@ class Live2DProcessManager:
                 logger.info("Live2D 渲染进程已关闭")
 
     def restart(self):
-        """重启渲染进程：用于切换模型（stop 后 start 会用最新 config 重写 runtime_config）。"""
         self.stop()
         return self.start()

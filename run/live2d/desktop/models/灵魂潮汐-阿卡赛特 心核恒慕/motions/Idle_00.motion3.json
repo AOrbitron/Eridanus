@@ -1,0 +1,1509 @@
+{
+	"Version": 3,
+	"Meta": {
+		"Duration": 2.633,
+		"Fps": 30.0,
+		"Loop": true,
+		"AreBeziersRestricted": true,
+		"CurveCount": 89,
+		"TotalSegmentCount": 123,
+		"TotalPointCount": 418,
+		"UserDataCount": 0,
+		"TotalUserDataSize": 0
+	},
+	"Curves": [
+		{
+			"Target": "Parameter",
+			"Id": "ParamB",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLookAngleX",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.389,
+				0,
+				0.778,
+				-15,
+				1.167,
+				-15,
+				1,
+				1.656,
+				-15,
+				2.144,
+				-0.659,
+				2.633,
+				-0.022
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLookAngleY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.444,
+				0,
+				0.889,
+				13,
+				1.333,
+				13,
+				1,
+				1.767,
+				13,
+				2.2,
+				0.642,
+				2.633,
+				0.024
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamAngleZ",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.5,
+				0,
+				1,
+				-15,
+				1.5,
+				-15,
+				1,
+				1.878,
+				-15,
+				2.256,
+				-0.845,
+				2.633,
+				-0.036
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamEyeM",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamEyeROpen",
+			"Segments": [
+				0,
+				1,
+				1,
+				0.378,
+				1,
+				0.756,
+				1,
+				1.133,
+				1,
+				1,
+				1.2,
+				1,
+				1.267,
+				0,
+				1.333,
+				0,
+				1,
+				1.4,
+				0,
+				1.467,
+				1,
+				1.533,
+				1,
+				1,
+				1.9,
+				1,
+				2.267,
+				1,
+				2.633,
+				1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamEyeLOpen",
+			"Segments": [
+				0,
+				1,
+				1,
+				0.378,
+				1,
+				0.756,
+				1,
+				1.133,
+				1,
+				1,
+				1.2,
+				1,
+				1.267,
+				0,
+				1.333,
+				0,
+				1,
+				1.4,
+				0,
+				1.467,
+				1,
+				1.533,
+				1,
+				1,
+				1.9,
+				1,
+				2.267,
+				1,
+				2.633,
+				1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamEyeK",
+			"Segments": [
+				0,
+				1,
+				1,
+				0.878,
+				1,
+				1.756,
+				1,
+				2.633,
+				1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLookEyeBallX",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.411,
+				0,
+				0.822,
+				0.144,
+				1.233,
+				0.144,
+				1,
+				1.7,
+				0.144,
+				2.167,
+				0.007,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLookEyeBallY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.478,
+				0,
+				0.956,
+				-0.3,
+				1.433,
+				-0.3,
+				1,
+				1.833,
+				-0.3,
+				2.233,
+				-0.016,
+				2.633,
+				-0.001
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowLY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.378,
+				0,
+				0.756,
+				0,
+				1.133,
+				0,
+				1,
+				1.2,
+				0,
+				1.267,
+				-0.4,
+				1.333,
+				-0.4,
+				1,
+				1.4,
+				-0.4,
+				1.467,
+				0,
+				1.533,
+				0,
+				1,
+				1.9,
+				0,
+				2.267,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowRY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.378,
+				0,
+				0.756,
+				0,
+				1.133,
+				0,
+				1,
+				1.2,
+				0,
+				1.267,
+				-0.4,
+				1.333,
+				-0.4,
+				1,
+				1.4,
+				-0.4,
+				1.467,
+				0,
+				1.533,
+				0,
+				1,
+				1.9,
+				0,
+				2.267,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowLAngle",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowRAngle",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowLForm",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBrowRForm",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamMouthForm",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamMouthOpenY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamMonthX",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamMonthY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param16",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamSaomiao",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				1.2,
+				2.633,
+				1.2
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param20",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param21",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param48",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param49",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param58",
+			"Segments": [
+				0,
+				1,
+				0,
+				2.633,
+				1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param55",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param63",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param52",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param50",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param42",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param68",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param43",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param69",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param64",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param70",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param47",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param71",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param65",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param72",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param44",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param73",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param66",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param74",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param57",
+			"Segments": [
+				0,
+				1,
+				1,
+				0.878,
+				1,
+				1.756,
+				1,
+				2.633,
+				1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param75",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param67",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamCheek",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamChequnzi",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param62",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamEar",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamDianbo",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamDianboLight",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamErjinzhi",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLight1",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLight2",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLight3",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLightA",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLightB",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamYanwenzi",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBodyK",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBodyX",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBodyY",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBodyR",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamBreath",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.444,
+				0,
+				0.889,
+				1,
+				1.333,
+				1,
+				1,
+				1.767,
+				1,
+				2.2,
+				0.049,
+				2.633,
+				0.002
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLookBodyAngleX",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.5,
+				0,
+				1,
+				-5,
+				1.5,
+				-5,
+				1,
+				1.878,
+				-5,
+				2.256,
+				-0.282,
+				2.633,
+				-0.012
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamKua",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRFoot",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.389,
+				0,
+				0.778,
+				-0.2,
+				1.167,
+				-0.2,
+				1,
+				1.656,
+				-0.2,
+				2.144,
+				-0.009,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLFoot",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.878,
+				0,
+				1.756,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand1",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand2",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param46",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param45",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand3",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.389,
+				0,
+				0.778,
+				0.7,
+				1.167,
+				0.7,
+				1,
+				1.656,
+				0.7,
+				2.144,
+				0.031,
+				2.633,
+				0.001
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand4",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.422,
+				0,
+				0.844,
+				-0.064,
+				1.267,
+				-0.064,
+				1,
+				1.722,
+				-0.064,
+				2.178,
+				-0.003,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand5",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.456,
+				0,
+				0.911,
+				-0.058,
+				1.367,
+				-0.058,
+				1,
+				1.789,
+				-0.058,
+				2.211,
+				-0.003,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand6",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.222,
+				0.117,
+				0.444,
+				0.2,
+				0.667,
+				0.2,
+				1,
+				1.056,
+				0.2,
+				1.444,
+				-0.2,
+				1.833,
+				-0.2,
+				1,
+				2.1,
+				-0.2,
+				2.367,
+				-0.151,
+				2.633,
+				-0.017
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamRhand7",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.256,
+				0.341,
+				0.511,
+				0.5,
+				0.767,
+				0.5,
+				1,
+				1.156,
+				0.5,
+				1.544,
+				-0.5,
+				1.933,
+				-0.5,
+				1,
+				2.167,
+				-0.5,
+				2.4,
+				-0.341,
+				2.633,
+				-0.043
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand1",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand2",
+			"Segments": [
+				0,
+				-1,
+				1,
+				0.878,
+				-1,
+				1.756,
+				-1,
+				2.633,
+				-1
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param54",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "Param53",
+			"Segments": [
+				0,
+				0,
+				0,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand3",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.389,
+				0,
+				0.778,
+				0.7,
+				1.167,
+				0.7,
+				1,
+				1.656,
+				0.7,
+				2.144,
+				0.031,
+				2.633,
+				0.001
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand4",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.422,
+				0,
+				0.844,
+				0.034,
+				1.267,
+				0.034,
+				1,
+				1.722,
+				0.034,
+				2.178,
+				0.002,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand5",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.456,
+				0,
+				0.911,
+				0.048,
+				1.367,
+				0.048,
+				1,
+				1.789,
+				0.048,
+				2.211,
+				0.002,
+				2.633,
+				0
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand6",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.222,
+				-0.059,
+				0.444,
+				-0.1,
+				0.667,
+				-0.1,
+				1,
+				1.056,
+				-0.1,
+				1.444,
+				0.1,
+				1.833,
+				0.1,
+				1,
+				2.1,
+				0.1,
+				2.367,
+				0.075,
+				2.633,
+				0.009
+			]
+		},
+		{
+			"Target": "Parameter",
+			"Id": "ParamLhand7",
+			"Segments": [
+				0,
+				0,
+				1,
+				0.256,
+				-0.204,
+				0.511,
+				-0.3,
+				0.767,
+				-0.3,
+				1,
+				1.156,
+				-0.3,
+				1.544,
+				0.3,
+				1.933,
+				0.3,
+				1,
+				2.167,
+				0.3,
+				2.4,
+				0.205,
+				2.633,
+				0.026
+			]
+		}
+	]
+}

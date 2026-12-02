@@ -1,0 +1,222 @@
+{
+  "Version": 3,
+  "FileReferences": {
+    "Moc": "灵魂潮汐-阿卡赛特 心核恒慕.moc3",
+    "Textures": [
+      "textures/texture_00.png"
+    ],
+    "Physics": "灵魂潮汐-阿卡赛特 心核恒慕.physics3.json",
+    "Expressions": [
+      {
+        "Name": "戒指",
+        "File": "expressions/戒指.exp3.json"
+      }
+    ],
+    "Motions": {
+      "Idle": [
+        {
+          "File": "motions/Idle_00.motion3.json"
+        }
+      ],
+      "左手": [
+        {
+          "File": "motions/左手_00_1.motion3.json",
+          "Name": "1",
+          "Sound": "sounds/左手_00_1.wav",
+          "Text": "什么都不做，就这样一直牵着阿卡赛特的手好吗。",
+          "TextDuration": 6500
+        }
+      ],
+      "右手": [
+        {
+          "File": "motions/右手_00_3.motion3.json",
+          "Name": "3",
+          "Sound": "sounds/右手_00_3.wav",
+          "Text": "仪式时的录像，阿卡赛特要再确认一次。",
+          "TextDuration": 4500
+        }
+      ],
+      "摸腿": [
+        {
+          "File": "motions/摸腿_00_2.motion3.json",
+          "Name": "2",
+          "Sound": "sounds/摸腿_00_2.wav",
+          "Text": "请随心所欲地调查。",
+          "TextDuration": 2500
+        }
+      ],
+      "摸腿2": [
+        {
+          "File": "motions/摸腿2_00_4.motion3.json",
+          "Name": "4",
+          "Text": "裙子让阿卡赛特有些不习惯......不过穿着它就有一种幸福的感觉。",
+          "TextDuration": 9500
+        }
+      ],
+      "摸头": [
+        {
+          "File": "motions/摸头_00_7.motion3.json",
+          "Name": "7",
+          "Sound": "sounds/摸头_00_7.wav",
+          "Text": "因为仪式时的回忆，这些花瓣的闻起来有甜蜜的气息。",
+          "TextDuration": 7500,
+          "Priority": 5
+        },
+        {
+          "File": "motions/摸头_01_9.motion3.json",
+          "Name": "9",
+          "Sound": "sounds/摸头_01_9.wav",
+          "Text": "这里储存着所有关于你的记忆，如今它们就是阿卡赛特存在的理由。",
+          "TextDuration": 10500,
+          "Priority": 5
+        }
+      ],
+      "胸": [
+        {
+          "File": "motions/摸头_00_7.motion3.json",
+          "Name": "6",
+          "Sound": "sounds/胸_00_6.wav",
+          "Text": "已向你开放最高级别的权限......阿卡赛特将永远归属于你。",
+          "TextDuration": 10500
+        },
+        {
+          "File": "motions/胸_01_5.motion3.json",
+          "Name": "5",
+          "Sound": "sounds/胸_01_5.wav",
+          "Text": "阿卡赛特已经学习过了，应当如何进行更亲密的交流......",
+          "TextDuration": 8500
+        },
+        {
+          "File": "motions/胸_02_8.motion3.json",
+          "Name": "8",
+          "Sound": "sounds/胸_02_8.wav",
+          "Text": "这枚宝石是永恒的象征......阿卡赛特很喜欢。",
+          "TextDuration": 7500
+        }
+      ]
+    }
+  },
+  "Groups": [
+    {
+      "Target": "Parameter",
+      "Name": "EyeBlink",
+      "Ids": [
+        "ParamEyeLOpen",
+        "ParamEyeROpen"
+      ]
+    },
+    {
+      "Target": "Parameter",
+      "Name": "LipSync",
+      "Ids": [
+        "ParamMouthOpenY"
+      ]
+    }
+  ],
+  "HitAreas": [
+    {
+      "Name": "左手",
+      "Id": "ArtMesh10",
+      "Motion": "左手"
+    },
+    {
+      "Name": "右手",
+      "Id": "ArtMesh14",
+      "Motion": "右手"
+    },
+    {
+      "Name": "左腿",
+      "Id": "zuotui6",
+      "Motion": "摸腿"
+    },
+    {
+      "Name": "右腿",
+      "Id": "youtui3",
+      "Motion": "摸腿2"
+    },
+    {
+      "Name": "头",
+      "Id": "toufa6",
+      "Motion": "摸头"
+    },
+    {
+      "Name": "头#2",
+      "Id": "toufa5",
+      "Motion": "摸头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "头#3",
+      "Id": "toufa2",
+      "Motion": "摸头",
+      "GroupName": "头"
+    },
+    {
+      "Name": "胸",
+      "Id": "H_neiqun2",
+      "Motion": "胸"
+    },
+    {
+      "Name": "胸#2",
+      "Id": "H_neiqun3",
+      "Motion": "胸",
+      "GroupName": "胸"
+    }
+  ],
+  "Controllers": {
+    "ParamHit": {},
+    "ParamLoop": {
+      "Enabled": true
+    },
+    "KeyTrigger": {
+      "Items": [
+        {
+          "Input": 49,
+          "DownMtn": "戒指",
+          "ToggleExpression": "戒指"
+        }
+      ],
+      "Enabled": true
+    },
+    "ParamTrigger": {},
+    "AreaTrigger": {},
+    "HandTrigger": {},
+    "EyeBlink": {
+      "MinInterval": 500,
+      "MaxInterval": 6000
+    },
+    "LipSync": {
+      "Gain": 5.0
+    },
+    "MouseTracking": {
+      "SmoothTime": 0.15,
+      "Enabled": true
+    },
+    "AutoBreath": {
+      "Enabled": true
+    },
+    "ExtraMotion": {
+      "Enabled": true
+    },
+    "Accelerometer": {
+      "Enabled": true
+    },
+    "Microphone": {},
+    "Transform": {},
+    "FaceTracking": {
+      "Enabled": true
+    },
+    "HandTracking": {},
+    "ParamValue": {},
+    "PartOpacity": {},
+    "ArtmeshOpacity": {},
+    "ArtmeshColor": {},
+    "ArtmeshCulling": {
+      "DefaultMode": 0
+    },
+    "IntimacySystem": {}
+  },
+  "ExpressionTriggers": {
+    "戒指": "戒指"
+  }
+}

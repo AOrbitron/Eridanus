@@ -1,0 +1,12 @@
+{
+  "Type": "Live2D Expression",
+  "FadeInTime": 1.0,
+  "FadeOutTime": 1.0,
+  "Parameters": [
+    {
+      "Id": "ParamRingOn",
+      "Value": 1.0,
+      "Blend": "Add"
+    }
+  ]
+}

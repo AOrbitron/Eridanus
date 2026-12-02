@@ -24,7 +24,7 @@
       height: 100%;
     }
 
-    /* 头顶气泡：展示最新回复文字 / 媒体缩略，短暂出现 */
+    /* 头顶气泡：展示回复文字 / 动作台词 / 媒体缩略 */
     #bubble {
       position: absolute;
       left: 50%;
@@ -43,6 +43,7 @@
       pointer-events: none;
       white-space: pre-wrap;
       word-break: break-word;
+      z-index: 6;
     }
     #bubble.visible { opacity: 1; }
     #bubble::after {
@@ -55,18 +56,73 @@
       border-style: solid;
       border-color: rgba(255, 255, 255, 0.94) transparent transparent transparent;
     }
-    /* 头顶预览（图片/PDF 等文件缩略）：缩小为小尺寸缩略图，避免遮住角色的脸 */
-    #bubble img { max-width: 96px; max-height: 96px; border-radius: 8px; display: block; }
+    #bubble img { max-width: 180px; max-height: 180px; border-radius: 8px; display: block; object-fit: contain; margin-top: 4px; }
 
-    /* 底部紧凑输入条 */
+    /* 快捷控制面板（默认收起，点右上角⚙展开） */
+    #ctl-toggle {
+      position: absolute;
+      top: 8px;
+      right: 8px;
+      z-index: 8;
+      width: 28px;
+      height: 28px;
+      border: none;
+      border-radius: 50%;
+      background: rgba(25, 28, 38, 0.65);
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      opacity: 0.45;
+      transition: opacity 0.15s ease;
+    }
+    #ctl-toggle:hover, #ctl-toggle.active { opacity: 1; }
+
+    #l2d-controls {
+      position: absolute;
+      top: 40px;
+      right: 8px;
+      z-index: 8;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      width: 196px;
+      padding: 8px;
+      border-radius: 12px;
+      background: rgba(22, 24, 32, 0.88);
+      color: #eef;
+      font-size: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(8px);
+    }
+    #l2d-controls.open { display: flex; }
+    #l2d-controls select, #l2d-controls button {
+      width: 100%;
+      height: 26px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(255, 255, 255, 0.1);
+      color: #fff;
+      font-size: 11.5px;
+      padding: 0 6px;
+      cursor: pointer;
+      outline: none;
+    }
+    #l2d-controls option { background: #1c1e28; color: #fff; }
+    #l2d-controls .row { display: flex; gap: 6px; }
+    #l2d-controls .row button { flex: 1; }
+    #l2d-controls button.on { background: rgba(110, 155, 255, 0.55); border-color: rgba(140, 185, 255, 0.7); }
+
+    /* 底部紧凑输入条：固定居中宽度，不随透明窗放大横跨整屏 */
     #chat-bar {
       position: absolute;
-      left: 10px;
-      right: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(360px, calc(100% - 20px));
       bottom: 10px;
       display: flex;
       gap: 6px;
       align-items: center;
+      z-index: 7;
     }
     #chat-input {
       flex: 1;
@@ -95,19 +151,21 @@
     .bar-btn.ghost { background: rgba(255, 255, 255, 0.85); color: #555; }
     .bar-btn:hover { filter: brightness(1.05); }
 
-    /* 历史对话面板（默认隐藏） */
+    /* 历史对话面板（默认隐藏，保持居中紧凑尺寸） */
     #history-panel {
       position: absolute;
-      left: 10px;
-      right: 10px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: min(400px, calc(100% - 20px));
+      height: min(460px, calc(100% - 64px));
       bottom: 50px;
-      top: 10px;
       display: none;
       flex-direction: column;
       background: rgba(20, 22, 28, 0.92);
       border-radius: 12px;
       box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
       overflow: hidden;
+      z-index: 9;
     }
     #history-panel.open { display: flex; }
     #history-head {
@@ -136,7 +194,6 @@
     .h-user { align-self: flex-end; background: rgba(120, 170, 255, 0.92); color: #fff; }
     .h-bot { align-self: flex-start; background: rgba(255, 255, 255, 0.92); color: #222; }
     .h-line img { max-width: 100%; border-radius: 6px; display: block; }
-    .h-time { font-size: 10px; opacity: 0.55; margin-top: 2px; }
 
     #status {
       position: absolute;
@@ -147,6 +204,7 @@
       color: rgba(255, 255, 255, 0.85);
       text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
       pointer-events: none;
+      z-index: 6;
     }
   </style>
 </head>
@@ -154,6 +212,22 @@
   <canvas id="live2d-canvas"></canvas>
   <div id="bubble"></div>
   <div id="status">正在加载 Live2D…</div>
+
+  <button id="ctl-toggle" type="button" title="模型与交互控制">⚙</button>
+  <div id="l2d-controls">
+    <select id="model-select" title="切换模型"></select>
+    <select id="expr-select" title="切换表情"></select>
+    <select id="motion-select" title="触发动作"></select>
+    <div class="row">
+      <button id="toggle-gaze" type="button" class="on">👁 视线</button>
+      <button id="toggle-mute" type="button" class="on">🔊 语音</button>
+    </div>
+    <button id="toggle-suppress-media" type="button" class="on">🔇 屏蔽原模语音</button>
+    <div class="row">
+      <button id="toggle-copilot-chat" type="button" class="on">🖥 副驾驶</button>
+      <button id="toggle-copilot-proactive" type="button">🤖 主动看</button>
+    </div>
+  </div>
 
   <section id="history-panel">
     <div id="history-head">
@@ -169,6 +243,7 @@
   <div id="chat-bar">
     <input id="chat-input" type="text" placeholder="聊点什么…（回车发送）" autocomplete="off" />
     <button id="chat-send" class="bar-btn" type="button">发送</button>
+    <button id="copilot-observe" class="bar-btn ghost" type="button" title="看一眼我现在电脑屏幕">👀</button>
     <button id="history-toggle" class="bar-btn ghost" type="button" title="对话记录">📜</button>
   </div>
 

@@ -82,7 +82,7 @@
     }
     #bubble img { max-width: 200px; max-height: 200px; border-radius: 10px; display: block; }
 
-    /* 缩放控制（桌面/移动通用） */
+    /* 缩放与模型控制（桌面/移动通用） */
     .zoom-ctl {
       position: fixed; left: 22px; bottom: 24px; z-index: 6;
       display: flex; flex-direction: column; gap: 1px; overflow: hidden;
@@ -95,6 +95,30 @@
       color: var(--ink); font-size: 20px; cursor: pointer; line-height: 1;
     }
     .zoom-ctl button:hover { background: rgba(255, 255, 255, 0.45); }
+
+    #ctl-toggle {
+      position: fixed; left: 22px; top: 54px; z-index: 8;
+      height: 32px; padding: 0 12px; border-radius: 999px;
+      border: 1px solid var(--glass-line); background: rgba(255, 255, 255, 0.6);
+      color: var(--ink); font-size: 12.5px; cursor: pointer;
+      backdrop-filter: blur(10px); box-shadow: 0 4px 14px rgba(120, 110, 180, 0.18);
+    }
+    #l2d-controls {
+      position: fixed; left: 22px; top: 94px; z-index: 8;
+      display: none; flex-direction: column; gap: 6px; width: 210px; padding: 10px;
+      border-radius: 16px; background: rgba(255, 255, 255, 0.82);
+      border: 1px solid var(--glass-line); backdrop-filter: blur(14px);
+      box-shadow: 0 10px 28px rgba(120, 110, 180, 0.25);
+    }
+    #l2d-controls.open { display: flex; }
+    #l2d-controls select, #l2d-controls button {
+      width: 100%; height: 30px; border-radius: 10px;
+      border: 1px solid rgba(153, 165, 255, 0.45); background: rgba(255, 255, 255, 0.92);
+      color: var(--ink); font-size: 12px; padding: 0 8px; cursor: pointer; outline: none;
+    }
+    #l2d-controls .row { display: flex; gap: 6px; }
+    #l2d-controls .row button { flex: 1; }
+    #l2d-controls button.on { background: var(--brand-btn); color: #fff; border-color: transparent; }
 
     /* ===== 聊天卡片 ===== */
     .chat-shell {
@@ -190,6 +214,8 @@
       #status { left: 12px; top: 12px; }
       #bubble { max-width: 78vw; }
       .zoom-ctl { left: 12px; top: 54px; bottom: auto; }
+      #ctl-toggle { left: 64px; top: 54px; }
+      #l2d-controls { left: 64px; top: 94px; }
       #history-log { padding: 12px; }
     }
 
@@ -237,6 +263,18 @@
   <div class="zoom-ctl">
     <button id="zoom-in" type="button" title="放大">＋</button>
     <button id="zoom-out" type="button" title="缩小">－</button>
+  </div>
+
+  <button id="ctl-toggle" type="button" title="模型与交互控制">⚙ 控制</button>
+  <div id="l2d-controls">
+    <select id="model-select" title="切换模型"></select>
+    <select id="expr-select" title="切换表情"></select>
+    <select id="motion-select" title="触发动作"></select>
+    <div class="row">
+      <button id="toggle-gaze" type="button" class="on">👁 视线</button>
+      <button id="toggle-mute" type="button" class="on">🔊 语音</button>
+    </div>
+    <button id="toggle-suppress-media" type="button" class="on">🔇 屏蔽原模语音</button>
   </div>
 
   <aside class="chat-shell">

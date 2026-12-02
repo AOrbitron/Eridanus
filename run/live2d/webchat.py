@@ -1,0 +1,570 @@
+"""
+Live2D 网页版与桌宠后端桥接路由（/live2dchat/*）：
+- 统一托管模型静态资源、模型列表与热切换、.wpk/.lpk 在线导入；
+- 在服务端代理表情识别 LLM 与语音合成（优先 Breeze-TTS 2，兼容 GPT-SoVITS），
+  所有 API Key 仅停留在服务端内存/环境变量中，绝不下发浏览器或写入磁盘配置。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import ipaddress
+import json
+import os
+import secrets
+import tempfile
+import time
+import urllib.parse
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+import httpx
+from flask import Response, abort, jsonify, make_response, request, send_from_directory
+
+from framework_common.framework_util.live2d_webchat_state import get_state, set_runtime
+from framework_common.utils.system_logger import get_logger
+
+logger = get_logger("Live2DWebChat")
+
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+DESKTOP_DIR = os.path.join(PLUGIN_DIR, "desktop")
+MODELS_DIR = os.path.join(DESKTOP_DIR, "models")
+PROJECT_ROOT = os.path.dirname(os.path.dirname(PLUGIN_DIR))
+
+_LLM_TIMEOUT = 20.0
+_TOKENS: set[str] = set()
+_COOKIE = "live2d_token"
+_WEBUI_AUTH_INFO: Dict[str, Any] = {}
+
+
+def _load_yaml(path: str) -> dict:
+    try:
+        import yaml
+        with open(path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return {}
+
+
+def resolve_expr_endpoint(live_cfg: dict, mai_cfg: dict | None = None) -> dict:
+    """解析表情控制 LLM 端点：环境变量 > live2d.expression > core_reply.trigger_llm > core_reply.llm.openai。"""
+    exp = (live_cfg.get("expression") or {}) if live_cfg else {}
+    mai = mai_cfg or {}
+    tl = (mai.get("trigger_llm") or {})
+    main_llm = ((mai.get("llm") or {}).get("openai") or {})
+
+    env_key = (
+        os.environ.get("ERIDANUS_LIVE2D_EXPR_API_KEY")
+        or os.environ.get("ERIDANUS_TRIGGER_API_KEY")
+        or os.environ.get("ERIDANUS_OPENAI_API_KEY")
+        or ""
+    ).strip()
+    env_url = (
+        os.environ.get("ERIDANUS_LIVE2D_EXPR_BASE_URL")
+        or os.environ.get("ERIDANUS_TRIGGER_BASE_URL")
+        or os.environ.get("ERIDANUS_OPENAI_BASE_URL")
+        or ""
+    ).strip()
+    env_model = (
+        os.environ.get("ERIDANUS_LIVE2D_EXPR_MODEL")
+        or os.environ.get("ERIDANUS_TRIGGER_MODEL")
+        or os.environ.get("ERIDANUS_OPENAI_MODEL")
+        or ""
+    ).strip()
+
+    base_url = env_url or (exp.get("base_url") or "").strip() or (tl.get("base_url") or "").strip() or (main_llm.get("base_url") or "").strip()
+    api_key = env_key or (exp.get("api_key") or "").strip() or (tl.get("api_key") or "").strip()
+    if not api_key:
+        aks = [k for k in (main_llm.get("api_keys") or []) if k and str(k).strip() not in ("", "xxx")]
+        api_key = str(aks[0]).strip() if aks else ""
+    model = env_model or (exp.get("model") or "").strip() or (tl.get("model") or "").strip() or (main_llm.get("model") or "").strip() or "gpt-4o-mini"
+
+    return {
+        "enable": exp.get("enable", True),
+        "base_url": base_url,
+        "api_key": api_key,
+        "model": model,
+        "emotions": exp.get("emotions", {}) or {},
+        "scenes": exp.get("scenes", {}) or {},
+        "reset_delay_ms": exp.get("reset_delay_ms", 6000),
+    }
+
+
+def resolve_tts_endpoint(live_cfg: dict, tts_v2_cfg: dict | None = None) -> dict:
+    """解析语音端点：支持 Breeze-TTS 2（推荐）与 GPT-SoVITS。"""
+    lt = (live_cfg.get("tts") or {}) if live_cfg else {}
+    t2 = tts_v2_cfg or {}
+    breeze = t2.get("breeze_tts") or {}
+    g = t2.get("gpt_sovits") or {}
+
+    breeze_key = (os.environ.get("ERIDANUS_BREEZE_API_KEY") or breeze.get("api_key") or "").strip()
+    breeze_mode = (os.environ.get("ERIDANUS_BREEZE_CONNECTION_MODE") or breeze.get("connection_mode") or "gateway").strip().lower()
+    breeze_direct = (os.environ.get("ERIDANUS_BREEZE_DIRECT_URL") or breeze.get("direct_url") or "").strip()
+    breeze_gateway = (os.environ.get("ERIDANUS_BREEZE_GATEWAY_URL") or breeze.get("gateway_url") or "").strip()
+    breeze_speaker = (
+        os.environ.get("ERIDANUS_BREEZE_SPEAKER")
+        or lt.get("speaker")
+        or breeze.get("voice")
+        or "达妮娅"
+    ).strip()
+
+    provider = str(lt.get("provider") or "auto").strip().lower()
+    effective_direct = breeze_direct or (breeze_gateway if breeze_mode == "direct" else "")
+    breeze_ready = bool((breeze_mode == "direct" and effective_direct) or (breeze_gateway and breeze_key))
+    sovits_base = (lt.get("api_base") or g.get("api_base") or "").strip()
+
+    if provider == "auto":
+        provider = "breeze_tts" if (breeze_ready or not sovits_base) else "gpt_sovits"
+
+    return {
+        "enable": lt.get("enable", True),
+        "provider": provider,
+        "speaker": breeze_speaker,
+        "breeze_ready": breeze_ready,
+        "api_base": sovits_base,
+        "ref_audio_path": lt.get("ref_audio_path") or g.get("ref_audio_path") or "",
+        "ref_text": lt.get("ref_text") or g.get("ref_text") or "",
+        "target_lang": lt.get("target_lang", "zh"),
+        "ref_lang": lt.get("ref_lang", "zh"),
+        "top_k": g.get("top_k", 15),
+        "top_p": g.get("top_p", 1),
+        "temperature": g.get("temperature", 1),
+        "text_split_method": g.get("text_split_method", "cut5"),
+        "batch_size": g.get("batch_size", 1),
+        "speed_factor": g.get("speed_factor", 1),
+        "streaming_mode": g.get("streaming_mode", False),
+        "seed": g.get("seed", -1),
+        "repetition_penalty": g.get("repetition_penalty", 1.35),
+    }
+
+
+def _build_runtime_from_files() -> tuple[dict, dict, dict]:
+    """从 YAML + 环境变量按需重建运行时（自愈兜底）。"""
+    from run.live2d.service.process_manager import Live2DProcessManager
+
+    run_dir = os.path.dirname(PLUGIN_DIR)
+    live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+    tts_v2 = _load_yaml(os.path.join(run_dir, "tts_v2", "config.yaml"))
+    mai = _load_yaml(os.path.join(run_dir, "core_reply", "config.yaml"))
+
+    expr_ep = resolve_expr_endpoint(live, mai)
+    tts_ep = resolve_tts_endpoint(live, tts_v2)
+    mgr = Live2DProcessManager(live, expression_endpoint=expr_ep, tts_endpoint=tts_ep)
+    runtime = mgr.build_runtime_config()
+    set_runtime(
+        runtime,
+        model_dir=runtime.get("model_dir"),
+        model_entry=runtime.get("model_entry"),
+        password=str(live.get("webui_password") or ""),
+    )
+    return runtime, expr_ep, tts_ep
+
+
+def _get_live_and_endpoints() -> tuple[dict, dict, dict, dict]:
+    run_dir = os.path.dirname(PLUGIN_DIR)
+    live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+    tts_v2 = _load_yaml(os.path.join(run_dir, "tts_v2", "config.yaml"))
+    mai = _load_yaml(os.path.join(run_dir, "core_reply", "config.yaml"))
+    expr_ep = resolve_expr_endpoint(live, mai)
+    tts_ep = resolve_tts_endpoint(live, tts_v2)
+    st = get_state()
+    runtime = st.get("runtime")
+    if not runtime:
+        runtime, expr_ep, tts_ep = _build_runtime_from_files()
+    return live, runtime, expr_ep, tts_ep
+
+
+def _is_loopback_client() -> bool:
+    if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+        return False
+    try:
+        return ipaddress.ip_address(request.remote_addr or "").is_loopback
+    except ValueError:
+        return False
+
+
+def _extract_client_tokens() -> list[str]:
+    """收集请求携带的所有可能鉴权令牌（Header / Query / Cookie）。"""
+    tokens: list[str] = []
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        tok = auth_hdr[7:].strip()
+        if tok:
+            tokens.append(tok)
+    for hdr in ("X-Auth-Token", "X-Live2D-Token"):
+        v = str(request.headers.get(hdr) or "").strip()
+        if v:
+            tokens.append(v)
+    for qk in ("auth_token", "token"):
+        v = str(request.args.get(qk) or "").strip()
+        if v:
+            tokens.append(v)
+    for ck in ("auth_token", _COOKIE):
+        v = str(request.cookies.get(ck) or "").strip()
+        if v:
+            tokens.append(v)
+    return tokens
+
+
+def _is_authorized(allow_loopback: bool = False) -> bool:
+    st = get_state()
+    pwd = st.get("password")
+    if pwd is None:
+        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+        pwd = str(live.get("webui_password") or "")
+
+    # 1. 本地桌宠（file:// 或无 Origin 的回环请求）放行
+    if allow_loopback and _is_loopback_client():
+        origin = request.headers.get("Origin", "")
+        if not origin or origin == "null" or origin.startswith("file://"):
+            return True
+
+    # 2. 已登录 WebUI 的 auth_token（Cookie / Bearer / Query）或 /live2dchat/auth 令牌
+    for tok in _extract_client_tokens():
+        if tok in _TOKENS:
+            return True
+        if _WEBUI_AUTH_INFO.get(tok, 0) > time.time():
+            return True
+
+    # 3. 本机直连调试（无公网代理头）：仅在未配置独立口令或本地直连时放行
+    if _is_loopback_client():
+        if not pwd or not request.headers.get("Origin"):
+            return True
+
+    return False
+
+
+def _require_auth(allow_loopback: bool = False):
+    def _dec(fn):
+        @functools.wraps(fn)
+        def _wrap(*args, **kwargs):
+            if not _is_authorized(allow_loopback=allow_loopback):
+                return jsonify({"error": "Unauthorized"}), 401
+            return fn(*args, **kwargs)
+        return _wrap
+    return _dec
+
+
+def _synthesize_with_breeze(text: str, speaker: str, tts_ep: dict) -> bytes:
+    """调用 Eridanus Breeze-TTS 2 生成 WAV 音频流并回传字节。"""
+    from run.tts_v2.service.breeze_tts import AsyncBreezeTTSClient
+
+    client = AsyncBreezeTTSClient()
+    tmp_path = os.path.join(tempfile.gettempdir(), f"eridanus_l2d_{uuid.uuid4().hex}.wav")
+
+    async def _run():
+        return await client.generate_tts(
+            text=text,
+            speaker=speaker or tts_ep.get("speaker") or "达妮娅",
+            save_path=tmp_path,
+            auto_tag=True,
+        )
+
+    out_path = asyncio.run(_run())
+    try:
+        with open(out_path, "rb") as f:
+            return f.read()
+    finally:
+        try:
+            if os.path.exists(out_path):
+                os.remove(out_path)
+        except Exception:
+            pass
+
+
+def _synthesize_with_sovits(text: str, tts_ep: dict) -> bytes:
+    api_base = (tts_ep.get("api_base") or "").rstrip("/")
+    if not api_base:
+        raise ValueError("GPT-SoVITS api_base 未配置")
+    payload = {
+        "text": text,
+        "text_lang": tts_ep.get("target_lang", "zh"),
+        "ref_audio_path": tts_ep.get("ref_audio_path", ""),
+        "prompt_text": tts_ep.get("ref_text", ""),
+        "prompt_lang": tts_ep.get("ref_lang", "zh"),
+        "top_k": tts_ep.get("top_k", 15),
+        "top_p": tts_ep.get("top_p", 1),
+        "temperature": tts_ep.get("temperature", 1),
+        "text_split_method": tts_ep.get("text_split_method", "cut5"),
+        "batch_size": tts_ep.get("batch_size", 1),
+        "speed_factor": tts_ep.get("speed_factor", 1),
+        "streaming_mode": tts_ep.get("streaming_mode", False),
+        "seed": tts_ep.get("seed", -1),
+        "fragment_interval": 0.32,
+        "media_type": "wav",
+        "repetition_penalty": tts_ep.get("repetition_penalty", 1.35),
+    }
+    with httpx.Client(timeout=60.0, trust_env=False) as hc:
+        resp = hc.post(f"{api_base}/tts", json=payload)
+        if resp.status_code != 200:
+            raise RuntimeError(f"GPT-SoVITS HTTP {resp.status_code}: {resp.text[:300]}")
+        return resp.content
+
+
+def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
+    """在 WebUI Flask app 上注册 /live2dchat 路由。"""
+    global _WEBUI_AUTH_INFO
+    if auth_info is not None:
+        _WEBUI_AUTH_INFO = auth_info
+
+    @app.route("/live2dchat", methods=["GET"])
+    @app.route("/live2dchat/", methods=["GET"])
+    def live2dchat_page():
+        return send_from_directory(DESKTOP_DIR, "webchat.html")
+
+    @app.route("/live2dchat/static/<path:filename>", methods=["GET"])
+    def live2dchat_static(filename):
+        return send_from_directory(DESKTOP_DIR, filename)
+
+    @app.route("/live2dchat/asset/bg.jpg", methods=["GET"])
+    def live2dchat_bg():
+        if os.path.isfile(os.path.join(PLUGIN_DIR, "bg.jpg")):
+            return send_from_directory(PLUGIN_DIR, "bg.jpg")
+        abort(404)
+
+    @app.route("/live2dchat/auth", methods=["POST"])
+    def live2dchat_auth():
+        body = request.get_json(silent=True) or {}
+        pwd_in = str(body.get("password") or "")
+        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+        expected = str(get_state().get("password") or live.get("webui_password") or "")
+        if not expected:
+            if not _is_loopback_client():
+                return jsonify({"error": "远程接入请使用 WebUI 账号密码登录，或在 live2d/config.yaml 设置 webui_password"}), 403
+        elif pwd_in != expected:
+            return jsonify({"error": "口令错误"}), 401
+        tok = secrets.token_urlsafe(24)
+        _TOKENS.add(tok)
+        resp = make_response(jsonify({"ok": True, "token": tok}))
+        resp.set_cookie(_COOKIE, tok, httponly=True, samesite="Lax")
+        return resp
+
+    @app.route("/live2dchat/config", methods=["GET"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_config():
+        live, runtime, _expr_ep, _tts_ep = _get_live_and_endpoints()
+        if live.get("webui_enable") is False and not _is_loopback_client():
+            return jsonify({"error": "Live2D 网页版未启用"}), 503
+
+        from run.live2d.service.process_manager import sanitize_runtime_for_disk
+        safe_rt = sanitize_runtime_for_disk(runtime)
+        entry = safe_rt.get("model_entry")
+        if entry and not (request.args.get("desktop") == "1"):
+            safe_rt["model_url"] = "/live2dchat/model/" + urllib.parse.quote(entry)
+        return jsonify(safe_rt)
+
+    @app.route("/live2dchat/model/<path:filename>", methods=["GET"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_model_file(filename):
+        st = get_state()
+        model_dir = st.get("model_dir")
+        if not model_dir or not os.path.isdir(model_dir):
+            _, runtime, _, _ = _get_live_and_endpoints()
+            model_dir = runtime.get("model_dir")
+        if not model_dir or not os.path.isdir(model_dir):
+            abort(404)
+        # 优先从 model_dir 找；若 model3.json 在子目录（如 hiyori_pro_en/runtime），回退到入口所在目录
+        cand = os.path.abspath(os.path.join(model_dir, filename))
+        base_abs = os.path.abspath(model_dir)
+        if cand.startswith(base_abs) and os.path.isfile(cand):
+            return send_from_directory(base_abs, filename)
+
+        from run.live2d.service.process_manager import find_model_entry_in
+        orig = find_model_entry_in(base_abs)
+        if orig:
+            entry_dir = os.path.dirname(orig)
+            return send_from_directory(entry_dir, filename)
+        abort(404)
+
+    @app.route("/live2dchat/models", methods=["GET"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_list_models():
+        from run.live2d.service.process_manager import list_available_models
+        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+        return jsonify({
+            "models": list_available_models(),
+            "current_model": live.get("model_path") or live.get("model") or "",
+        })
+
+    @app.route("/live2dchat/switch_model", methods=["POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_switch_model():
+        from ruamel.yaml import YAML
+        from run.live2d.service.process_manager import find_model_entry
+
+        body = request.get_json(silent=True) or {}
+        target = str(body.get("target") or "").strip()
+        if not target:
+            return jsonify({"error": "缺少 target 参数"}), 400
+        model_url = find_model_entry(target)
+        if not model_url:
+            return jsonify({"error": f"未找到模型：{target}"}), 404
+
+        cfg_path = os.path.join(PLUGIN_DIR, "config.yaml")
+        try:
+            ry = YAML()
+            ry.preserve_quotes = True
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = ry.load(f) or {}
+            if "/" in target or "\\" in target:
+                data["model_path"] = target
+            else:
+                data["model_path"] = ""
+                data["model"] = target
+            with open(cfg_path, "w", encoding="utf-8") as f:
+                ry.dump(data, f)
+        except Exception as e:
+            logger.warning(f"保存切换模型到 config.yaml 失败: {e}")
+
+        runtime, _expr_ep, _tts_ep = _build_runtime_from_files()
+        from run.live2d.service.process_manager import sanitize_runtime_for_disk
+        safe_rt = sanitize_runtime_for_disk(runtime)
+        return jsonify({
+            "ok": True,
+            "desktop_model_url": runtime.get("model_url"),
+            "web_model_url": "/live2dchat/model/" + urllib.parse.quote(safe_rt.get("model_entry") or ""),
+            "runtime": safe_rt,
+        })
+
+    @app.route("/live2dchat/import_wpk", methods=["POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_import_wpk():
+        from run.live2d.service.wpk_importer import import_wpk_or_lpk
+        from run.live2d.service.process_manager import list_available_models
+
+        tmp_file = None
+        try:
+            if "file" in request.files:
+                up = request.files["file"]
+                suffix = Path(up.filename or "package.wpk").suffix or ".wpk"
+                tmp_file = os.path.join(tempfile.gettempdir(), f"l2d_import_{uuid.uuid4().hex}{suffix}")
+                up.save(tmp_file)
+                src_path = tmp_file
+            else:
+                body = request.get_json(silent=True) or {}
+                src_path = str(body.get("path") or "").strip()
+            if not src_path:
+                return jsonify({"error": "请提供 .wpk/.lpk 文件或路径"}), 400
+            report = import_wpk_or_lpk(src_path, MODELS_DIR)
+            return jsonify({
+                "ok": True,
+                "title": report.title,
+                "output_dir": report.output_dir,
+                "models": report.models,
+                "available_models": list_available_models(),
+            })
+        except Exception as e:
+            return jsonify({"error": str(e)}), 400
+        finally:
+            if tmp_file and os.path.exists(tmp_file):
+                try:
+                    os.remove(tmp_file)
+                except Exception:
+                    pass
+
+    @app.route("/live2dchat/llm", methods=["POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_llm():
+        _live, _runtime, expr_ep, _tts_ep = _get_live_and_endpoints()
+        base_url = (expr_ep.get("base_url") or "").rstrip("/")
+        api_key = (expr_ep.get("api_key") or "").strip()
+        model = (expr_ep.get("model") or "gpt-4o-mini").strip()
+        if not base_url:
+            return jsonify({"error": "LLM base_url 未配置"}), 503
+
+        body = request.get_json(silent=True) or {}
+        messages = body.get("messages")
+        if not messages:
+            prompt = str(body.get("prompt") or "").strip()
+            if not prompt:
+                return jsonify({"error": "缺少 prompt 或 messages"}), 400
+            messages = [{"role": "user", "content": prompt}]
+
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": float(body.get("temperature", 0.3)),
+            "max_tokens": int(body.get("max_tokens", 120)),
+            "stream": False,
+        }
+        try:
+            with httpx.Client(timeout=_LLM_TIMEOUT, trust_env=False) as hc:
+                resp = hc.post(f"{base_url}/chat/completions", headers=headers, json=payload)
+                return Response(resp.content, status=resp.status_code, mimetype="application/json")
+        except Exception as e:
+            return jsonify({"error": str(e)}), 502
+
+    @app.route("/live2dchat/tts", methods=["POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_tts():
+        _live, _runtime, _expr_ep, tts_ep = _get_live_and_endpoints()
+        if tts_ep.get("enable") is False:
+            return jsonify({"error": "Live2D TTS 已禁用"}), 503
+
+        body = request.get_json(silent=True) or {}
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return jsonify({"error": "缺少 text"}), 400
+        speaker = str(body.get("speaker") or tts_ep.get("speaker") or "").strip()
+        provider = str(body.get("provider") or tts_ep.get("provider") or "auto").lower()
+
+        try:
+            if provider == "gpt_sovits" and tts_ep.get("api_base"):
+                audio_bytes = _synthesize_with_sovits(text, tts_ep)
+            elif tts_ep.get("breeze_ready") or provider == "breeze_tts":
+                audio_bytes = _synthesize_with_breeze(text, speaker, tts_ep)
+            elif tts_ep.get("api_base"):
+                audio_bytes = _synthesize_with_sovits(text, tts_ep)
+            else:
+                return jsonify({"error": "TTS 端点或 API Key 未配置"}), 503
+            return Response(audio_bytes, mimetype="audio/wav")
+        except Exception as e:
+            logger.warning(f"[Live2D TTS] 合成失败: {e}")
+            return jsonify({"error": str(e)}), 502
+
+    _last_copilot_state = {"sig": "", "ts": 0.0}
+    _IGNORED_COPILOT_PROCS = {
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "lockapp.exe",
+        "applicationframehost.exe",
+    }
+
+    @app.route("/live2dchat/copilot/check", methods=["GET", "POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_copilot_check():
+        """检查当前前台窗口/屏幕是否发生实质变化，供主动副驾驶轮询节流。"""
+        from run.live2d.service.screen_copilot import get_active_window_info
+
+        win = get_active_window_info()
+        title = win.get("title", "")
+        proc = win.get("process", "")
+        proc_lower = proc.lower()
+        is_self = proc_lower == "electron.exe" and "eridanus" in title.lower()
+        is_sys = proc_lower in _IGNORED_COPILOT_PROCS
+        sig = f"{proc}|{title}"
+        now = time.time()
+        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
+        min_gap = max(15.0, float((live.get("interaction") or {}).get("copilot_interval_sec", 45)))
+        changed = (
+            bool(title or proc)
+            and (not is_self)
+            and (not is_sys)
+            and (sig != _last_copilot_state["sig"])
+            and ((now - _last_copilot_state["ts"]) >= min_gap)
+        )
+        if changed:
+            _last_copilot_state["sig"] = sig
+            _last_copilot_state["ts"] = now
+        return jsonify({
+            "window_title": title,
+            "process_name": proc,
+            "is_self": is_self,
+            "changed": changed,
+        })

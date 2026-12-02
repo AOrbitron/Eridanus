@@ -3,15 +3,29 @@ const { app, BrowserWindow, ipcMain, screen, dialog, Menu } = require("electron"
 const fs = require("fs");
 const path = require("path");
 
+// 允许无用户手势自动播放 Web Audio（避免主动消息或刚启动时 AudioContext 处于 suspended 静音状态）
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
 function readRuntimeConfig() {
   const defaults = {
     model_url: null,
-    bridge: { host: "127.0.0.1", port: 7765 },
+    webui: { host: "127.0.0.1", port: 5007 },
     chat: { enable: true },
+    interaction: {
+      gaze_tracking: true,
+      auto_idle: true,
+      hit_areas: true,
+      motion_sound: true,
+      suppress_model_media: true,
+      key_triggers: true,
+      copilot_chat: true,
+      copilot_proactive: false,
+      copilot_interval_sec: 45,
+    },
     window: {
       width: 420,
       height: 640,
-      scale: 0.18,
+      scale: 0.22,
       always_on_top: true,
       x: null,
       y: null,
@@ -23,8 +37,9 @@ function readRuntimeConfig() {
     return {
       ...defaults,
       ...parsed,
-      bridge: { ...defaults.bridge, ...(parsed.bridge || {}) },
+      webui: { ...defaults.webui, ...(parsed.webui || {}) },
       chat: { ...defaults.chat, ...(parsed.chat || {}) },
+      interaction: { ...defaults.interaction, ...(parsed.interaction || {}) },
       window: { ...defaults.window, ...(parsed.window || {}) },
     };
   } catch (err) {
@@ -35,13 +50,9 @@ function readRuntimeConfig() {
 
 let mainWindow = null;
 const runtimeConfig = readRuntimeConfig();
+let targetSize = { width: runtimeConfig.window.width, height: runtimeConfig.window.height };
+let isProgrammaticResize = false;
 
-// 桌宠窗口的固定逻辑尺寸。透明无边框窗口在 Windows 上被 setPosition 连续移动时，
-// 偶发会让窗口宽/高逐像素漂移变大（用户观察到的“拖动模型时对话框/输入条越来越长”）。
-// 这里把尺寸视为不可变量：移动只改坐标、不改尺寸；并监听 resize 把任何意外的尺寸变化拨回。
-const FIXED_SIZE = { width: runtimeConfig.window.width, height: runtimeConfig.window.height };
-
-// 命令行单实例锁，避免多次 /live2d on 拉起多个窗口
 const gotSingleLock = app.requestSingleInstanceLock();
 if (!gotSingleLock) {
   app.quit();
@@ -52,7 +63,6 @@ function createWindow() {
   const display = screen.getPrimaryDisplay();
   const work = display.workAreaSize;
 
-  // 默认定位到屏幕右下角，留出 24px 边距
   const posX = Number.isFinite(win.x) ? win.x : Math.max(0, work.width - win.width - 24);
   const posY = Number.isFinite(win.y) ? win.y : Math.max(0, work.height - win.height - 24);
 
@@ -75,29 +85,22 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false,
-      // 本地桌宠：允许加载任意目录下的模型(file://)与回复音频/图片，便于自定义模型文件夹
       webSecurity: false,
     },
   });
 
   if (win.always_on_top) {
-    // screen-saver 层级可覆盖大多数全屏应用
     mainWindow.setAlwaysOnTop(true, "screen-saver");
   }
 
-  // 默认整窗鼠标穿透（透明区域点击直达桌面）；forward:true 让渲染层仍能收到
-  // mousemove，以便在指针移到模型/UI 上时再切回可交互。
   mainWindow.setIgnoreMouseEvents(true, { forward: true });
-
   mainWindow.loadFile(path.join(__dirname, "index.html"));
 
-  // 尺寸守卫：任何让窗口尺寸偏离固定值的事件（移动漂移 / DPI 变化等）都立即拨回，
-  // 从根上消除“拖动时窗口变宽 → 底部输入条/对话框越来越长”。判等避免无限触发。
   mainWindow.on("resize", () => {
-    if (!mainWindow) return;
+    if (!mainWindow || isProgrammaticResize) return;
     const [w, h] = mainWindow.getSize();
-    if (w !== FIXED_SIZE.width || h !== FIXED_SIZE.height) {
-      mainWindow.setSize(FIXED_SIZE.width, FIXED_SIZE.height);
+    if (Math.abs(w - targetSize.width) > 2 || Math.abs(h - targetSize.height) > 2) {
+      mainWindow.setSize(targetSize.width, targetSize.height);
     }
   });
 
@@ -106,23 +109,43 @@ function createWindow() {
   });
 }
 
-// 渲染层把运行时配置取走（模型、bridge 端口、缩放等）
 ipcMain.handle("live2d:get-config", () => runtimeConfig);
 
-// 拖拽模型 → 移动窗口。用 setBounds 一次性给定“新坐标 + 固定尺寸”，
-// 避免 setPosition 在透明窗口上引发的尺寸漂移（拖动越久窗口越宽）。
 ipcMain.on("live2d:move-by", (_event, dx, dy) => {
   if (!mainWindow) return;
   const b = mainWindow.getBounds();
   mainWindow.setBounds({
     x: Math.round(b.x + dx),
     y: Math.round(b.y + dy),
-    width: FIXED_SIZE.width,
-    height: FIXED_SIZE.height,
+    width: targetSize.width,
+    height: targetSize.height,
   });
 });
 
-// 鼠标穿透开关：renderer 根据指针是否在模型/UI 上来切换
+// 随模型缩放同步调整透明窗口大小（以水平中心与底部为锚点，防止放大偏斜与聊天栏抖动）
+ipcMain.on("live2d:resize-window", (_event, reqW, reqH) => {
+  if (!mainWindow) return;
+  const b = mainWindow.getBounds();
+  const display = screen.getDisplayMatching(b);
+  const wa = display.workArea;
+  const newW = Math.min(wa.width, Math.max(380, Math.round(reqW || targetSize.width)));
+  const newH = Math.min(wa.height, Math.max(480, Math.round(reqH || targetSize.height)));
+  if (newW === targetSize.width && newH === targetSize.height) return;
+
+  const centerX = b.x + b.width / 2;
+  const bottom = b.y + b.height;
+  const newX = Math.max(wa.x, Math.min(wa.x + wa.width - newW, Math.round(centerX - newW / 2)));
+  const newY = Math.max(wa.y, Math.min(wa.y + wa.height - newH, bottom - newH));
+
+  targetSize = { width: newW, height: newH };
+  isProgrammaticResize = true;
+  try {
+    mainWindow.setBounds({ x: newX, y: newY, width: newW, height: newH });
+  } finally {
+    setTimeout(() => { isProgrammaticResize = false; }, 60);
+  }
+});
+
 ipcMain.on("live2d:set-ignore", (_event, ignore) => {
   if (!mainWindow) return;
   mainWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
@@ -132,8 +155,6 @@ ipcMain.on("live2d:quit", () => {
   app.quit();
 });
 
-// 渲染层把聊天里的图片/文件字节交回主进程，弹原生保存对话框另存到磁盘
-// （桌宠窗口无法像浏览器那样直接 download，故走主进程 + dialog）。
 ipcMain.handle("live2d:save-bytes", async (_event, name, bytes) => {
   try {
     const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
@@ -148,13 +169,91 @@ ipcMain.handle("live2d:save-bytes", async (_event, name, bytes) => {
   }
 });
 
-// 右键菜单：提供「关闭桌宠」手动退出入口（原生菜单不受透明窗口裁剪）。
-ipcMain.on("live2d:context-menu", () => {
+ipcMain.on("live2d:context-menu", (_event, menuState) => {
   if (!mainWindow) return;
-  const menu = Menu.buildFromTemplate([
-    { label: "关闭桌宠", click: () => app.quit() },
-  ]);
-  menu.popup({ window: mainWindow });
+  const st = menuState || {};
+  const models = Array.isArray(st.models) ? st.models : [];
+  const exprs = Array.isArray(st.expressions) ? st.expressions : [];
+  const motions = Array.isArray(st.motions) ? st.motions : [];
+  const sendAction = (action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("live2d:menu-action", action);
+    }
+  };
+
+  const template = [
+    {
+      label: st.gaze ? "✓ 视线跟随（开启）" : "视线跟随（关闭）",
+      click: () => sendAction({ type: "toggle-gaze" }),
+    },
+    {
+      label: st.muted ? "静音中（点击恢复语音）" : "✓ 语音播放（开启）",
+      click: () => sendAction({ type: "toggle-mute" }),
+    },
+    {
+      label: st.suppressMedia ? "✓ 屏蔽原模型语音/台词" : "屏蔽原模型语音/台词（已关闭）",
+      click: () => sendAction({ type: "toggle-suppress-media" }),
+    },
+    {
+      label: st.copilotChat ? "✓ 屏幕副驾驶（聊天看屏幕）" : "屏幕副驾驶（已关闭）",
+      click: () => sendAction({ type: "toggle-copilot-chat" }),
+    },
+    {
+      label: st.copilotProactive ? "✓ 主动观察屏幕" : "主动观察屏幕（已关闭）",
+      click: () => sendAction({ type: "toggle-copilot-proactive" }),
+    },
+    {
+      label: "👀 立即看一眼屏幕",
+      click: () => sendAction({ type: "copilot-observe-now" }),
+    },
+    {
+      label: "切换控制面板",
+      click: () => sendAction({ type: "toggle-controls" }),
+    },
+    { type: "separator" },
+  ];
+
+  if (exprs.length) {
+    template.push({
+      label: "表情切换",
+      submenu: [
+        { label: "恢复默认", click: () => sendAction({ type: "expression", name: "" }) },
+        { type: "separator" },
+        ...exprs.map((name) => ({
+          label: (st.stickyExpr === name ? "✓ " : "") + name,
+          click: () => sendAction({ type: "expression", name }),
+        })),
+      ],
+    });
+  }
+
+  if (motions.length) {
+    template.push({
+      label: "动作触发",
+      submenu: motions.map((group) => ({
+        label: group,
+        click: () => sendAction({ type: "motion", group }),
+      })),
+    });
+  }
+
+  if (models.length) {
+    template.push({
+      label: "切换模型",
+      submenu: models.map((m) => ({
+        label: (st.currentModel === m.name ? "✓ " : "") + m.name,
+        click: () => sendAction({ type: "switch-model", target: m.id }),
+      })),
+    });
+  }
+
+  template.push(
+    { type: "separator" },
+    { label: "重置姿态", click: () => sendAction({ type: "reset-pose" }) },
+    { label: "关闭桌宠", click: () => app.quit() }
+  );
+
+  Menu.buildFromTemplate(template).popup({ window: mainWindow });
 });
 
 app.on("second-instance", () => {

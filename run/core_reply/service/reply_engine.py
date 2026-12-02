@@ -85,6 +85,14 @@ def refresh_tools():
         logger.warning(f"[MaiReply] refresh_tools: 刷新工具缓存失败: {e}")
         return -1
 
+def _is_silent_reply(text: Optional[str]) -> bool:
+    """判定主动副驾驶回复是否为保持沉默标记 ([SILENT] / [SKIP])。"""
+    if not text:
+        return True
+    cleaned = re.sub(r"[\s`'\"。.!！?？~～]+", "", str(text)).upper()
+    return cleaned in {"[SILENT]", "SILENT", "[SKIP]", "SKIP"}
+
+
 class ReplyEngine:
     _instance = None
     _initialized = False
@@ -238,6 +246,7 @@ class ReplyEngine:
         tools_override: Optional[dict] = None,  # 自定义覆盖 tools 映射（按需仅传特定工具）
         system_prompt_prefix: Optional[str] = None,  # 前置注入的系统指令提示词（明确系统定时事件来源，防抢台词误判）
         history_user_text: Optional[str] = None,  # 可选：写入历史记录的替代文本（避免系统引导词被当成用户说话写入历史）
+        allow_silent: bool = False,       # 主动观察类触发允许返回 [SILENT]/[SKIP] 直接保持沉默
     ) -> None:
         is_group = isinstance(event, GroupMessageEvent) or bool(getattr(event, "group_id", None))
         group_id: Optional[int] = getattr(event, "group_id", None) if is_group else None
@@ -410,6 +419,14 @@ class ReplyEngine:
                 active_tools = tools_override
             else:
                 active_tools = self._active_tools()
+            if active_tools and "trigger_live2d_action" in active_tools:
+                try:
+                    from run.live2d.service.live2d_bridge import build_live2d_prompt_hint
+                    l2d_hint = build_live2d_prompt_hint()
+                    if l2d_hint:
+                        system_prompt = f"{system_prompt}{l2d_hint}"
+                except Exception:
+                    pass
             raw_reply = await self.llm.chat(
                 messages=messages,
                 system_prompt=system_prompt,
@@ -417,12 +434,16 @@ class ReplyEngine:
                 bot=bot,
                 event=event,
                 retries=3,
-                on_intermediate_text=send_intermediate_text,
+                on_intermediate_text=None if allow_silent else send_intermediate_text,
             )
 
             # LLM 调用完成后，再次确认自己没有被更新的 Task 抢占取消
             if current_task.cancelled():
                 logger.info(f"[MaiReply] 任务在 LLM 返回后被抢占，丢弃本次回复（user={user_id}）")
+                return
+
+            if allow_silent and _is_silent_reply(raw_reply):
+                logger.info(f"[MaiReply] 主动副驾驶判定无需打扰，保持沉默 (user={user_id})")
                 return
 
             if not raw_reply:
@@ -440,6 +461,9 @@ class ReplyEngine:
                 if not raw_reply:
                     bot.logger.warning("[MaiReply] 重试后仍为空，放弃本次回复")
                     return
+            if allow_silent and _is_silent_reply(raw_reply):
+                logger.info(f"[MaiReply] 主动副驾驶判定无需打扰，保持沉默 (user={user_id})")
+                return
 
             sent_prefix = "".join(sent_reply_parts)
             final_reply_text = raw_reply or ""
@@ -450,6 +474,9 @@ class ReplyEngine:
                 remaining_reply = final_reply_text[len(sent_prefix.strip()):]
 
             segments = self.processor.process(remaining_reply)
+            if sent_reply_segments and segments:
+                already_sent = {s.strip() for s in sent_reply_segments if s.strip()}
+                segments = [s for s in segments if s.strip() not in already_sent]
             if not segments:
                 if not sent_reply_segments:
                     return
