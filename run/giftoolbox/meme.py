@@ -210,7 +210,12 @@ class _MemeFeature:
             need = int(meme_info.get("min_images") or meme_info.get("max_images") or 0)
         except (TypeError, ValueError):
             need = 0
-        texts = [part for part in matched.get("args", "").split() if part]
+        raw_args = matched.get("args", "").strip()
+        # 纯文字 meme 的参数是整句；图片 meme 的参数按空格切分兼容多段输入
+        if need == 0 and (meme_info.get("min_texts") or meme_info.get("max_texts")):
+            texts = [raw_args] if raw_args else []
+        else:
+            texts = [part for part in raw_args.split() if part]
         key = (getattr(event, "user_id", None), "meme:" + matched["key"])
         now = time.monotonic()
         if now - self._debounce.get(key, 0.0) < 1.0:
@@ -254,12 +259,35 @@ class _MemeFeature:
         await self.bot.send(event, [Image(file=path)])
 
     def _match(self, text):
-        """整句精确匹配关键词，避免 '撅（）' 这类以指令开头的聊天误触。"""
+        """图片 meme 整句精确匹配防误触；纯文字 meme 支持「关键词 + 文字」前缀匹配。"""
+        t = (text or "").strip()
+        best = None
         for meme in self.memes:
             for keyword in meme.get("keywords") or []:
-                if text == str(keyword).strip():
-                    return {"key": meme.get("key") or keyword, "args": "", "meme": meme}
-        return None
+                keyword = str(keyword).strip()
+                if not keyword:
+                    continue
+                is_text_only = not (meme.get("min_images") or meme.get("max_images")) and (meme.get("min_texts") or meme.get("max_texts"))
+                if is_text_only:
+                    # 纯文字 meme：关键词后必须紧跟非空文字参数
+                    if not t.startswith(keyword):
+                        continue
+                    arg = t[len(keyword):].strip()
+                    if not arg:
+                        continue
+                    score = len(keyword)
+                else:
+                    # 图片 meme：整句匹配，避免「撅：（）撅」这类误触
+                    if t != keyword:
+                        continue
+                    arg = ""
+                    score = len(keyword) + 1000
+                if best is None or score > best[0]:
+                    best = (score, keyword, meme, arg)
+        if not best:
+            return None
+        _, keyword, meme, arg = best
+        return {"key": meme.get("key") or keyword, "args": arg, "meme": meme}
 
     async def _download(self, source, cfg):
         source = str(source)
