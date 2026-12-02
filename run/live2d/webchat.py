@@ -65,7 +65,7 @@ def _load_core_reply_config(run_dir: str) -> dict:
 
 
 def resolve_expr_endpoint(live_cfg: dict, mai_cfg: dict | None = None) -> dict:
-    """解析表情控制 LLM 端点：环境变量 > live2d.expression > core_reply.trigger_llm > core_reply.llm。"""
+    """解析表情控制 LLM 端点：环境变量 > core_reply.trigger_llm > core_reply.llm（不再读取 live2d.expression 独立模型配置）。"""
     exp = (live_cfg.get("expression") or {}) if live_cfg else {}
     mai = mai_cfg or {}
     tl = (mai.get("trigger_llm") or {})
@@ -94,17 +94,15 @@ def resolve_expr_endpoint(live_cfg: dict, mai_cfg: dict | None = None) -> dict:
 
     base_url = (
         env_url
-        or (exp.get("base_url") or "").strip()
         or (tl.get("base_url") or "").strip()
         or (main_llm.get("base_url") or "").strip()
     )
-    api_key = env_key or (exp.get("api_key") or "").strip() or (tl.get("api_key") or "").strip()
+    api_key = env_key or (tl.get("api_key") or "").strip()
     if not api_key:
         aks = [k for k in (main_llm.get("api_keys") or []) if k and str(k).strip() not in ("", "xxx")]
         api_key = str(aks[0]).strip() if aks else ""
     model = (
         env_model
-        or (exp.get("model") or "").strip()
         or (tl.get("model") or "").strip()
         or (main_llm.get("model") or "").strip()
         or (gemini_llm.get("model") or "").strip()

@@ -34,9 +34,6 @@ tts:
 expression:
   enable: true
   reset_delay_ms: 6000
-  model: ""                # 留空则复用 core_reply 的 trigger_llm / 主 llm（或环境变量覆盖）
-  base_url: ""
-  api_key: ""
   emotions:                # 会按当前加载模型实际可用的表情/动作自动匹配；未命中时安全忽略
     neutral: {expression: "", motion: ""}
     happy: {expression: "猫猫嘴", motion: "摸头"}
