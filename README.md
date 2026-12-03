@@ -46,7 +46,7 @@ telegram群组：[点击加入](https://t.me/+BUcoYoUebgIzMWFl)
 - [x] Android 悬浮窗助理 App (Eridanus-Android)
 
 
-# 架构与多平台接入 (Architecture & Multi-Platform Hub)
+# Architecture & Multi-Platform Hub
 
 ### 通信架构示意图
 ```text
