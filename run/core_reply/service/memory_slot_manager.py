@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import List, Dict, Optional, Any
 
 from framework_common.utils.system_logger import get_logger
-from run.core_reply.service.memory_guard import is_bot_refusal_fact
+from run.core_reply.service.memory_guard import is_bot_refusal_fact, is_contaminated_slot_identity
 
 logger = get_logger(__name__)
 
@@ -474,8 +474,8 @@ class MemorySlotManager:
             return False
 
         clean_content = content.strip()[:self.slot_max_chars]
-        if is_bot_refusal_fact(clean_content):
-            logger.info(f"[MemorySlots] 拦截拒绝锁死类内容写入用户 {user_id} 槽位 {slot_id}: {clean_content}")
+        if is_bot_refusal_fact(clean_content) or is_contaminated_slot_identity(clean_content, "user"):
+            logger.info(f"[MemorySlots] 拦截拒绝锁死或身份污染类内容写入用户 {user_id} 槽位 {slot_id}: {clean_content}")
             return False
         if not category:
             bps = self.get_user_blueprints()
@@ -537,8 +537,8 @@ class MemorySlotManager:
             return False
 
         clean_content = content.strip()[:self.slot_max_chars]
-        if is_bot_refusal_fact(clean_content):
-            logger.info(f"[MemorySlots] 拦截拒绝锁死类内容写入全局槽位 {slot_id}: {clean_content}")
+        if is_bot_refusal_fact(clean_content) or is_contaminated_slot_identity(clean_content, "global"):
+            logger.info(f"[MemorySlots] 拦截拒绝锁死或身份污染类内容写入全局槽位 {slot_id}: {clean_content}")
             return False
         if not category:
             bps = self.get_global_blueprints()
@@ -637,8 +637,8 @@ class MemorySlotManager:
             return False
 
         clean_content = content.strip()[:self.slot_max_chars]
-        if is_bot_refusal_fact(clean_content):
-            logger.info(f"[MemorySlots] 拦截拒绝锁死类内容写入群 {group_id} 槽位 {slot_id}: {clean_content}")
+        if is_bot_refusal_fact(clean_content) or is_contaminated_slot_identity(clean_content, "group"):
+            logger.info(f"[MemorySlots] 拦截拒绝锁死或身份污染类内容写入群 {group_id} 槽位 {slot_id}: {clean_content}")
             return False
         if not category:
             bps = self.get_group_blueprints()
@@ -695,7 +695,7 @@ class MemorySlotManager:
         lines = []
         for s in slots:
             content = s.get("content", "").strip()
-            if content:
+            if content and not is_bot_refusal_fact(content) and not is_contaminated_slot_identity(content, "group"):
                 cat = s.get("category", "").strip() or f"群槽位{s['slot_id']}"
                 lines.append(f"- [{cat}] {content}")
         return "\n".join(lines)
@@ -721,7 +721,7 @@ class MemorySlotManager:
         items = []
         for s in slots:
             content = s.get("content", "").strip()
-            if content:
+            if content and not is_bot_refusal_fact(content) and not is_contaminated_slot_identity(content, "user"):
                 cat = s.get("category", "").strip()
                 # 简化常见分类名称以节省空间
                 short_cat = cat.replace("基础个人档案", "档案").replace("深度喜好偏好", "喜好").replace("雷区禁忌点", "禁忌").replace("日常作息规律", "作息").replace("契约约定承诺", "约定")
@@ -738,7 +738,7 @@ class MemorySlotManager:
         items = []
         for s in slots:
             content = s.get("content", "").strip()
-            if content:
+            if content and not is_bot_refusal_fact(content) and not is_contaminated_slot_identity(content, "group"):
                 cat = s.get("category", "").strip()
                 items.append(f"[{cat}] {content}")
                 if len(items) >= max_items:
@@ -753,7 +753,7 @@ class MemorySlotManager:
         lines = []
         for s in slots:
             content = s.get("content", "").strip()
-            if content and not is_bot_refusal_fact(content):
+            if content and not is_bot_refusal_fact(content) and not is_contaminated_slot_identity(content, "user"):
                 cat = s.get("category", "").strip() or f"槽位{s['slot_id']}"
                 lines.append(f"- [{cat}] {content}")
         return "\n".join(lines)
@@ -766,7 +766,7 @@ class MemorySlotManager:
         lines = []
         for s in slots:
             content = s.get("content", "").strip()
-            if content and not is_bot_refusal_fact(content):
+            if content and not is_bot_refusal_fact(content) and not is_contaminated_slot_identity(content, "global"):
                 cat = s.get("category", "").strip() or f"生活记忆{s['slot_id']}"
                 lines.append(f"- [{cat}] {content}")
         return "\n".join(lines)

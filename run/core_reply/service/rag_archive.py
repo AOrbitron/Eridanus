@@ -13,7 +13,17 @@ import httpx
 import numpy as np
 
 from framework_common.utils.system_logger import get_logger
-from run.core_reply.service.memory_guard import is_bot_refusal_fact, is_conflict_refusal_episode
+from run.core_reply.service.memory_guard import (
+    GENERIC_NON_ALIAS_WORDS,
+    extract_bot_self_ids_from_text,
+    extract_denied_aliases,
+    is_bot_attributed_alias_fact,
+    is_bot_refusal_fact,
+    is_conflict_refusal_episode,
+    strip_bot_self_mentions,
+)
+
+from run.core_reply.service.reply_processor import strip_thinking
 
 logger = get_logger(__name__)
 
@@ -22,26 +32,29 @@ FACT_EXTRACT_SYSTEM_PROMPT = """你是一个高效、客观的长期记忆提取
 
 请提取三类实体的客观事实：
 1. user: 用户的长期个人背景、稳定作息习惯、重要喜好/雷区、当前重大现实事件/人生节点、重要人际关系等。
-   - 【特别强调：用户外号、别名与称呼严格绑定】：当用户提到自己的外号、昵称时，提取为 category: "profile"，并将 target_id 设为该发言用户的 ID。严禁混淆用户名！
-   - 群内外号必须记录 category: "alias"，target_id 为被称呼者ID，不能把提及者当作被称呼者；无法确定ID则不提取。
-   - 同一外号可指向不同成员，不得自行合并身份。第三人称外号必须有明确ID证据。
+   - 【身份与ID铁律】：`target_id` 必须是对话中真实出现过的人类发言者/被@者的数字ID；严禁捏造ID，严禁把Bot自身QQ号或 `"bot"` 当作 `user` 的 `target_id`！
+   - 【外号提取铁律（严禁Bot口误放大）】：Bot在回复中可能认错人或叫错外号！绝对禁止仅凭Bot对某人的称呼（如“被Bot/yucca称为XX”）来提取 `alias`、`nickname` 或 `profile` 事实！只有当用户本人明确自报外号/主动要求被如此称呼，或多名人类群友明确指认对应ID时，才可提取 `category: "alias"`，且 `target_id` 必须为被称呼者ID。
+   - 【纠正/否认优先清理】：当用户明确否认某个称呼或要求别再叫某外号（如“我不是X”“别叫我X”）时，若【已有事实】中存在对应的错误事实，请直接输出 `action: "DELETE"` 并原样填写 `previous_content` 删除旧错认；严禁继续 ADD 该错误外号。
+   - 严禁把“宝宝/妈妈/老婆/老公/姐姐/主人/管理员/老大”等泛称当作唯一外号提取为 `alias`。
 2. group: 本群特有的社群定位、群专属黑话/梗文化、共同话题、重大集体事件。
    - 群内黑话记录 category: "slang"，每个词条单独ADD，content包含词语、含义及适用语境，禁止绑定到所有群成员。
-3. bot: Bot自身经历的独立事件、明确认同的个性/习惯、生活状态与重大足迹。普通用户的昵称、撒娇、闲聊或短暂互动不是Bot自我经历，应归属user或忽略；仅真正改变Bot自身状态的关系事件才可归属bot。
+3. bot: Bot自身经历的独立事件、明确认同的个性/习惯、生活状态与重大足迹。
+   - 严禁把单个用户的昵称、外号、私密恋人关系、撒娇或Bot认错人的历史遗留写入 `bot`（`agent:global`），否则会污染所有群聊。
 4. 【严格禁止提取“拒绝/冲突/风控”态度的事实】：严禁将对话中Bot某次拒绝用户请求、因风控/情绪产生争执、冷战吵架或“Bot设定不给/拒绝X且不会改变立场”之类的临时对抗姿态提取为 `bot` 或 `user` 事实！记忆系统只记录客观生活与正面关系，绝不把一次拒绝固化成永久人设钢印。
 
 操作类型判断规则：
-- ADD: 首次获知的新事实、新偏好或新经历。
-- UPDATE: 某个之前已知的事实发生了明确变化或更正（例如用户更新了所在地、改变了作息、或者计划有了新进展）。
-- DELETE: 之前的事实被明确撤销、否定或彻底失效。
+- ADD: 首次获知的新事实、新偏好或新经历（若【已有事实】中已表达相同意思，不要重复ADD）。
+- UPDATE: 某个之前已知的事实发生了明确变化或更正（必须提供 `previous_content` 为【已有事实】中的原文）。
+- DELETE: 之前的事实被明确撤销、否定或彻底失效（必须提供 `previous_content` 为【已有事实】中的原文）。
 
 输出格式要求：
 返回一个标准的 JSON 数组，数组中每个对象包含以下字段：
-- "previous_content": UPDATE/DELETE时提供被修改事实的原文；同分类存在多条时必须精确指定。\n- "action": "ADD" | "UPDATE" | "DELETE"
+- "previous_content": UPDATE/DELETE时提供被修改事实的原文；同分类存在多条时必须精确指定。
+- "action": "ADD" | "UPDATE" | "DELETE"
 - "target_type": "user" | "bot" | "group"
 - "target_id": 实体的唯一标识（用户的QQ号/ID，群号，若是Bot自身则固定为 "global"）
-- "target_name": 实体名称（用户昵称、群名称，或Bot名字）
-- "category": 事实分类，如 "profile", "preference", "habit"（习惯作息）, "plan", "milestone"（重大事件/经历）, "relationship"（人际契约）
+- "target_name": 实体名称（用户真实昵称、群名称，或Bot名字；禁止填“你”“我”“用户”或未经证实的外号）
+- "category": 事实分类，如 "profile", "alias", "preference", "habit"（习惯作息）, "plan", "milestone"（重大事件/经历）, "relationship"（人际契约）, "slang"
 - "content": 精炼准确的客观事实陈述（20-60字，禁止废话，不要第一人称口语）
 
 若对话片段无任何值得长期沉淀的事实价值，请返回空数组 []。直接输出 JSON，不要 Markdown 包装或解释。"""
@@ -107,10 +120,16 @@ class EpisodeArchive:
         message_id: Optional[str] = None,
         timestamp: Optional[float] = None,
         ts: Optional[float] = None,
+        bot_self_id: Any = None,
         **kwargs,
     ):
         if not self.allowed(group_id):
             return
+        if bot_self_id is not None and hasattr(self, "register_bot_self_id"):
+            self.register_bot_self_id(bot_self_id)
+        for detected_bid in extract_bot_self_ids_from_text(user_text):
+            if hasattr(self, "register_bot_self_id"):
+                self.register_bot_self_id(detected_bid)
         now = ts if ts is not None else (timestamp if timestamp is not None else time.time())
         scope = self.scope_for(group_id, user_id)
         bot_label = bot_name or "Bot"
@@ -130,10 +149,16 @@ class EpisodeArchive:
         role: str = "user",
         timestamp: Optional[float] = None,
         ts: Optional[float] = None,
+        bot_self_id: Any = None,
         **kwargs,
     ):
         if not self.allowed(group_id):
             return
+        if bot_self_id is not None and hasattr(self, "register_bot_self_id"):
+            self.register_bot_self_id(bot_self_id)
+        for detected_bid in extract_bot_self_ids_from_text(user_text):
+            if hasattr(self, "register_bot_self_id"):
+                self.register_bot_self_id(detected_bid)
         gcfg = self.cfg.get("group", {})
         if group_id is not None and not gcfg.get("observe_untriggered", True):
             return
@@ -243,44 +268,155 @@ class EpisodeArchive:
             with self._buffer_lock:
                 self._flushing_scopes.discard(scope)
 
+    def _collect_buffer_participants(
+        self, buf: List[Dict[str, Any]], is_group: bool, group_id: Optional[str], user_id: Any
+    ) -> Tuple[set, set, Dict[str, str]]:
+        """Collect bot IDs, valid human participant IDs, and id->display_name map from buffer."""
+        bot_ids = set(self._known_bot_ids()) if hasattr(self, "_known_bot_ids") else set()
+        for e in buf:
+            bot_ids |= extract_bot_self_ids_from_text(e.get("text", ""))
+        if bot_ids and hasattr(self, "register_bot_self_id"):
+            self.register_bot_self_id(bot_ids)
+
+        valid_user_ids: set = set()
+        id_to_name: Dict[str, str] = {}
+        gid_str = str(group_id) if group_id is not None else ""
+
+        if not is_group:
+            uid_s = str(user_id).strip() if user_id is not None else ""
+            if uid_s and uid_s not in bot_ids:
+                valid_user_ids.add(uid_s)
+            for e in buf:
+                if not e.get("is_bot"):
+                    eid = str(e.get("id") or "").strip()
+                    if eid and eid == uid_s:
+                        id_to_name[eid] = str(e.get("name") or "").strip()
+            return bot_ids, valid_user_ids, id_to_name
+
+        for e in buf:
+            if not e.get("is_bot"):
+                eid = str(e.get("id") or "").strip()
+                if eid and eid not in bot_ids and eid != gid_str and eid not in ("bot", "global", "unknown"):
+                    valid_user_ids.add(eid)
+                    ename = str(e.get("name") or "").strip()
+                    if ename:
+                        id_to_name[eid] = ename
+            cleaned = strip_bot_self_mentions(e.get("text", ""), bot_self_ids=bot_ids)
+            for m in re.finditer(r"\[@([^\]，,]{1,40})[，,]\s*QQ[:：\s]*(\d{5,12})(?:[，,]\s*非机器人)?\]", cleaned):
+                mname, mid = m.group(1).strip(), m.group(2).strip()
+                if mid and mid != "0" and mid not in bot_ids and mid != gid_str:
+                    valid_user_ids.add(mid)
+                    if mname and not mname.startswith("未知用户") and mid not in id_to_name:
+                        id_to_name[mid] = mname
+        return bot_ids, valid_user_ids, id_to_name
+
+    def _fetch_existing_facts_for_extractor(
+        self, scope: str, valid_user_ids: set, is_group: bool
+    ) -> List[Tuple[str, str, str, str]]:
+        """Fetch a small list of existing active facts so the extractor can accurately UPDATE/DELETE."""
+        if not valid_user_ids or getattr(self, "_db", None) is None:
+            return []
+        uids = sorted(valid_user_ids)[:8]
+        scopes = [scope] + [f"user:{u}" for u in uids]
+        s_marks = ",".join("?" for _ in scopes)
+        u_marks = ",".join("?" for _ in uids)
+        def fetch(db):
+            return db.execute(
+                f"""
+                SELECT target_id, target_name, category, text
+                FROM memories
+                WHERE scope IN ({s_marks}) AND namespace=? AND fact_type='fact'
+                  AND ended IS NULL AND target_id IN ({u_marks})
+                ORDER BY CASE WHEN category IN ('alias', 'nickname', 'profile', 'identity') THEN 0 ELSE 1 END,
+                         updated_at DESC, id DESC
+                LIMIT 16
+                """,
+                [*scopes, self._namespace, *uids],
+            ).fetchall()
+        try:
+            return self._run_db(fetch)
+        except Exception:
+            return []
+
     async def _extract_and_apply_mem0(self, scope: str, buf: List[Dict[str, Any]], is_group: bool, group_id: Optional[str], user_id: Any):
-        facts = await self._extract_facts_llm(buf, is_group, group_id, user_id)
+        bot_ids, valid_user_ids, id_to_name = self._collect_buffer_participants(buf, is_group, group_id, user_id)
+        existing_facts = self._fetch_existing_facts_for_extractor(scope, valid_user_ids, is_group)
+        facts = await self._extract_facts_llm(
+            buf, is_group, group_id, user_id, existing_facts=existing_facts, bot_ids=bot_ids
+        )
         if not facts:
             return
 
         now = time.time()
+        gid_str = str(group_id) if group_id is not None else ""
+
         def apply_all(db):
             for fact in facts:
-                # 确定该事实归属的存储范围
-                target_type = str(fact.get("target_type", "user")).lower()
+                if not isinstance(fact, dict):
+                    continue
+                target_type = str(fact.get("target_type", "user")).lower().strip()
                 target_id = str(fact.get("target_id") or "").strip()
-                if target_type == "user" and not target_id:
-                    continue
-                if target_type == "bot" and (target_id != "global" or not any(e["is_bot"] for e in buf)):
-                    continue
-                if target_type == "group" and (not is_group or target_id != str(group_id)):
-                    continue
+                category = str(fact.get("category", "general")).lower().strip()
+
                 if target_type == "user":
+                    if (
+                        not target_id
+                        or target_id in bot_ids
+                        or target_id in ("global", "bot", "unknown")
+                        or (is_group and target_id == gid_str)
+                        or (valid_user_ids and target_id not in valid_user_ids)
+                    ):
+                        self._log("[MaiReply RAG] 拦截非法或非本轮参与者的 user target_id=%s", target_id)
+                        continue
+                    tname = str(fact.get("target_name") or "").strip()
+                    if not tname or tname in GENERIC_NON_ALIAS_WORDS or tname.startswith("用户"):
+                        fact = dict(fact)
+                        fact["target_name"] = id_to_name.get(target_id) or target_id
                     fact_scope = scope if is_group else f"user:{target_id}"
                 elif target_type == "bot":
+                    if target_id != "global" or not any(e["is_bot"] for e in buf):
+                        continue
+                    if category in ("alias", "nickname", "relationship"):
+                        self._log("[MaiReply RAG] 拦截写入 agent:global 的 %s 事实，避免跨群身份串台", category)
+                        continue
                     fact_scope = "agent:global"
                 elif target_type == "group":
-                    fact_scope = f"group:{target_id}" if target_id else (f"group:{group_id}" if group_id else scope)
+                    if not is_group or target_id != gid_str:
+                        continue
+                    fact_scope = f"group:{target_id}" if target_id else scope
                 else:
-                    fact_scope = scope
+                    continue
 
                 self._apply_mem0_fact(db, fact, fact_scope, now)
 
         self._run_db(apply_all)
 
-    async def _extract_facts_llm(self, buf: List[Dict[str, Any]], is_group: bool, group_id: Optional[str], user_id: Any) -> List[Dict[str, Any]]:
+    async def _extract_facts_llm(
+        self,
+        buf: List[Dict[str, Any]],
+        is_group: bool,
+        group_id: Optional[str],
+        user_id: Any,
+        existing_facts: Optional[List[Tuple[str, str, str, str]]] = None,
+        bot_ids: Optional[set] = None,
+    ) -> List[Dict[str, Any]]:
         # 组装对话上下文
         dialog_lines = []
         for e in buf:
             dialog_lines.append(f"[{e['name']} (ID:{e['id']})]: {e['text']}")
         conv_text = "\n".join(dialog_lines)
 
-        user_prompt = f"""当前对话场景：{'群聊 (群号:' + str(group_id) + ')' if is_group else '私聊 (用户ID:' + str(user_id) + ')'}
+        bot_hint = f"\nBot自身QQ号（禁止当作user的target_id）：{', '.join(sorted(bot_ids))}" if bot_ids else ""
+        existing_block = ""
+        if existing_facts:
+            ex_lines = [
+                f"- target_id={tid} ({tname}) [{cat}]: {txt}"
+                for tid, tname, cat, txt in existing_facts
+            ]
+            existing_block = "\n\n【相关参与者的已有活跃事实（仅供去重与 UPDATE/DELETE 参考）】：\n" + "\n".join(ex_lines)
+
+        user_prompt = f"""当前对话场景：{'群聊 (群号:' + str(group_id) + ')' if is_group else '私聊 (用户ID:' + str(user_id) + ')'}{bot_hint}{existing_block}
+
 对话内容：
 {conv_text}
 
@@ -306,7 +442,7 @@ class EpisodeArchive:
             if resp.status_code != 200:
                 self._warn(f"[MaiReply RAG] 事实提取模型请求失败 HTTP {resp.status_code}: {resp.text[:200]}")
                 return []
-            content = resp.json()["choices"][0]["message"]["content"].strip()
+            content = strip_thinking(resp.json()["choices"][0]["message"]["content"])
 
         # 解析 JSON
         clean_json = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)
@@ -330,14 +466,82 @@ class EpisodeArchive:
         content = str(fact.get("content", "")).strip()
         if not content:
             return
-        if action in ("ADD", "UPDATE") and is_bot_refusal_fact(content):
-            self._log("[MaiReply RAG] 拦截拒绝锁死类事实写入: %s", content)
-            return
 
         target_id = str(fact.get("target_id", "")).strip()
         target_name = str(fact.get("target_name", "")).strip()
-        category = str(fact.get("category", "general")).strip()
-        target_type = str(fact.get("target_type", "user")).strip()
+        category = str(fact.get("category", "general")).strip().lower()
+        target_type = str(fact.get("target_type", "user")).strip().lower()
+
+        if action in ("ADD", "UPDATE"):
+            if is_bot_refusal_fact(content):
+                self._log("[MaiReply RAG] 拦截拒绝锁死类事实写入: %s", content)
+                return
+
+            # 当用户明确否认某个外号（如“我不是X”“别叫我X”）时，主动软删该用户对应的旧错误外号事实
+            denied_aliases = extract_denied_aliases(content)
+            if denied_aliases and target_type == "user" and target_id:
+                existing_rows = db.execute(
+                    """
+                    SELECT id, text FROM memories
+                    WHERE scope IN (?, ?) AND namespace=? AND target_id=?
+                      AND fact_type='fact' AND ended IS NULL
+                      AND category IN ('alias', 'nickname', 'profile', 'identity', 'relationship')
+                    """,
+                    (fact_scope, f"user:{target_id}", self._namespace, target_id),
+                ).fetchall()
+                ended_cnt = 0
+                for rid, rtext in existing_rows:
+                    rtxt = rtext or ""
+                    if any(da in rtxt for da in denied_aliases) and not extract_denied_aliases(rtxt):
+                        db.execute("UPDATE memories SET ended=? WHERE id=?", (now, rid))
+                        ended_cnt += 1
+                if ended_cnt:
+                    self._log(
+                        "[MaiReply RAG] 根据用户否认自动下线错误外号事实 target_id=%s denied=%s count=%d",
+                        target_id, denied_aliases, ended_cnt,
+                    )
+                if category in ("alias", "nickname"):
+                    return
+
+            if is_bot_attributed_alias_fact(content, category):
+                self._log("[MaiReply RAG] 拦截仅基于Bot称呼的外号事实写入 target_id=%s: %s", target_id, content)
+                return
+
+            # 跨用户主别名冲突防护与同外号去重
+            if target_type == "user" and target_id and category in ("alias", "nickname", "profile", "identity", "relationship"):
+                from run.core_reply.service.rag_retrieval import extract_aliases_from_text
+                claimed_aliases = {a.casefold() for a in extract_aliases_from_text(content)}
+                if claimed_aliases:
+                    master_ids = self._get_master_ids() if hasattr(self, "_get_master_ids") else set()
+                    if master_ids and target_id not in master_ids and hasattr(self, "_get_master_aliases"):
+                        master_aliases = self._get_master_aliases(db)
+                        conflict = claimed_aliases & master_aliases
+                        if conflict:
+                            self._log(
+                                "[MaiReply RAG] 拦截将管理员专属外号 %s 误绑定到普通用户 target_id=%s: %s",
+                                sorted(conflict), target_id, content,
+                            )
+                            return
+
+                    if action == "ADD" and category in ("alias", "nickname"):
+                        dup_rows = db.execute(
+                            """
+                            SELECT id, text FROM memories
+                            WHERE scope=? AND namespace=? AND target_id=?
+                              AND fact_type='fact' AND ended IS NULL
+                              AND category IN ('alias', 'nickname')
+                            """,
+                            (fact_scope, self._namespace, target_id),
+                        ).fetchall()
+                        for rid, rtext in dup_rows:
+                            existing_aliases = {a.casefold() for a in extract_aliases_from_text(rtext or "")}
+                            if existing_aliases and claimed_aliases <= existing_aliases:
+                                db.execute("UPDATE memories SET updated_at=? WHERE id=?", (now, rid))
+                                self._log(
+                                    "[MaiReply RAG] Mem0 同外号事实已存在，跳过重复写入 scope=%s target=%s: %s",
+                                    fact_scope, target_name, content,
+                                )
+                                return
 
         # 1. 严格内容去重：检查该 scope 与 target 下是否已有完全相同文本的活跃事实
         # 若已有完全一致的有效事实，仅刷新 updated_at，保留已有 vector 不重置，彻底防止重复调用 Embedding

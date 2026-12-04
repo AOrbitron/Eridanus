@@ -17,7 +17,17 @@ from typing import List, Dict, Optional, Tuple, Any, Set
 import numpy as np
 
 from framework_common.utils.system_logger import get_logger
-from run.core_reply.service.memory_guard import is_bot_refusal_fact, is_conflict_refusal_episode
+from run.core_reply.service.memory_guard import (
+    GENERIC_NON_ALIAS_WORDS,
+    extract_bot_self_ids_from_text,
+    extract_denied_aliases,
+    is_bot_attributed_alias_fact,
+    is_bot_refusal_fact,
+    is_conflict_refusal_episode,
+    is_contaminated_slot_identity,
+    is_generic_non_alias,
+    strip_bot_self_mentions,
+)
 from run.core_reply.service.rag_query import build_query, terms as query_terms
 
 logger = get_logger(__name__)
@@ -25,24 +35,27 @@ logger = get_logger(__name__)
 RAG_PREFIX = "\n\n【长期记忆检索 (RAG Memory)】："
 
 ALIAS_PATTERNS = [
-    re.compile(r'(?:外号|别名|绰号|自称|别称|简称|又叫|也叫|人称|被称作|被称为|被叫作|大家都叫[我TA他她]?)[：:\s是为叫]*[“"\'‘]([^’”"\'\s,，。；;\n\r]{1,16})[’”"\'’]'),
+    re.compile(r'(?:外号|别名|绰号|自称|别称|简称|又叫|也叫|人称|被称作|被称为|被叫作|被称呼为|称呼为|大家都叫[我TA他她]?)[：:\s是为叫]*[“"\'‘「]([^’”"\'」\s,，。；;\n\r]{1,16})[’”"\'’」]'),
+    re.compile(r'被[^，。；;\n\r]{0,20}?(?:称为|称作|称呼为|叫作|叫做|昵称为)\s*[“"\'‘「]([^’”"\'」\s,，。；;\n\r]{1,16})[’”"\'’」]'),
+    re.compile(r'(?:称呼|称作|称为|称|叫作|叫做|叫)[^，。；;\n\r]{1,30}?为\s*[“"\'‘「]([^’”"\'」\s,，。；;\n\r]{1,16})[’”"\'’」]'),
     re.compile(r'(?:外号|别名|绰号|自称|别称|简称|又叫|也叫|人称|大家都叫[我TA他她]?)[：:\s是为叫]+([^’”"\'\s,，。；;\n\r]{1,16})'),
-    re.compile(r'[“"\'‘]([^’”"\'\s,，。；;\n\r]{1,16})[’”"\'’]\s*(?:这一特定称号|这一外号|这一称号|这个外号|这个别名|这一别称)'),
+    re.compile(r'[“"\'‘「]([^’”"\'」\s,，。；;\n\r]{1,16})[’”"\'’」]\s*(?:这一特定称号|这一外号|这一称号|这个外号|这个别名|这一别称)'),
 ]
 
-EXCLUDE_ALIAS_WORDS = {'用户', '群友', '机器人', 'Bot', 'bot', '管理员', '主人', '自己', '某人', '大家'}
+EXCLUDE_ALIAS_WORDS = set(GENERIC_NON_ALIAS_WORDS)
 
 
 def extract_aliases_from_text(text: str) -> List[str]:
-    """从文本中抽取可能的用户外号、别名与称谓。"""
+    """从文本中抽取可能的用户外号、别名与称谓（自动排除泛称与被否认的外号）。"""
     if not text:
         return []
+    denied = {a.casefold() for a in extract_denied_aliases(text)}
     found = set()
     for p in ALIAS_PATTERNS:
         for m in p.finditer(text):
             val = m.group(1).strip()
-            val = re.sub(r'^[，。、“”"\'‘]+|[，。、“”"\'’]+$', '', val).strip()
-            if val and 2 <= len(val) <= 12 and val not in EXCLUDE_ALIAS_WORDS:
+            val = re.sub(r'^[，。、“”"\'‘「]+|[，。、“”"\'’」]+$', '', val).strip()
+            if val and not is_generic_non_alias(val) and val.casefold() not in denied:
                 found.add(val)
     return list(found)
 
@@ -50,7 +63,7 @@ def extract_aliases_from_text(text: str) -> List[str]:
 def _legacy_group_alias(scope, category, text):
     return scope.startswith("user:") and (
         category in ("alias", "nickname") or
-        any(word in text for word in ("外号", "别名", "绰号", "昵称", "称呼")))
+        any(word in text for word in ("外号", "别名", "绰号", "昵称", "称呼", "被称为", "称作", "叫作", "戏称为")))
 
 
 def _tokenize_bm25(text: str) -> List[str]:
@@ -172,12 +185,42 @@ class EpisodeRetrieval:
         query: str,
         recent_context=None,
         now: Optional[float] = None,
+        bot_self_id: Any = None,
     ) -> str:
         now = time.time() if now is None else now
         is_group = group_id is not None
+        gid_str = str(group_id) if is_group else ""
         current_scope = self.scope_for(group_id, user_id)
         user_id_str = str(user_id) if user_id is not None else ""
         query_text = (query or "").strip()
+
+        bot_ids = set(self._known_bot_ids(bot_self_id)) if hasattr(self, "_known_bot_ids") else set()
+        bot_ids |= extract_bot_self_ids_from_text(query_text)
+        if isinstance(recent_context, list):
+            for item in recent_context:
+                if isinstance(item, dict):
+                    bot_ids |= extract_bot_self_ids_from_text(item.get("text") or item.get("content") or "")
+        if bot_ids and hasattr(self, "register_bot_self_id"):
+            self.register_bot_self_id(bot_ids)
+
+        clean_query_text = strip_bot_self_mentions(query_text, bot_self_ids=bot_ids).strip()
+        master_ids = self._get_master_ids() if hasattr(self, "_get_master_ids") else set()
+        try:
+            master_aliases = (
+                self._run_db(self._get_master_aliases)
+                if (master_ids and hasattr(self, "_get_master_aliases"))
+                else set()
+            )
+        except Exception:
+            master_aliases = set()
+
+        def _violates_master_alias(target_uid: str, fact_text: str, fact_cat: str) -> bool:
+            if not master_ids or not master_aliases or not target_uid or target_uid in master_ids:
+                return False
+            cat_l = str(fact_cat or "").lower()
+            if cat_l not in ("alias", "nickname", "profile", "identity", "relationship"):
+                return False
+            return any(a.casefold() in master_aliases for a in extract_aliases_from_text(fact_text))
 
         # -------------------------------------------------------------
         # 1. 作用域解析与群聊多发言人（Multi-Speaker）感知
@@ -195,29 +238,57 @@ class EpisodeRetrieval:
                     if isinstance(item, dict):
                         uid = str(item.get("user_id") or "").strip()
                         name = str(item.get("sender") or "").strip()
-                        if uid and uid != user_id_str and uid != "bot" and name != "Bot":
+                        if (
+                            uid
+                            and uid != user_id_str
+                            and uid != gid_str
+                            and uid not in bot_ids
+                            and uid not in ("bot", "global", "unknown")
+                            and name != "Bot"
+                        ):
                             if uid not in other_members:
                                 other_members[uid] = name
 
-            # (2) 从当前 query 中提取被 @ 或被提及的群成员
-            at_matches = re.findall(r"(?:qq=|[at@])(\d{5,12})", query_text)
-            for at_uid in at_matches:
-                if at_uid != user_id_str:
+            # (2) 从当前 query（已剥离 @机器人自身 标签）中提取被 @ 或被提及的非机器人群成员
+            for m in re.finditer(r"\[@([^\]，,]{1,40})[，,]\s*QQ[:：\s]*(\d{5,12})(?:[，,]\s*非机器人)?\]", clean_query_text):
+                m_name, at_uid = m.group(1).strip(), m.group(2).strip()
+                if at_uid not in ("0", user_id_str, gid_str) and at_uid not in bot_ids:
+                    other_members.setdefault(at_uid, m_name if m_name and not m_name.startswith("未知用户") else f"群友{at_uid}")
+            for at_uid in re.findall(r"(?:qq=|@)(\d{5,12})", clean_query_text, flags=re.IGNORECASE):
+                if at_uid not in ("0", user_id_str, gid_str) and at_uid not in bot_ids:
                     other_members.setdefault(at_uid, f"群友{at_uid}")
 
-            # (3) 补充拉取本群沉淀过事实的知名活跃群成员
+            # (3) 补充拉取本群沉淀过事实的知名活跃群成员（排除群自身、Bot自身与非法ID）
             def fetch_known_members(db):
                 return db.execute("""
                     SELECT DISTINCT target_id, target_name FROM memories
-                    WHERE scope=? AND namespace=? AND ended IS NULL AND fact_type='fact' AND target_id IS NOT NULL AND target_id != ? AND category != 'slang'
-                    LIMIT 6
-                """, (current_scope, self._namespace, user_id_str)).fetchall()
+                    WHERE scope=? AND namespace=? AND ended IS NULL AND fact_type='fact'
+                      AND target_id IS NOT NULL AND target_id != ''
+                      AND target_id != ? AND target_id != ?
+                      AND target_id NOT IN ('global', 'bot', 'unknown')
+                      AND category != 'slang'
+                    LIMIT 12
+                """, (current_scope, self._namespace, user_id_str, gid_str)).fetchall()
 
             try:
                 db_members = self._run_db(fetch_known_members)
+                added = 0
                 for mid, mname in db_members:
-                    if mid and str(mid) != user_id_str:
-                        other_members.setdefault(str(mid), mname or f"群友{mid}")
+                    mid_s = str(mid).strip()
+                    if (
+                        mid_s
+                        and mid_s.isdigit()
+                        and mid_s != user_id_str
+                        and mid_s != gid_str
+                        and mid_s not in bot_ids
+                    ):
+                        clean_mname = str(mname or "").strip()
+                        if not clean_mname or clean_mname in GENERIC_NON_ALIAS_WORDS:
+                            clean_mname = f"群友{mid_s}"
+                        other_members.setdefault(mid_s, clean_mname)
+                        added += 1
+                        if added >= 6:
+                            break
             except Exception:
                 pass
 
@@ -248,11 +319,16 @@ class EpisodeRetrieval:
             from contextlib import closing
             from pathlib import Path
             core_cfg = getattr(getattr(getattr(self, 'config', None), 'core_reply', None), 'config', {})
-            slot_path = core_cfg.get('sqlite', {}).get('impression_db_path', 'data/impression_store.db')
+            slot_path = core_cfg.get('sqlite', {}).get('impression_db_path', 'data/database/impression_store.db')
             path = Path(slot_path)
             if not path.is_file():
+                alt = Path('data/impression_store.db')
+                if not alt.is_file():
+                    return []
+                path = alt
+            owners = [u for u in [user_id_str, *other_members] if u and u not in bot_ids]
+            if not owners:
                 return []
-            owners = [user_id_str, *other_members]
             marks = ','.join('?' for _ in owners)
             try:
                 with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
@@ -269,17 +345,30 @@ class EpisodeRetrieval:
         try:
             for t_id, t_name, t_text, t_cat in [*self._run_db(fetch_alias_candidate_facts), *slot_alias_rows()]:
                 u_id = str(t_id).strip()
-                if (is_group and u_id == str(group_id)) or u_id in ('global', 'bot'):
+                if (
+                    not u_id
+                    or not u_id.isdigit()
+                    or (is_group and u_id == gid_str)
+                    or u_id in bot_ids
+                    or u_id in ('global', 'bot', 'unknown')
+                ):
+                    continue
+                if is_bot_attributed_alias_fact(t_text, t_cat) or is_contaminated_slot_identity(t_text, "user"):
+                    continue
+                if _violates_master_alias(u_id, t_text, t_cat):
                     continue
                 for alias in extract_aliases_from_text(t_text):
                     key = alias.casefold()
-                    alias_owners.setdefault(key, {})[u_id] = t_name or other_members.get(u_id, '') or u_id
+                    if master_ids and u_id not in master_ids and key in master_aliases:
+                        continue
+                    safe_name = t_name if (t_name and t_name not in GENERIC_NON_ALIAS_WORDS) else (other_members.get(u_id, '') or u_id)
+                    alias_owners.setdefault(key, {})[u_id] = safe_name
                     previous = known_alias_map.get(key)
                     if previous and previous['user_id'] != u_id:
                         ambiguous_aliases.add(key)
                     known_alias_map.setdefault(key, {
                         'alias': alias, 'user_id': u_id,
-                        'user_name': t_name or other_members.get(u_id, '') or u_id,
+                        'user_name': safe_name,
                         'fact_text': t_text.strip(),
                     })
             for key in ambiguous_aliases:
@@ -289,21 +378,23 @@ class EpisodeRetrieval:
 
         # 检查提问 query 或上下文是否包含已知外号（“知道大家说的是谁”）
         matched_user_ids = set()
+        match_target_query = clean_query_text or query_text
         for a_key, a_info in known_alias_map.items():
             alias_word = a_info["alias"]
-            if alias_word in query_text or (len(alias_word) >= 2 and a_key in query_text.lower()):
+            if alias_word in match_target_query or (len(alias_word) >= 2 and a_key in match_target_query.lower()):
                 m_uid = a_info["user_id"]
                 if m_uid not in matched_user_ids:
                     matched_user_ids.add(m_uid)
                     resolved_entities_in_query.append(a_info)
-                    if m_uid != user_id_str:
+                    if m_uid != user_id_str and m_uid not in bot_ids:
                         other_members.setdefault(m_uid, a_info["user_name"] or f"群友{m_uid}")
 
         # 组装群聊检索目标作用域
         if is_group:
             target_scopes = [current_scope, f"user:{user_id_str}", "agent:global"]
             for o_uid in list(other_members.keys())[:5]:
-                target_scopes.append(f"user:{o_uid}")
+                if o_uid not in bot_ids and o_uid != gid_str:
+                    target_scopes.append(f"user:{o_uid}")
 
         # 去重且保持顺序
         unique_scopes = []
@@ -342,13 +433,21 @@ class EpisodeRetrieval:
 
         for text, category in self._run_db(fetch_bot_background):
             text = text.strip()
-            if is_bot_refusal_fact(text):
+            if is_bot_refusal_fact(text) or is_bot_attributed_alias_fact(text, category or ""):
                 continue
+            if "把人记混" in text:
+                continue
+            if (is_group or (master_ids and user_id_str not in master_ids)) and master_aliases:
+                low_t = text.casefold()
+                if any(ma in low_t for ma in master_aliases) and any(
+                    k in text for k in ("每天等", "离不开", "恋人", "专属妈妈", "猪咪排行榜", "关系亲密")
+                ):
+                    continue
             if text and ("agent:global", text) not in seen_texts:
                 seen_texts.add(("agent:global", text))
                 bot_facts.append((1.0, text))
 
-        if user_id_str:
+        if user_id_str and user_id_str not in bot_ids:
             def fetch_user_background_facts(db):
                 return db.execute("""
                     SELECT id, scope, text, created, ended, user_id, fact_type, category, target_id, target_name
@@ -366,26 +465,42 @@ class EpisodeRetrieval:
                       created DESC
                     LIMIT ?
                 """, (f"user:{user_id_str}", current_scope, user_id_str, self._namespace,
-                       user_background_limit)).fetchall()
+                       max(user_background_limit * 3, 16))).fetchall()
 
             try:
                 bg_rows = self._run_db(fetch_user_background_facts)
+                seen_speaker_aliases: Set[str] = set()
                 for r in bg_rows:
-                    if is_group and _legacy_group_alias(r[1], r[7], r[2]):
+                    if len(current_speaker_facts) >= user_background_limit:
+                        break
+                    r_scope, r_text, r_cat = r[1], (r[2] or "").strip(), (r[7] or "").lower()
+                    if not r_text:
                         continue
-                    t = r[2].strip()
-                    if is_bot_refusal_fact(t):
+                    if is_group and _legacy_group_alias(r_scope, r_cat, r_text):
                         continue
+                    if is_bot_refusal_fact(r_text) or is_bot_attributed_alias_fact(r_text, r_cat):
+                        continue
+                    if _violates_master_alias(user_id_str, r_text, r_cat):
+                        continue
+                    if r_cat in ("alias", "nickname"):
+                        if extract_denied_aliases(r_text):
+                            continue
+                        extracted = {a.casefold() for a in extract_aliases_from_text(r_text)}
+                        if extracted and extracted <= seen_speaker_aliases:
+                            continue
+                        seen_speaker_aliases |= extracted
                     t_name = r[9] or user_id_str
-                    if t and (user_id_str, t) not in seen_texts:
-                        seen_texts.add((user_id_str, t))
-                        current_speaker_facts.append((1.0, t_name, t))
+                    if (user_id_str, r_text) not in seen_texts:
+                        seen_texts.add((user_id_str, r_text))
+                        current_speaker_facts.append((1.0, t_name, r_text))
             except Exception as exc:
                 self._warn(f"[MaiReply RAG] 读取用户背景事实失败: {exc}")
 
         # 群聊环境下，拉取其他在场/被提及/外号命中的群成员基础档案与外号
         if is_group and other_members:
             for o_uid in list(other_members.keys())[:5]:
+                if o_uid in bot_ids or o_uid == gid_str:
+                    continue
                 def fetch_other_bg(db, uid=o_uid):
                     return db.execute("""
                         SELECT target_id, target_name, text, scope, category FROM memories
@@ -396,18 +511,26 @@ class EpisodeRetrieval:
                         ORDER BY 
                           CASE WHEN category IN ('profile', 'identity', 'alias', 'nickname') THEN 0 ELSE 1 END,
                           created DESC
-                        LIMIT 1
+                        LIMIT 5
                     """, (f"user:{uid}", current_scope, uid, self._namespace)).fetchall()
                 try:
                     o_rows = self._run_db(fetch_other_bg)
                     for _, t_name, t_text, t_scope, t_category in o_rows:
                         if _legacy_group_alias(t_scope, t_category, t_text):
                             continue
-                        t_text = t_text.strip()
-                        if t_text and o_uid not in other_members_best and (o_uid, t_text) not in seen_texts:
+                        t_text = (t_text or "").strip()
+                        if (
+                            not t_text
+                            or is_bot_refusal_fact(t_text)
+                            or is_bot_attributed_alias_fact(t_text, t_category or "")
+                            or _violates_master_alias(o_uid, t_text, t_category or "")
+                        ):
+                            continue
+                        if o_uid not in other_members_best and (o_uid, t_text) not in seen_texts:
                             seen_texts.add((o_uid, t_text))
                             display_name = other_members.get(o_uid, t_name or f"群友{o_uid}")
                             other_members_best[o_uid] = (0.85, display_name, t_text)
+                            break
                 except Exception:
                     pass
 
@@ -430,7 +553,10 @@ class EpisodeRetrieval:
         # -------------------------------------------------------------
         # 2. 对话窗口上下文规划与单次批量双路 Query Embedding
         # -------------------------------------------------------------
-        plan = build_query(query_text, user_id_str, recent_context or [], now, config=cfg, is_group=is_group)
+        plan = build_query(
+            query_text, user_id_str, recent_context or [], now,
+            config=cfg, is_group=is_group, bot_self_ids=bot_ids,
+        )
         raw_vec = None
         ctx_vec = None
         if query_text:
@@ -521,8 +647,12 @@ class EpisodeRetrieval:
                     fact_type = row[7] or "episode"
                     row_cat = row[8] or ""
                     row_txt = (row[2] or "").strip()
-                    if fact_type == "fact" and is_bot_refusal_fact(row_txt):
-                        continue
+                    row_tid = str(row[9] or "").strip()
+                    if fact_type == "fact":
+                        if row_tid in bot_ids or is_bot_refusal_fact(row_txt) or is_bot_attributed_alias_fact(row_txt, row_cat):
+                            continue
+                        if _violates_master_alias(row_tid, row_txt, row_cat):
+                            continue
                     if fact_type != "fact" and (row_cat == "conflict" or is_conflict_refusal_episode(row_txt)):
                         continue
                     eff_rec_weight = recency_weight if fact_type == "episode" else (recency_weight * 0.3)
@@ -552,25 +682,37 @@ class EpisodeRetrieval:
             seen_texts.add(memory_key)
 
             if fact_type == "fact":
-                if is_bot_refusal_fact(text):
+                row_cat = (r[8] or "").lower()
+                if (
+                    target_id in bot_ids
+                    or is_bot_refusal_fact(text)
+                    or is_bot_attributed_alias_fact(text, row_cat)
+                ):
                     continue
                 if scope == "agent:global":
-                    if target_id == "global" and r[8] not in ("relationship", "alias", "nickname"):
+                    if target_id == "global" and row_cat not in ("relationship", "alias", "nickname") and "把人记混" not in text:
                         bot_facts.append((sim, text))
                     continue
                 # 当前互动发言者
                 if target_id == user_id_str:
-                    current_speaker_facts.append((sim, target_name, text))
-                # 群内其他成员（每人保留相似度最高的1句精炼认知，节省Token）
-                elif scope.startswith("user:") or (target_id and target_id in other_members):
-                    mid = target_id if (target_id and target_id in other_members) else scope.replace("user:", "")
+                    if not _violates_master_alias(user_id_str, text, row_cat):
+                        current_speaker_facts.append((sim, target_name, text))
+                # 群内其他成员（严格归属到对应成员ID，绝不匿名落入 group_facts！）
+                elif scope.startswith("user:") or (
+                    target_id and target_id != gid_str and target_id not in ("global", "bot", "unknown") and target_id.isdigit()
+                ):
+                    mid = target_id if (target_id and target_id.isdigit()) else scope.replace("user:", "")
+                    if not mid or mid in bot_ids or mid == gid_str:
+                        continue
+                    if _violates_master_alias(mid, text, row_cat):
+                        continue
                     display_name = other_members.get(mid, target_name or f"群友{mid}")
                     if mid not in other_members_best or sim > other_members_best[mid][0]:
                         other_members_best[mid] = (sim, display_name, text)
-                elif scope.startswith("group:"):
+                elif scope.startswith("group:") and (not target_id or target_id == gid_str):
                     group_facts.append((sim, target_name, text))
                 else:
-                    continue  # Unowned facts must never become speaker identity.
+                    continue  # Unowned or malformed facts must never become speaker identity.
             else:
                 episodes.append((sim, text))
 
@@ -671,7 +813,7 @@ class EpisodeRetrieval:
         # 5.5 历史对话片段（近期对话原型）
         if episodes:
             lines = []
-            header = "【相关历史对话片段（参考）】：\n"
+            header = "【相关历史对话片段（仅供参考，注意每行发言者姓名与ID，禁止将历史片段中其他人的外号或称呼套用到当前发言者）】：\n"
             cur_len = len(header)
             for _, t in episodes:
                 compact = " ".join(t.splitlines())

@@ -1,6 +1,8 @@
 ﻿import httpx
 from typing import Union, List, Dict, Any
 
+from run.core_reply.service.reply_processor import strip_thinking
+
 
 async def simplified_chat(base_url: str, prompt: Union[str, List[Dict[str, Any]]], model: str, api_key: str, system_prompt: str = "") -> str:
     headers = {
@@ -28,4 +30,4 @@ async def simplified_chat(base_url: str, prompt: Union[str, List[Dict[str, Any]]
         resp = await client.post(f"{base_url.rstrip('/')}/chat/completions", json=data)
         resp.raise_for_status()
         content = resp.json()
-        return content["choices"][0]["message"]["content"]
+        return strip_thinking(content["choices"][0]["message"]["content"])

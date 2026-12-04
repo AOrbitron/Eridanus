@@ -543,6 +543,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                         await engine.rag_memory.observe(
                             event.group_id, event.user_id, user_name, message_context_text,
                             message_id=getattr(event, "message_id", None),
+                            bot_self_id=getattr(event, "self_id", None) or getattr(bot, "id", None),
                         )
                     # 只有在群记忆启用且该群允许时，才进行群记忆 tick
                     if engine.impression_updater.is_group_memory_enabled(event.group_id):

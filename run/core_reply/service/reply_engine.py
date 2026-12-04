@@ -251,6 +251,7 @@ class ReplyEngine:
         is_group = isinstance(event, GroupMessageEvent) or bool(getattr(event, "group_id", None))
         group_id: Optional[int] = getattr(event, "group_id", None) if is_group else None
         user_id: int = event.user_id
+        effective_bot_id = getattr(event, "self_id", None) or getattr(bot, "id", None)
 
         # ---------- 权限检查
         perm_cfg = self.cfg.core_reply.config.get("permission", {})
@@ -336,7 +337,9 @@ class ReplyEngine:
             if rag_active:
                 recent_context = self.context._load_group_window(group_id) if is_group else trimmed_history
                 memory_recall = self.rag_memory.recall(
-                    group_id, user_id, final_text, recent_context=recent_context,
+                    group_id, user_id, final_text,
+                    recent_context=recent_context,
+                    bot_self_id=effective_bot_id,
                 )
                 knowledge = self.rag_memory.knowledge
                 if knowledge is None:
@@ -518,6 +521,7 @@ class ReplyEngine:
                     group_id, user_id, user_name, effective_user_text,
                     "||".join(all_sent_segments), bot_name=bot_name,
                     message_id=getattr(event, "message_id", None),
+                    bot_self_id=effective_bot_id,
                 )
                 rag_turn_recorded = True
 
@@ -557,8 +561,11 @@ class ReplyEngine:
             if rag_active and not rag_turn_recorded:
                 # 回复失败/被抢占时仍保留真实用户发言，不虚构一轮已完成对话。
                 try:
-                    await self.rag_memory.observe(group_id, user_id, user_name, final_text,
-                                                  message_id=getattr(event, "message_id", None))
+                    await self.rag_memory.observe(
+                        group_id, user_id, user_name, final_text,
+                        message_id=getattr(event, "message_id", None),
+                        bot_self_id=effective_bot_id,
+                    )
                 except Exception as exc:
                     logger.warning("[MaiReply RAG] 未完成对话的用户消息缓冲失败 (%s)", type(exc).__name__)
             # 任务结束（无论正常/取消/异常）时从抢占表注销自身，并释放全局信号量

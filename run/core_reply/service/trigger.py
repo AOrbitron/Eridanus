@@ -16,6 +16,7 @@ from typing import Tuple, Dict, List, Optional, Any
 from developTools.event.events import GroupMessageEvent, PrivateMessageEvent
 from developTools.message.message_components import At, Text
 from run.core_reply.service.message_identity import render_message_text, sender_display_name
+from run.core_reply.service.reply_processor import strip_thinking
 from developTools.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -376,6 +377,7 @@ class TriggerChecker:
                 resp.raise_for_status()
                 result_text = resp.json()["choices"][0]["message"]["content"]
 
+            result_text = strip_thinking(result_text)
             logger.info(f"[Trigger LLM Window] 窗口({total}条) 判断结果: {result_text.strip()}")
 
             # =========================================================

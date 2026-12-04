@@ -28,13 +28,13 @@ GROUP_IMP_TRIGGER_MSGS = 10  # 每累计 N 条群消息触发一次群印象更�
 GROUP_IMP_MAX_CHARS = 400    # 群印象最大字数
 
 # 阶段1：专属硬事实提取与记忆槽位维护提示词（专注 Tool Calling）
-MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE = """你是一个严谨客观的事实与记忆分析专家。审查对话，提取用户【{user_name}】的长期硬事实；只有提供Bot全局记忆工具时才可更新Bot自身经历。仅调用本次提供的工具。
+MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE = """你是一个严谨客观的事实与记忆分析专家。审查对话，提取用户【{user_name} (ID: {user_id})】的长期硬事实；只有提供Bot全局记忆工具时才可更新Bot自身经历。仅调用本次提供的工具。
 
 【你和TA的最新对话记录】：
 {history_text}
 
 ---
-【用户 {user_name} 当前的固定硬事实槽位（1-{user_slot_count}）】：
+【用户 {user_name} (ID: {user_id}) 当前的固定硬事实槽位（1-{user_slot_count}）】：
 {user_slots_text}
 
 ---
@@ -56,7 +56,7 @@ MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE = """你是一个严谨客观的事实与记
 
 ---
 【执行指令（严谨判定，杜绝瞬时噪音）】：
-1. 仔细阅读最新对话，提取用户【{user_name}】真实确凿的长期客观事实：
+1. 仔细阅读最新对话，提取用户【{user_name} (ID: {user_id})】真实确凿的长期客观事实：
    - 【严格区分长期事实与临时瞬态】：严禁将“此刻在工位”、“今天在摸鱼”、“正在吃外卖”、“准备去洗澡”、“在排队”、“在路上”等几小时内即失效的即时动作写入记忆槽位！此类日常报备与临时动作直接判定为【无事实更新】，绝不调用工具！
    - 【仅限长期稳定特征或重大阶段焦点】：只有城市常住地、特定忌口、长期爱好，或持续数周到数月的重大现实焦点（如“大四在准备毕业设计”、“备考今年年底考研”）才记入槽位。
    - 内容要求：纯客观、事实化、精炼准确（建议30-80字），明确包含具体事实。切勿抒情或写主观评价！
@@ -64,6 +64,10 @@ MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE = """你是一个严谨客观的事实与记
 3. 如果对话中提及了Bot自己的独立生活事件，可调用 `set_global_memory_slot(slot_id, content)` 更新Bot全局槽位。
 4. 如果审查后确认本轮对话完全没有任何新的长期硬事实需要沉淀（例如纯日常寒暄、临时状态报备、表情包、无任何新事实），不要调用工具，直接回复【无事实更新】。
 5. 【严格禁止写入“Bot拒绝/冲突/风控”态度】：绝对禁止将Bot某次拒绝用户请求、因风控或模型拒答导致的争执、以及“Bot拒绝X/不接受Y/互动界限为…”等拒绝性边界写入任何用户槽位（尤其是槽位7[契约约定承诺]）或Bot全局槽位！若旧槽位中误存了此类拒绝性内容且不再需要，请调用 clear_* 清空或用正向客观事实覆盖。
+6. 【严格禁止身份错认与外号污染】：
+   - 绝对禁止仅因Bot在回复中称呼该用户为某个外号（如“被Bot称为XX”），就将该外号写入用户槽位！Bot可能叫错人或口误。
+   - 普通用户若仅在聊天中提及Bot的管理员/开发者或其他群友，绝对禁止将管理员或他人写入该用户的槽位1[基础个人档案]或槽位6[重要人际社会]！
+   - 若旧槽位中误存了“被Bot称为XX”或错认的管理员关联，请调用 `clear_user_memory_slot(slot_id)` 清空。
 """
 
 GLOBAL_SLOT_EXTRACT_PROMPT_TEMPLATE = """审查以下对话，仅提取Bot自身独立生活经历、稳定偏好和重大状态变化，更新Bot全局记忆槽位。普通用户的昵称、撒娇、闲聊、临时状态，以及Bot某次拒绝用户/风控报错/争执边界均不属于Bot自我记忆，严禁写入。无新事实则回复【无事实更新】。
@@ -103,6 +107,7 @@ GROUP_MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE = """你是一个严谨客观的社群
 【执行指令】：
 1. 仔细阅读最新群聊片段。如果发现涉及本群社群特征、专属黑话名梗、群规雷区、热门话题、近期大事件或Bot在本群角色的客观事实，必须调用工具 set_group_memory_slot(slot_id, content) 写入或更新对应槽位！
    - 内容要求：纯客观、事实化、精炼准确（建议30-80字），突出群集体特征与事实。切勿个人化臆断或空洞抒情！
+   - 【人物外号必须绑定ID】：若在槽位3或槽位6中记录特定群成员的外号、称呼或角色定位，必须明确附带其 `(ID: 数字ID)`，严禁将Bot口误认错人的称呼写入群槽位！
 2. 如果旧槽位信息被明确更正或失效，调用更新覆盖或调用 clear_group_memory_slot(slot_id) 清空。
 3. 如果审查后确认本轮群聊片段完全没有任何新的社群特征或群维度事实需要沉淀，不要调用工具，直接回复【无事实更新】。
 """
@@ -525,6 +530,7 @@ class ImpressionUpdater:
             if self._ctx.memory_slots.enable:
                 prompt = MEMORY_SLOT_EXTRACT_PROMPT_TEMPLATE.format(
                     user_name=user_name,
+                    user_id=user_id,
                     history_text=history_text,
                     user_slots_text=user_slots_text,
                     global_slots_text=global_slots_text or "（已关闭）",
@@ -734,7 +740,7 @@ class ImpressionUpdater:
             recent = history[-8:]
             lines = []
             for msg in recent:
-                role = user_name if msg["role"] == "user" else bot_name
+                role = f"{user_name} (ID: {user_id})" if msg["role"] == "user" else f"{bot_name} (Bot)"
                 content = msg["content"]
                 if isinstance(content, list):
                     content = next((p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"), "")

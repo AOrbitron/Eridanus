@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
+from run.core_reply.service.memory_guard import extract_bot_self_ids_from_text, strip_bot_self_mentions
+
 
 TOPICS = (
     ("菜馆", "餐馆", "餐厅", "饭店", "吃饭", "用餐", "restaurant", "dinner"),
@@ -100,12 +102,21 @@ class QueryPlan:
     ambiguous_person: bool
 
 
-def build_query(query, user_id, context, now, config=None, is_group=False):
+def build_query(query, user_id, context, now, config=None, is_group=False, bot_self_ids=None):
     config = config or {}
     query = str(query).strip()
-    deictic = bool(DEICTIC.search(query))
-    explicit_id = re.search(r"(?:用户ID|ID|QQ)[:：\s]*(\d+)", query, re.I)
-    owner = explicit_id[1] if explicit_id else None
+    bot_ids = {str(x).strip() for x in (bot_self_ids or ()) if x is not None and str(x).strip()}
+    bot_ids |= extract_bot_self_ids_from_text(query)
+    clean_query = strip_bot_self_mentions(query, bot_self_ids=bot_ids).strip()
+    effective_query = clean_query or query
+
+    deictic = bool(DEICTIC.search(effective_query))
+    owner = None
+    for m in re.finditer(r"(?:用户ID|ID|QQ)[:：\s]*(\d+)", clean_query, re.I):
+        cand = m.group(1)
+        if cand != "0" and cand not in bot_ids:
+            owner = cand
+            break
     # Match nicknames only when unambiguous within this scope's recent context.
     names = {}
     for item in context:
@@ -113,18 +124,23 @@ def build_query(query, user_id, context, now, config=None, is_group=False):
             continue
         name = str(item.get("speaker", item.get("sender", "")))
         uid = item.get("user_id")
-        if name and uid is not None and name in query and not re.search(r"(?:我|我们)(?:和|跟|与)" + re.escape(name), query):
+        if uid is not None and str(uid) in bot_ids:
+            continue
+        if name and uid is not None and name in effective_query and not re.search(r"(?:我|我们)(?:和|跟|与)" + re.escape(name), effective_query):
             names.setdefault(name, set()).add(str(uid))
     ambiguous_person = owner is None and (any(len(ids) > 1 for ids in names.values()) or len(names) > 1)
     if owner is None:
         matches = {next(iter(ids)) for ids in names.values() if len(ids) == 1}
         if len(matches) == 1:
             owner = matches.pop()
-    collective = bool(re.search(r"大家|群里|谁|有人|我们|everyone|who", query, re.I))
-    if owner is None and not ambiguous_person and (not is_group or (not collective and (deictic or re.search(r"(?:^|[，。！？\s])我|我的|我上|我之|我去", query)))):
+    collective = bool(
+        re.search(r"大家|群里|有人|我们|everyone|who", effective_query, re.I)
+        or ("谁" in effective_query and not re.search(r"(?:^|[，。！？\s])我是谁", effective_query))
+    )
+    if owner is None and not ambiguous_person and (not is_group or (not collective and (deictic or re.search(r"(?:^|[，。！？\s])我|我的|我上|我之|我去", effective_query)))):
         owner = str(user_id)
-    keywords = terms(query)
-    labels = topic_labels(query)
+    keywords = terms(effective_query)
+    labels = topic_labels(effective_query)
     selected = []
     last_user = None
     normalized = []
@@ -150,7 +166,7 @@ def build_query(query, user_id, context, now, config=None, is_group=False):
         max_ctx = max(1, int(config.get("context_messages", 4)))
         selected = [(role, text[:300]) for role, text in reversed(normalized[-max_ctx:])]
     selected.reverse()
-    grounded = query
+    grounded = effective_query
     if labels:
         grounded += "\n相关话题：" + "; ".join(labels)
     if selected:
@@ -158,5 +174,5 @@ def build_query(query, user_id, context, now, config=None, is_group=False):
         grounded += "\n当前对话线索（仅辅助定位，不是历史事实）：\n" + "\n".join(
             ("Bot说：" if role == "assistant" else "用户说：") + text for role, text in selected
         )[-limit:]
-    return QueryPlan(grounded[:4000], query, owner, time_window(query, now), deictic,
+    return QueryPlan(grounded[:4000], effective_query, owner, time_window(effective_query, now), deictic,
                      frozenset(keywords), len(selected), skip, ambiguous_person)

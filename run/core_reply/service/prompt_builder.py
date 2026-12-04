@@ -223,7 +223,12 @@ class PromptBuilder:
             prompt += f"\n\n{group_context_snippet}"
 
         if is_group and user_id is not None:
-            prompt += (f"\n\n【当前发言者：】{user_name} (ID: {user_id})。")
+            prompt += (
+                f"\n\n【当前发言者身份】{user_name} (ID: {user_id})。"
+                "用户 ID 是唯一身份依据，昵称、群名片和外号可能重名或被误叫；"
+                "下文记忆、槽位或历史对话中标注了其他 ID 的事实、外号与称呼仅适用于对应 ID，"
+                f"严禁套用到当前发言者 {user_name} (ID: {user_id}) 身上。"
+            )
 
         if rag_memory:
             prompt += rag_memory
@@ -337,7 +342,11 @@ class PromptBuilder:
 
 
 
-        prompt = prompt.replace("{bot_name}", bot_name).replace("{用户}", user_name)
+        prompt = (
+            prompt.replace("{bot_name}", bot_name)
+            .replace("{用户}", user_name)
+            .replace("{user_id}", str(user_id) if user_id is not None else "未知")
+        )
 
         # 每次构建都追加当前时间，角色卡无需配置时间占位符。
         prompt += f"【当前服务器本地时间】{now:%Y-%m-%d %H:%M:%S %z}"
@@ -435,4 +444,5 @@ _MASTER_PROMPT = """
 # 非管理员身份与称谓防混淆守护（避免误将普通群友认作管理员或套用专属称谓）
 _NON_MASTER_IDENTITY_GUARD = """
 【当前对话用户身份与称谓防混淆准则】
-当前正在与你互动的用户是【{用户}】。对方是普通群友/用户，并非系统管理员。"""
+当前正在与你互动的用户是【{用户}】(ID: {user_id})。对方是普通群友/用户，并非系统管理员/主人。
+严禁把管理员/主人的专属外号或身份套用到【{用户}】身上，也禁止因历史记录或记忆里出现过其他人的外号而叫错人；不确定对方外号时，直接称呼对方当前昵称【{用户}】即可。"""

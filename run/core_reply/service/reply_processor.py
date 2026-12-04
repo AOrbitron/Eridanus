@@ -17,6 +17,49 @@ _TYPO_MAP = {
 }
 _SPLIT_PUNCTUATIONS =["。", "！", "？", "…", "...", "\n", "~", "～"]
 
+_THINK_TAG_NAMES = r"(?:think|thinking|thought|reasoning|analysis|inner_monologue|scratchpad|antthinking)"
+_PAIRED_THINK_PATTERNS = (
+    re.compile(rf"<{_THINK_TAG_NAMES}\b[^>]*>[\s\S]*?</{_THINK_TAG_NAMES}\s*>", re.IGNORECASE),
+    re.compile(r"<\|(?:begin_of_)?thought\|>[\s\S]*?<\|(?:/|end_of_)thought\|>", re.IGNORECASE),
+    re.compile(r"◁think▷[\s\S]*?◁/think▷", re.IGNORECASE),
+)
+_ORPHAN_CLOSE_THINK_RE = re.compile(
+    rf"(?:</{_THINK_TAG_NAMES}\s*>|<\|(?:/|end_of_)thought\|>|◁/think▷)",
+    re.IGNORECASE,
+)
+_UNCLOSED_OPEN_THINK_RE = re.compile(
+    rf"(?:<{_THINK_TAG_NAMES}\b[^>]*>|<\|(?:begin_of_)?thought\|>|◁think▷)[\s\S]*$",
+    re.IGNORECASE,
+)
+
+
+def strip_thinking(text: str) -> str:
+    """自动过滤模型输出中的思考过程（含标准闭合块、缺失开标签的残留 </think>、多重闭合及未闭合开标签）。"""
+    if not text or not isinstance(text, str):
+        return "" if text is None else str(text)
+
+    cleaned = text
+    # 1. 循环移除所有成对的思考标签块（兼容嵌套/多段思考）
+    while True:
+        prev = cleaned
+        for pat in _PAIRED_THINK_PATTERNS:
+            cleaned = pat.sub("", cleaned)
+        if cleaned == prev:
+            break
+
+    # 2. 若仍存在未配对的闭合标签（如模型省略开头 <think> 或连续输出多个 </think>），
+    #    截断至最后一个闭合标签之后，丢弃前面全部思考内容
+    last_close = None
+    for match in _ORPHAN_CLOSE_THINK_RE.finditer(cleaned):
+        last_close = match
+    if last_close is not None:
+        cleaned = cleaned[last_close.end():]
+
+    # 3. 若末尾存在未闭合的思考开标签（如思考中途触发 max_tokens 截断），丢弃未闭合部分
+    cleaned = _UNCLOSED_OPEN_THINK_RE.sub("", cleaned)
+
+    return cleaned.strip()
+
 def clean_markdown(text: str) -> str:
     text = re.sub(r"\*{1,3}(.+?)\*{1,3}", r"\1", text)
     text = re.sub(r"_{1,3}(.+?)_{1,3}", r"\1", text)
@@ -107,7 +150,10 @@ class ReplyProcessor:
 
     def process(self, raw_reply: str) -> List[str]:
         if not raw_reply: return[]
-        text = clean_markdown(raw_reply)
+        text = strip_thinking(raw_reply)
+        if not text:
+            return []
+        text = clean_markdown(text)
         segments = split_message(text, self.split_threshold) if self.split_threshold > 0 else [text]
         if segments and self.typo_probability > 0:
             segments[0] = apply_typo(segments[0], self.typo_probability)

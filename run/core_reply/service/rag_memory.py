@@ -14,8 +14,13 @@ import httpx
 import numpy as np
 
 from framework_common.utils.system_logger import get_logger
+from run.core_reply.service.memory_guard import (
+    get_configured_master_ids,
+    is_bot_attributed_alias_fact,
+    is_bot_refusal_fact,
+)
 from run.core_reply.service.rag_archive import EpisodeArchive
-from run.core_reply.service.rag_retrieval import EpisodeRetrieval, RAG_PREFIX
+from run.core_reply.service.rag_retrieval import EpisodeRetrieval, RAG_PREFIX, extract_aliases_from_text
 
 logger = get_logger(__name__)
 
@@ -75,6 +80,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
         self._embedding_http_state = threading.local()
         self._embedding_batch_limit = 0
         self._generation = 0
+        self._bot_self_ids = set()
 
         self._init_retrieval()
         self._init_archive(config)
@@ -216,6 +222,51 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
 
     def scope_for(self, group_id: Optional[str], user_id: Any) -> str:
         return f"group:{group_id}" if group_id is not None else f"private:{user_id}"
+
+    def register_bot_self_id(self, bot_self_id: Any) -> None:
+        if bot_self_id is None:
+            return
+        ids = bot_self_id if isinstance(bot_self_id, (set, frozenset, list, tuple)) else (bot_self_id,)
+        store = getattr(self, "_bot_self_ids", None)
+        if store is None:
+            store = set()
+            self._bot_self_ids = store
+        for item in ids:
+            s = str(item).strip()
+            if s and s not in ("0", "None"):
+                store.add(s)
+
+    def _known_bot_ids(self, extra: Any = None) -> set:
+        if extra is not None:
+            self.register_bot_self_id(extra)
+        return set(getattr(self, "_bot_self_ids", None) or ())
+
+    def _get_master_ids(self) -> set:
+        return get_configured_master_ids(getattr(self, "config", None))
+
+    def _get_master_aliases(self, db) -> set:
+        """Collect active aliases explicitly owned by configured master ID(s)."""
+        master_ids = self._get_master_ids()
+        if not master_ids:
+            return set()
+        marks = ",".join("?" for _ in master_ids)
+        rows = db.execute(
+            f"""
+            SELECT text, target_name FROM memories
+            WHERE namespace=? AND fact_type='fact' AND ended IS NULL
+              AND target_id IN ({marks})
+              AND category IN ('alias', 'nickname', 'profile', 'identity')
+            """,
+            [self._namespace, *sorted(master_ids)],
+        ).fetchall()
+        aliases = set()
+        for text, tname in rows:
+            for a in extract_aliases_from_text(text or ""):
+                aliases.add(a.casefold())
+            tname_s = str(tname or "").strip()
+            if tname_s and 2 <= len(tname_s) <= 12:
+                aliases.add(tname_s.casefold())
+        return aliases
 
     def record_bot_experience(self, content: str, category: str = "qzone_daily") -> bool:
         """Store a Bot-owned experience independently of user/group conversation archives."""
@@ -550,16 +601,24 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
         if not self.allowed(group_id) or self._db is None:
             return ""
         uid = str(user_id)
+        if uid in self._known_bot_ids():
+            return ""
         scope = self.scope_for(group_id, user_id)
         def fetch(db):
             return db.execute("""
-                SELECT text FROM memories
+                SELECT text, category FROM memories
                 WHERE scope IN (?, ?) AND namespace=? AND target_id=?
                   AND fact_type='fact' AND ended IS NULL
                 ORDER BY created DESC, text
             """, (scope, f"user:{uid}", self._namespace, uid)).fetchall()
         rows = await asyncio.to_thread(self._run_db, fetch)
-        return "\n".join(dict.fromkeys(row[0].strip() for row in rows if row[0] and row[0].strip()))
+        cleaned = []
+        for text, category in rows:
+            t = (text or "").strip()
+            if not t or is_bot_refusal_fact(t) or is_bot_attributed_alias_fact(t, category or ""):
+                continue
+            cleaned.append(t)
+        return "\n".join(dict.fromkeys(cleaned))
 
     async def clear(self, group_id: Optional[str] = None, user_id: Any = None) -> int:
         """清除指定群或指定用户的 RAG 记忆（含未归档缓冲与 SQLite memories 记录）。"""
@@ -594,7 +653,20 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
             ).rowcount,
         )
 
-    async def recall(self, group_id: Optional[str], user_id: Any, query: str, recent_context=None, now=None) -> str:
+    async def recall(
+        self,
+        group_id: Optional[str],
+        user_id: Any,
+        query: str,
+        recent_context=None,
+        now=None,
+        bot_self_id: Any = None,
+    ) -> str:
         if not self.allowed(group_id):
             return ""
-        return await self._recall(group_id, user_id, query, recent_context=recent_context, now=now)
+        if bot_self_id is not None:
+            self.register_bot_self_id(bot_self_id)
+        return await self._recall(
+            group_id, user_id, query,
+            recent_context=recent_context, now=now, bot_self_id=bot_self_id,
+        )

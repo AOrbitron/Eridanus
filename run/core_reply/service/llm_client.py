@@ -24,6 +24,7 @@ from run.core_reply.service.exceptions import (
     validate_response_content,
     validate_response_model,
 )
+from run.core_reply.service.reply_processor import strip_thinking
 
 from framework_common.utils.system_logger import get_logger
 from framework_common.framework_util.yamlLoader import YAMLManager  # 【新增】引入框架配置管理器
@@ -159,7 +160,8 @@ class LLMClient:
                         full_text += chunk
 
                 self._validate_response_content(full_text)
-                return full_text.strip() if full_text else None
+                cleaned_full = strip_thinking(full_text)
+                return cleaned_full if cleaned_full else None
             except LLMResponseError:
                 raise
             except Exception as e:
@@ -256,21 +258,23 @@ class LLMClient:
 
                 if round_text:
                     self._validate_response_content(round_text)
-                    yield round_text
+                cleaned_round_text = strip_thinking(round_text)
+                if cleaned_round_text:
+                    yield cleaned_round_text
 
                 if not is_tool_call:
                     return
 
-                if round_text.strip() and on_intermediate_text:
-                    await on_intermediate_text(round_text)
+                if cleaned_round_text and on_intermediate_text:
+                    await on_intermediate_text(cleaned_round_text)
 
                 tool_calls_list =[tool_calls_dict[k] for k in sorted(tool_calls_dict.keys())]
                 if self.enable_thought_signature:
                     for tc in tool_calls_list:
                         if not any(k in tc for k in ("thought_signature", "signature", "thoughtSignature")):
                             tc["thought_signature"] = DUMMY_THOUGHT_SIGNATURE
-                full_messages.append({"role": "assistant", "content": round_text or None, "tool_calls": tool_calls_list})
-                tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls_list, tools, bot, event, continue_on_none=not round_text.strip())
+                full_messages.append({"role": "assistant", "content": cleaned_round_text or None, "tool_calls": tool_calls_list})
+                tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls_list, tools, bot, event, continue_on_none=not cleaned_round_text)
 
                 if not should_continue:
                     return
@@ -314,29 +318,35 @@ class LLMClient:
                         parts = candidate.get("content", {}).get("parts",[])
 
                         for part in parts:
+                            if part.get("thought") is True:
+                                continue
                             if "text" in part:
                                 round_text_parts.append(part["text"])
-                                yield part["text"]
                             elif "functionCall" in part:
                                 is_tool_call = True
                                 func_call_parts_accum.append(part)
                     except json.JSONDecodeError:
                         pass
 
+                round_text = "".join(round_text_parts)
+                if round_text:
+                    self._validate_response_content(round_text)
+                cleaned_round_text = strip_thinking(round_text)
+                if cleaned_round_text:
+                    yield cleaned_round_text
+
                 if not is_tool_call:
                     return
 
-                round_text = "".join(round_text_parts)
-                self._validate_response_content(round_text)
-                if round_text.strip() and on_intermediate_text:
-                    await on_intermediate_text(round_text)
+                if cleaned_round_text and on_intermediate_text:
+                    await on_intermediate_text(cleaned_round_text)
 
                 model_parts = []
-                if round_text:
-                    model_parts.append({"text": round_text})
+                if cleaned_round_text:
+                    model_parts.append({"text": cleaned_round_text})
                 model_parts.extend(func_call_parts_accum)
                 contents.append({"role": "model", "parts": model_parts})
-                response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts_accum, tools, bot, event, continue_on_none=not round_text.strip())
+                response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts_accum, tools, bot, event, continue_on_none=not cleaned_round_text)
 
                 if not should_continue:
                     return
@@ -397,13 +407,15 @@ class LLMClient:
 
             tool_calls = message.get("tool_calls")
             if not tool_calls:
-                final_text = accumulated_text + (message.get("content") or "")
-                self._validate_response_content(final_text)
-                return final_text.strip() or None
+                raw_part = message.get("content") or ""
+                self._validate_response_content(accumulated_text + raw_part)
+                final_text = accumulated_text + strip_thinking(raw_part)
+                return strip_thinking(final_text) or None
 
-            text_before_tool = message.get("content") or ""
-            self._validate_response_content(text_before_tool)
-            if text_before_tool.strip() and on_intermediate_text:
+            raw_text_before_tool = message.get("content") or ""
+            self._validate_response_content(raw_text_before_tool)
+            text_before_tool = strip_thinking(raw_text_before_tool)
+            if text_before_tool and on_intermediate_text:
                 await on_intermediate_text(text_before_tool)
             accumulated_text += text_before_tool
 
@@ -412,11 +424,13 @@ class LLMClient:
                     if isinstance(tc, dict) and not any(k in tc for k in ("thought_signature", "signature", "thoughtSignature")):
                         tc["thought_signature"] = DUMMY_THOUGHT_SIGNATURE
 
-            full_messages.append(message)
-            tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls, tools, bot, event, continue_on_none=not text_before_tool.strip())
+            assistant_msg = dict(message)
+            assistant_msg["content"] = text_before_tool or None
+            full_messages.append(assistant_msg)
+            tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls, tools, bot, event, continue_on_none=not text_before_tool)
 
             if not should_continue:
-                return accumulated_text.strip() or None
+                return strip_thinking(accumulated_text) or None
             full_messages.extend(tool_results)
         return None
 
@@ -444,24 +458,27 @@ class LLMClient:
             candidate = data["candidates"][0]
             parts = candidate.get("content", {}).get("parts",[])
             func_call_parts =[p for p in parts if "functionCall" in p]
-            text_parts =[p for p in parts if "text" in p]
+            text_parts =[p for p in parts if "text" in p and p.get("thought") is not True]
 
             if not func_call_parts:
-                final_text = accumulated_text + "".join(p["text"] for p in text_parts)
-                self._validate_response_content(final_text)
-                return final_text.strip() or None
+                raw_part = "".join(p["text"] for p in text_parts)
+                self._validate_response_content(accumulated_text + raw_part)
+                final_text = accumulated_text + strip_thinking(raw_part)
+                return strip_thinking(final_text) or None
 
-            text_before_tool = "".join(p["text"] for p in text_parts)
-            self._validate_response_content(text_before_tool)
-            if text_before_tool.strip() and on_intermediate_text:
+            raw_text_before_tool = "".join(p["text"] for p in text_parts)
+            self._validate_response_content(raw_text_before_tool)
+            text_before_tool = strip_thinking(raw_text_before_tool)
+            if text_before_tool and on_intermediate_text:
                 await on_intermediate_text(text_before_tool)
             accumulated_text += text_before_tool
 
-            contents.append({"role": "model", "parts": text_parts + func_call_parts})
-            response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts, tools, bot, event, continue_on_none=not text_before_tool.strip())
+            cleaned_text_parts = [{"text": text_before_tool}] if text_before_tool else []
+            contents.append({"role": "model", "parts": cleaned_text_parts + func_call_parts})
+            response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts, tools, bot, event, continue_on_none=not text_before_tool)
 
             if not should_continue:
-                return accumulated_text.strip() or None
+                return strip_thinking(accumulated_text) or None
             contents.append({"role": "user", "parts": response_parts})
         return None
 
