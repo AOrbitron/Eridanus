@@ -97,6 +97,9 @@ async def link_prising(url,filepath=None,proxy=None,type=None,credential_bili=No
             case url if 'x.com' in url or 'twitter.com' in url:
                 logger.info(f"解析x链接:{url}")
                 link_prising_json = await twitter(url, filepath=filepath, proxy=proxy,type_check=type)
+            case url if 'youtube.com' in url or 'youtu.be' in url:
+                logger.info(f"解析YouTube链接:{url}")
+                link_prising_json = await youtube(url, filepath=filepath, proxy=proxy, type_check=type)
             case url if 'gal.manshuo.ink/archives/' in url or 'www.hikarinagi.com' in url :
                 logger.info(f"解析Galgame链接:{url}")
                 link_prising_json = await Galgame_manshuo(url, filepath=filepath)

@@ -152,6 +152,13 @@ async def call_bili_download_video(bot, event, config, type_download='video'):
             if is_use_api:
                 audio_path = (await manshuo_api.download_media(audio_url, 'audio', filepath='data/pictures/cache/',
                                                                soft_type=json_linking.get('soft_type')))['audio_path']
+            elif json_linking.get('soft_type') == 'youtube':
+                from run.streaming_media.service.Link_parsing.core.youtube import extract_youtube_video_id
+                from run.streaming_media.service.youtube.youtube_tools import audio_download as yt_audio_download
+                yt_id = json_linking.get('video_id') or extract_youtube_video_id(audio_url)
+                if not yt_id:
+                    raise ValueError(f'无效的 YouTube 链接: {audio_url!r}')
+                audio_path = await asyncio.to_thread(yt_audio_download, yt_id)
             else:
                 audio_path = await download_audio(
                     audio_url, path='data/pictures/cache/', proxy=proxy, convert2mp3=True,
@@ -245,7 +252,7 @@ def main(bot, config):
                 url += i.text
         else:
             return
-        if url.strip().startswith(('下载视频', '下载图片', '下载音频', '/bili ')): return
+        if url.strip().startswith(('下载视频', '下载图片', '下载音频', '/bili ', '/yt视频', '/yt音频')): return
         link_prising_json = await link_prising(url, filepath='data/pictures/cache/', proxy=proxy, type=type_link,
                                                absorb_color=config.streaming_media.config["bili_dynamic"][
                                                    "is_absorb_color"],

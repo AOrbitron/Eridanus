@@ -327,7 +327,12 @@ def video_download(video_id, output_dir="data/video/cache"):
 
     outtmpl = os.path.join(output_dir, f"{video_id}.%(ext)s")
     extra_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+        # 优先 H.264(avc1) + AAC(mp4a) 封装的 MP4，兼容 QQ 内置视频播放器（避免下载 AV1 导致无法播放/黑屏）
+        "format": (
+            "bestvideo[vcodec^=avc1][ext=mp4]+bestaudio[acodec^=mp4a][ext=m4a]/"
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+            "bestvideo+bestaudio/best[ext=mp4]/best"
+        ),
         "outtmpl": outtmpl,
         "merge_output_format": "mp4",
         "overwrites": True,
@@ -349,22 +354,32 @@ def video_download(video_id, output_dir="data/video/cache"):
 
     return target_file
 
-async def get_img(video_id, output_dir="data/pictures/cache"):
+async def get_img(video_id, output_dir="data/pictures/cache", proxy=None, extra_urls=None):
     os.makedirs(output_dir, exist_ok=True)
     path = os.path.join(output_dir, f"{video_id}.jpg")
     if os.path.exists(path) and os.path.getsize(path) > 512:
         return path
 
-    proxy = get_proxy()
-    proxies = {"http://": proxy, "https://": proxy} if proxy else None
+    eff_proxy = proxy or get_proxy()
+    proxies = {"http://": eff_proxy, "https://": eff_proxy} if eff_proxy else None
 
     thumb_urls = [
         f"https://i.ytimg.com/vi/{video_id}/maxresdefault.jpg",
         f"https://i.ytimg.com/vi/{video_id}/hq720.jpg",
-        f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+        f"https://i.ytimg.com/vi/{video_id}/sddefault.jpg",
+        f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
     ]
+    if extra_urls:
+        for u in extra_urls:
+            if isinstance(u, str) and u.strip() and u.strip() not in thumb_urls:
+                thumb_urls.append(u.strip())
 
-    async with httpx.AsyncClient(headers=get_headers(), proxies=proxies, timeout=30) as client:
+    async with httpx.AsyncClient(
+        headers=get_headers(),
+        proxies=proxies,
+        follow_redirects=True,
+        timeout=httpx.Timeout(20, connect=10),
+    ) as client:
         for url in thumb_urls:
             try:
                 response = await client.get(url)
@@ -375,9 +390,9 @@ async def get_img(video_id, output_dir="data/pictures/cache"):
             except Exception as e:
                 logger.warning(f"Failed to download thumbnail from {url}: {e}")
 
-    return path
+    return None
 
-def get_info(video_id):
+def get_info(video_id, quiet=False):
     global yt_dlp
     if yt_dlp is None:
         yt_dlp = install_and_import("yt-dlp", "yt_dlp")
@@ -385,18 +400,20 @@ def get_info(video_id):
             raise ImportError("无法加载或安装 yt-dlp 模块")
 
     url = f"https://www.youtube.com/watch?v={video_id}"
+    extra_opts = {"quiet": True, "no_warnings": True} if quiet else None
 
     def _run(ydl_opts, _strategy_name):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             return ydl.extract_info(url, download=False)
 
-    info = _run_ydl_with_fallback(f"获取信息({video_id})", _run)
-    print(f"标题: {info.get('title')}")
-    print(f"作者: {info.get('uploader')}")
-    print(f"时长(秒): {info.get('duration')}")
-    print(f"观看次数: {info.get('view_count')}")
-    desc = info.get("description") or ""
-    print(f"描述: {desc[:200]}...")
+    info = _run_ydl_with_fallback(f"获取信息({video_id})", _run, extra_opts=extra_opts)
+    if not quiet:
+        print(f"标题: {info.get('title')}")
+        print(f"作者: {info.get('uploader')}")
+        print(f"时长(秒): {info.get('duration')}")
+        print(f"观看次数: {info.get('view_count')}")
+        desc = info.get("description") or ""
+        print(f"描述: {desc[:200]}...")
     return info
 
 if __name__ == "__main__":

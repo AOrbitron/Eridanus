@@ -50,7 +50,19 @@ async def download_video(bot, event, config, url, type="audio", platform="youtub
                             path = await loop.run_in_executor(executor, video_download, video_id)
 
                     if path and os.path.exists(path):
-                        await bot.send(event, File(file=path))
+                        if type == "video":
+                            size_mb = os.path.getsize(path) / (1024 * 1024)
+                            if size_mb < 80:
+                                if size_mb >= 25:
+                                    await bot.send(event, f"视频较大({size_mb:.1f}MB)，正在上传发送，请稍后...")
+                                await bot.send(event, Video(file=path))
+                            elif size_mb < 300:
+                                await bot.send(event, f"视频较大({size_mb:.1f}MB)，将以群文件形式发送...")
+                                await bot.send(event, File(file=path))
+                            else:
+                                await bot.send(event, f"视频过大({size_mb:.1f}MB)，超过发送限制")
+                        else:
+                            await bot.send(event, File(file=path))
                     else:
                         await bot.send(event, "下载完成但未找到目标文件")
                 except Exception as e:
@@ -67,7 +79,7 @@ async def download_video(bot, event, config, url, type="audio", platform="youtub
                 if video_options:
                     if "QQ小程序" in url and config.streaming_media.config.get("bili_dynamic", {}).get("is_QQ_chek") is not True:
                         return {"status": False, "reason": "QQ小程序动态暂不支持下载"}
-                if link_prising_json['soft_type'] not in {'bilibili', 'dy', 'wb', 'xhs', 'x'}:
+                if link_prising_json['soft_type'] not in {'bilibili', 'dy', 'wb', 'xhs', 'x', 'youtube'}:
                     await bot.send(event, '该类型视频暂未提供下载支持，敬请期待')
                     return
                 try:

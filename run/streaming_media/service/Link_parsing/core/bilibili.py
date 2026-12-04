@@ -669,6 +669,13 @@ async def download_video_link_prising(
             url, audio_url, uuid.uuid4().hex,
             filepath=os.path.join(filepath, ''), proxy=proxy,
         )
+    elif soft_type == 'youtube':
+        from run.streaming_media.service.Link_parsing.core.youtube import extract_youtube_video_id
+        from run.streaming_media.service.youtube.youtube_tools import video_download as yt_video_download
+        yt_id = extract_youtube_video_id(url)
+        if not yt_id:
+            raise ValueError(f"无效的 YouTube 视频链接: {url}")
+        video_path = await asyncio.to_thread(yt_video_download, yt_id, filepath)
     elif soft_type == 'wb':
         video_path = await download_video(url, proxy=proxy, filepath=filepath, ext_headers={
             "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9",
