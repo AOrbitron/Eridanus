@@ -74,12 +74,12 @@ function createWindow() {
     frame: false,
     transparent: true,
     resizable: false,
-    skipTaskbar: true,
+    skipTaskbar: false,
     alwaysOnTop: Boolean(win.always_on_top),
     hasShadow: false,
     fullscreenable: false,
     maximizable: false,
-    minimizable: false,
+    minimizable: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
@@ -151,6 +151,10 @@ ipcMain.on("live2d:set-ignore", (_event, ignore) => {
   mainWindow.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
 });
 
+ipcMain.on("live2d:minimize", () => {
+  if (mainWindow) mainWindow.minimize();
+});
+
 ipcMain.on("live2d:quit", () => {
   app.quit();
 });
@@ -214,6 +218,10 @@ ipcMain.on("live2d:context-menu", (_event, menuState) => {
       label: "切换控制面板",
       click: () => sendAction({ type: "toggle-controls" }),
     },
+    {
+      label: st.toolbarHidden ? "🔧 显示底部工具栏" : "🔧 隐藏底部工具栏",
+      click: () => sendAction({ type: "toggle-toolbar" }),
+    },
     { type: "separator" },
   ];
 
@@ -254,6 +262,7 @@ ipcMain.on("live2d:context-menu", (_event, menuState) => {
   template.push(
     { type: "separator" },
     { label: "重置姿态", click: () => sendAction({ type: "reset-pose" }) },
+    { label: "最小化隐藏", click: () => { if (mainWindow) mainWindow.minimize(); } },
     { label: "关闭桌宠", click: () => app.quit() }
   );
 

@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld("desktop", {
   moveBy: (dx, dy) => ipcRenderer.send("live2d:move-by", dx, dy),
   resizeWindow: (width, height) => ipcRenderer.send("live2d:resize-window", width, height),
   setIgnoreMouse: (ignore) => ipcRenderer.send("live2d:set-ignore", ignore),
+  minimizeWindow: () => ipcRenderer.send("live2d:minimize"),
   quit: () => ipcRenderer.send("live2d:quit"),
   saveFile: (name, bytes) => ipcRenderer.invoke("live2d:save-bytes", name, bytes),
   showContextMenu: (menuState) => ipcRenderer.send("live2d:context-menu", menuState || {}),

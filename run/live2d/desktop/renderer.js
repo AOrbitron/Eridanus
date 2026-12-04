@@ -30,6 +30,8 @@ const state = {
     copilot_interval_sec: 45,
   },
   muted: false,
+  volume: 1.0,
+  toolbarHidden: false,
   // 口型与动作生命周期
   currentMouthValue: 0,
   lipSyncIds: ["ParamMouthOpenY"],
@@ -59,6 +61,7 @@ const state = {
   lastBubblePosKey: "",
   // 音频播放队列
   audioContext: null,
+  gainNode: null,
   audioQueue: [],
   audioPlaying: false,
   activeSource: null,
@@ -514,6 +517,8 @@ async function drainAudioQueue() {
   }
 }
 
+const VOLUME_KEY = "eridanus_live2d_volume";
+
 function ensureAudioContext() {
   if (!state.audioContext) {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -522,7 +527,32 @@ function ensureAudioContext() {
   if (state.audioContext && state.audioContext.state === "suspended") {
     state.audioContext.resume().catch(() => {});
   }
+  if (state.audioContext && !state.gainNode) {
+    state.gainNode = state.audioContext.createGain();
+    state.gainNode.gain.value = state.muted ? 0 : clamp(Number(state.volume), 0, 1);
+    state.gainNode.connect(state.audioContext.destination);
+  }
   return state.audioContext;
+}
+
+function applyAudioVolume(vol01, persist) {
+  const v = clamp(Number.isFinite(Number(vol01)) ? Number(vol01) : 1.0, 0, 1);
+  state.volume = Math.round(v * 100) / 100;
+  if (state.gainNode && state.audioContext) {
+    try {
+      state.gainNode.gain.setTargetAtTime(state.muted ? 0 : state.volume, state.audioContext.currentTime, 0.015);
+    } catch (e) {
+      state.gainNode.gain.value = state.muted ? 0 : state.volume;
+    }
+  }
+  const slider = document.getElementById("volume-slider");
+  const label = document.getElementById("volume-label");
+  const pct = Math.round(state.volume * 100);
+  if (slider && String(slider.value) !== String(pct)) slider.value = String(pct);
+  if (label) label.textContent = `音量 ${pct}%`;
+  if (persist) {
+    try { window.localStorage.setItem(VOLUME_KEY, String(state.volume)); } catch (e) { /* ignore */ }
+  }
 }
 
 async function playOneBuffer(arrayBuf) {
@@ -556,7 +586,12 @@ async function playOneBuffer(arrayBuf) {
     analyser.fftSize = 256;
     source.buffer = audioBuf;
     source.connect(analyser);
-    analyser.connect(ctx.destination);
+    if (state.gainNode) {
+      state.gainNode.gain.value = state.muted ? 0 : clamp(Number(state.volume), 0, 1);
+      analyser.connect(state.gainNode);
+    } else {
+      analyser.connect(ctx.destination);
+    }
     state.activeSource = source;
 
     const data = new Uint8Array(analyser.frequencyBinCount);
@@ -700,16 +735,19 @@ function getHeadViewportRect(model, modelBounds) {
   };
 }
 
+const BUBBLE_SIDE_GAP = 34;
+const BUBBLE_SIDE_MIN_SPACE = 90;
+
 function chooseBubbleSide({ headRect, vw, prevSide, screenCenterRatio = 0.5 }) {
   const pad = 8;
-  const gap = 14;
+  const gap = BUBBLE_SIDE_GAP;
   const rightSpace = Math.max(0, (vw - pad) - (headRect.x + headRect.width + gap));
   const leftSpace = Math.max(0, (headRect.x - gap) - pad);
 
   if (prevSide === "right" || prevSide === "left") {
     const curSpace = prevSide === "right" ? rightSpace : leftSpace;
     const altSpace = prevSide === "right" ? leftSpace : rightSpace;
-    if (curSpace >= 110 || altSpace < curSpace + 48) {
+    if (curSpace >= BUBBLE_SIDE_MIN_SPACE || altSpace < curSpace + 48) {
       return { side: prevSide, space: curSpace };
     }
     const nextSide = prevSide === "right" ? "left" : "right";
@@ -717,20 +755,20 @@ function chooseBubbleSide({ headRect, vw, prevSide, screenCenterRatio = 0.5 }) {
   }
 
   let side;
-  if (screenCenterRatio > 0.58 && leftSpace >= 120) side = "left";
-  else if (screenCenterRatio < 0.42 && rightSpace >= 120) side = "right";
+  if (screenCenterRatio > 0.58 && leftSpace >= BUBBLE_SIDE_MIN_SPACE + 10) side = "left";
+  else if (screenCenterRatio < 0.42 && rightSpace >= BUBBLE_SIDE_MIN_SPACE + 10) side = "right";
   else side = leftSpace > rightSpace + 24 ? "left" : "right";
   return { side, space: side === "right" ? rightSpace : leftSpace };
 }
 
 function computeBubblePlacement({ bw, bh, vw, vh, headRect, side, space, bottomReserved = 60 }) {
   const pad = 8;
-  const gap = 14;
+  const gap = BUBBLE_SIDE_GAP;
   const safeBottom = Math.max(pad + 40, vh - bottomReserved);
   const maxLeft = Math.max(pad, vw - bw - pad);
   const maxTop = Math.max(pad, safeBottom - bh);
 
-  if (space >= 110) {
+  if (space >= BUBBLE_SIDE_MIN_SPACE) {
     const rawLeft = side === "right" ? (headRect.x + headRect.width + gap) : (headRect.x - bw - gap);
     const left = clamp(rawLeft, pad, maxLeft);
     const top = clamp(headRect.y + 4, pad, maxTop);
@@ -764,7 +802,7 @@ function positionBubble() {
   });
   state.bubbleSide = side;
 
-  const targetMaxW = space >= 110
+  const targetMaxW = space >= BUBBLE_SIDE_MIN_SPACE
     ? Math.max(120, Math.min(220, Math.floor(space)))
     : Math.max(120, Math.min(210, vw - 24));
   if (state.lastBubbleMaxW !== targetMaxW) {
@@ -782,7 +820,7 @@ function positionBubble() {
     headRect,
     side,
     space,
-    bottomReserved: 60,
+    bottomReserved: state.toolbarHidden ? 28 : 60,
   });
   const rx = Math.round(placed.left);
   const ry = Math.round(placed.top);
@@ -1126,8 +1164,18 @@ function isInUI(target) {
   return !!(
     target &&
     target.closest &&
-    target.closest("#chat-bar, #history-panel, #l2d-controls, #ctl-toggle, .zoom-ctl, #login-mask")
+    target.closest("#chat-bar, #bar-restore-btn, #history-panel, #l2d-controls, #ctl-toggle, .zoom-ctl, #login-mask")
   );
+}
+
+function setToolbarHidden(hidden) {
+  state.toolbarHidden = !!hidden;
+  const chatBar = document.getElementById("chat-bar");
+  const restoreBtn = document.getElementById("bar-restore-btn");
+  if (chatBar) chatBar.classList.toggle("hidden", state.toolbarHidden);
+  if (restoreBtn) restoreBtn.classList.toggle("visible", state.toolbarHidden);
+  state.lastBubblePosKey = "";
+  positionBubble();
 }
 
 function bindGlobalInteractions() {
@@ -1157,6 +1205,7 @@ function bindGlobalInteractions() {
     window.desktop.showContextMenu({
       gaze: !!state.interaction.gaze_tracking,
       muted: !!state.muted,
+      toolbarHidden: !!state.toolbarHidden,
       suppressMedia: !!state.interaction.suppress_model_media,
       chatMode: getChatMode(),
       copilotChat: !!state.interaction.copilot_chat,
@@ -1380,6 +1429,11 @@ function refreshControlsUI() {
     copilotProBtn.classList.toggle("on", on);
     copilotProBtn.textContent = on ? "🤖 主动看开" : "🤖 主动看关";
   }
+  const volSlider = document.getElementById("volume-slider");
+  const volLabel = document.getElementById("volume-label");
+  const pct = Math.round(clamp(Number(state.volume), 0, 1) * 100);
+  if (volSlider) volSlider.value = String(pct);
+  if (volLabel) volLabel.textContent = `音量 ${pct}%`;
 }
 
 function setupControlsUI() {
@@ -1434,7 +1488,20 @@ function setupControlsUI() {
     muteBtn.addEventListener("click", () => {
       state.muted = !state.muted;
       if (state.muted) stopCurrentAudio();
+      applyAudioVolume(state.volume, false);
       refreshControlsUI();
+    });
+  }
+  const volSlider = document.getElementById("volume-slider");
+  if (volSlider) {
+    volSlider.addEventListener("input", (e) => {
+      const v = Number(e.target.value) / 100;
+      if (state.muted && v > 0) state.muted = false;
+      applyAudioVolume(v, false);
+      refreshControlsUI();
+    });
+    volSlider.addEventListener("change", (e) => {
+      applyAudioVolume(Number(e.target.value) / 100, true);
     });
   }
   if (suppressBtn) {
@@ -1472,7 +1539,10 @@ function setupControlsUI() {
       } else if (action.type === "toggle-mute") {
         state.muted = !state.muted;
         if (state.muted) stopCurrentAudio();
+        applyAudioVolume(state.volume, false);
         refreshControlsUI();
+      } else if (action.type === "toggle-toolbar") {
+        setToolbarHidden(!state.toolbarHidden);
       } else if (action.type === "toggle-suppress-media") {
         state.interaction.suppress_model_media = !state.interaction.suppress_model_media;
         refreshControlsUI();
@@ -2029,6 +2099,15 @@ function setupChatUI() {
     saveHistory();
     renderHistory();
   });
+  const hideBarBtn = document.getElementById("hide-bar-btn");
+  if (hideBarBtn) hideBarBtn.addEventListener("click", () => setToolbarHidden(true));
+  const restoreBarBtn = document.getElementById("bar-restore-btn");
+  if (restoreBarBtn) restoreBarBtn.addEventListener("click", () => setToolbarHidden(false));
+  const minBtn = document.getElementById("min-btn");
+  if (minBtn) {
+    if (IS_WEB) minBtn.style.display = "none";
+    else minBtn.addEventListener("click", () => { if (typeof HOST.minimizeWindow === "function") HOST.minimizeWindow(); });
+  }
 }
 
 // ---------- 历史对话 ----------
@@ -2184,7 +2263,7 @@ function isOpaqueModelPixel(clientX, clientY) {
 function isInteractiveAt(clientX, clientY) {
   if (state.dragging) return true;
   const el = document.elementFromPoint(clientX, clientY);
-  if (el && el.closest && el.closest("#chat-bar, #history-panel, #l2d-controls, #ctl-toggle")) return true;
+  if (el && el.closest && el.closest("#chat-bar, #bar-restore-btn, #history-panel, #l2d-controls, #ctl-toggle")) return true;
   return isOpaqueModelPixel(clientX, clientY);
 }
 
@@ -2208,6 +2287,12 @@ async function boot() {
   if (Array.isArray(state.config.lip_sync_parameter_ids) && state.config.lip_sync_parameter_ids.length) {
     state.lipSyncIds = state.config.lip_sync_parameter_ids;
   }
+  try {
+    const savedVol = window.localStorage.getItem(VOLUME_KEY);
+    if (savedVol !== null && Number.isFinite(Number(savedVol))) {
+      state.volume = clamp(Number(savedVol), 0, 1);
+    }
+  } catch (e) { /* ignore */ }
 
   state.lastSize = { w: window.innerWidth, h: window.innerHeight };
   state.app = new PIXI.Application({
