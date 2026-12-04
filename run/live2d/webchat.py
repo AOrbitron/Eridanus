@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
-from flask import Response, abort, jsonify, make_response, request, send_from_directory
+from flask import Response, abort, jsonify, make_response, request, send_from_directory, stream_with_context
 
 from framework_common.framework_util.live2d_webchat_state import get_state, set_runtime
 from framework_common.framework_util.yamlLoader import YAMLManager
@@ -139,6 +139,7 @@ def resolve_tts_endpoint(live_cfg: dict, tts_v2_cfg: dict | None = None) -> dict
 
     provider = str(lt.get("provider") or "auto").strip().lower()
     effective_direct = breeze_direct or (breeze_gateway if breeze_mode == "direct" else "")
+    effective_breeze_url = (effective_direct if breeze_mode == "direct" else breeze_gateway).rstrip("/")
     breeze_ready = bool((breeze_mode == "direct" and effective_direct) or (breeze_gateway and breeze_key))
     sovits_base = (lt.get("api_base") or g.get("api_base") or "").strip()
 
@@ -150,6 +151,11 @@ def resolve_tts_endpoint(live_cfg: dict, tts_v2_cfg: dict | None = None) -> dict
         "provider": provider,
         "speaker": breeze_speaker,
         "breeze_ready": breeze_ready,
+        "breeze_url": effective_breeze_url,
+        "breeze_api_key": breeze_key,
+        "breeze_mode": breeze_mode,
+        "breeze_speed": breeze.get("speed"),
+        "breeze_instruction": (breeze.get("default_instruction") or "").strip(),
         "api_base": sovits_base,
         "ref_audio_path": lt.get("ref_audio_path") or g.get("ref_audio_path") or "",
         "ref_text": lt.get("ref_text") or g.get("ref_text") or "",
@@ -286,7 +292,7 @@ def _synthesize_with_breeze(text: str, speaker: str, tts_ep: dict) -> bytes:
             text=text,
             speaker=speaker or tts_ep.get("speaker") or "达妮娅",
             save_path=tmp_path,
-            auto_tag=True,
+            auto_tag=False,
         )
 
     out_path = asyncio.run(_run())
@@ -594,6 +600,99 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
                 if _tts_inflight.get(cache_key) is slot:
                     _tts_inflight.pop(cache_key, None)
             slot["ev"].set()
+
+    @app.route("/live2dchat/tts/stream", methods=["POST"])
+    @_require_auth(allow_loopback=True)
+    def live2dchat_tts_stream():
+        """实时流式语音合成代理：直连配置的 BreezeTTS /v1/audio/speech (stream=true, pcm)，零落盘边收边发。"""
+        _live, _runtime, _expr_ep, tts_ep = _get_live_and_endpoints()
+        if tts_ep.get("enable") is False:
+            return jsonify({"error": "Live2D TTS 已禁用"}), 503
+
+        body = request.get_json(silent=True) or {}
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return jsonify({"error": "缺少 text"}), 400
+        speaker = str(body.get("speaker") or tts_ep.get("speaker") or "达妮娅").strip()
+        provider = str(body.get("provider") or tts_ep.get("provider") or "auto").lower()
+
+        breeze_url = str(tts_ep.get("breeze_url") or "").rstrip("/")
+        if (provider == "breeze_tts" or tts_ep.get("breeze_ready")) and breeze_url:
+            try:
+                from run.tts_v2.service.breeze_tts import protect_and_clean_breeze_text
+                cleaned = protect_and_clean_breeze_text(text)
+            except Exception:
+                cleaned = text
+            if not cleaned:
+                return jsonify({"error": "清洗后无可朗读文本"}), 400
+
+            target_url = f"{breeze_url}/v1/audio/speech"
+            headers = {"Content-Type": "application/json"}
+            breeze_key = str(tts_ep.get("breeze_api_key") or "").strip()
+            if breeze_key:
+                headers["Authorization"] = f"Bearer {breeze_key}"
+
+            payload: dict[str, Any] = {
+                "model": "breeze-tts-2",
+                "input": cleaned,
+                "speaker": speaker,
+                "voice": speaker,
+                "response_format": "pcm",
+                "stream": True,
+            }
+            if tts_ep.get("breeze_speed") is not None:
+                try:
+                    spd = float(tts_ep["breeze_speed"])
+                    if abs(spd - 1.0) > 1e-4:
+                        payload["speed"] = spd
+                except Exception:
+                    pass
+            if tts_ep.get("breeze_instruction"):
+                payload["instruction"] = tts_ep["breeze_instruction"]
+
+            hc = httpx.Client(timeout=httpx.Timeout(120.0, connect=15.0), trust_env=False)
+            try:
+                req = hc.build_request("POST", target_url, json=payload, headers=headers)
+                upstream = hc.send(req, stream=True)
+            except Exception as e:
+                hc.close()
+                logger.warning(f"[Live2D TTS Stream] 上游连接失败: {e}")
+                return jsonify({"error": f"BreezeTTS 连接失败: {e}"}), 502
+
+            if upstream.status_code != 200:
+                try:
+                    err_body = upstream.read().decode("utf-8", errors="replace")[:300]
+                finally:
+                    upstream.close()
+                    hc.close()
+                logger.warning(f"[Live2D TTS Stream] 上游 HTTP {upstream.status_code}: {err_body}")
+                return jsonify({"error": f"BreezeTTS HTTP {upstream.status_code}: {err_body}"}), 502
+
+            sr = upstream.headers.get("x-audio-sample-rate", "24000")
+            ch = upstream.headers.get("x-audio-channels", "1")
+            ct = upstream.headers.get("content-type", "audio/pcm")
+
+            def _gen():
+                try:
+                    for chunk in upstream.iter_bytes(chunk_size=4096):
+                        if chunk:
+                            yield chunk
+                finally:
+                    try:
+                        upstream.close()
+                    finally:
+                        hc.close()
+
+            resp = Response(stream_with_context(_gen()), mimetype=ct)
+            resp.headers["X-Audio-Format"] = "pcm_s16le"
+            resp.headers["X-Audio-Sample-Rate"] = sr
+            resp.headers["X-Audio-Channels"] = ch
+            resp.headers["Cache-Control"] = "no-cache"
+            resp.headers["X-Accel-Buffering"] = "no"
+            return resp
+
+        # 回退到非流式合成（如 GPT-SoVITS）
+        return live2dchat_tts()
 
     _last_copilot_state = {"sig": "", "ts": 0.0}
     _IGNORED_COPILOT_PROCS = {
