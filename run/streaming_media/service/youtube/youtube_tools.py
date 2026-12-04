@@ -4,10 +4,10 @@ import re
 import shutil
 import asyncio
 import httpx
-from framework_common.utils.install_and_import import install_and_import
+from framework_common.utils.install_and_import import install_and_import, update_and_import
 
-yt_dlp = install_and_import("yt-dlp", "yt_dlp")
-# 自动安装并加载 EJS challenge 求解库，确保 Node.js 解算 YouTube n-sig 签名正常
+# 导入前自动检查版本并同步更新 yt-dlp 与 yt-dlp-ejs（两者版本与哈希强绑定）
+yt_dlp = update_and_import("yt-dlp", "yt_dlp", companions=["yt-dlp-ejs"])
 install_and_import("yt-dlp-ejs", "yt_dlp_ejs")
 
 from framework_common.framework_util.yamlLoader import YAMLManager
@@ -77,7 +77,32 @@ def find_youtube_cookie_file():
             return path
     return None
 
-def get_ydl_base_opts():
+def _detect_js_runtimes():
+    """探测可用的 JS 运行时（按 yt-dlp 推荐优先级：deno > node > quickjs > bun）"""
+    runtimes = {}
+    candidates = (
+        ("deno", "deno"),
+        ("node", "node"),
+        ("quickjs", "qjs"),
+        ("bun", "bun"),
+    )
+    for runtime_name, binary_name in candidates:
+        path = shutil.which(binary_name)
+        if not path and runtime_name == "deno":
+            home_deno = os.path.join(
+                os.path.expanduser("~"),
+                ".deno",
+                "bin",
+                "deno.exe" if os.name == "nt" else "deno",
+            )
+            if os.path.isfile(home_deno):
+                path = home_deno
+        if path:
+            runtimes[runtime_name] = {"path": path}
+    return runtimes
+
+
+def get_ydl_base_opts(use_cookie=True, extractor_args=None):
     proxy = get_proxy()
     opts = {
         "quiet": False,
@@ -88,35 +113,120 @@ def get_ydl_base_opts():
         "socket_timeout": 30,
         "buffersize": 1024 * 16,
         "http_chunk_size": 10485760,
+        # 允许 yt-dlp 在本地 yt-dlp-ejs 版本不匹配时自动从 GitHub 拉取对应 EJS 解算脚本
+        "remote_components": ["ejs:github"],
     }
     if proxy:
         opts["proxy"] = proxy
 
-    # 自动探测 Node.js 环境以解决 YouTube 提取签名运行时的需求
-    node_path = shutil.which("node")
-    if node_path:
-        opts["js_runtimes"] = {"node": {}}
+    # 自动探测所有可用 JS 运行时（优先 Deno，其次 Node.js / QuickJS / Bun）
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
 
     # 自动探测并加载 Cookie 文件
-    cookie_file = find_youtube_cookie_file()
-    if cookie_file:
-        opts["cookiefile"] = cookie_file
-        logger.info(f"已加载 YouTube Cookie 文件: {cookie_file}")
-        # 带 Cookie 时避免使用 tv/tv_downgraded 导致 'The page needs to be reloaded'，优先 web_embedded 与 web
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["web_embedded", "web"]
-            }
-        }
-    else:
-        # 未配置 Cookie 时，优先尝试免登录风控较低的客户端
-        opts["extractor_args"] = {
-            "youtube": {
-                "player_client": ["web_embedded", "web", "android"]
-            }
-        }
+    if use_cookie:
+        cookie_file = find_youtube_cookie_file()
+        if cookie_file:
+            opts["cookiefile"] = cookie_file
+            logger.info(f"已加载 YouTube Cookie 文件: {cookie_file}")
+
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
 
     return opts
+
+
+_NON_RETRYABLE_ERROR_MARKERS = (
+    "video unavailable",
+    "private video",
+    "this video has been removed",
+    "this video is private",
+    "join this channel to get access",
+    "members-only content",
+    "this live event will begin",
+    "premieres in",
+    "is not a valid url",
+)
+
+
+def _should_retry_with_fallback(err_msg: str) -> bool:
+    lower = (err_msg or "").lower()
+    if any(marker in lower for marker in _NON_RETRYABLE_ERROR_MARKERS):
+        return False
+    return True
+
+
+def _format_final_error(err: Exception) -> Exception:
+    msg = str(err)
+    lower = msg.lower()
+    if any(
+        k in lower
+        for k in (
+            "requested format is not available",
+            "addondisposecallback",
+            "n challenge",
+            "only images are available",
+            "sabr",
+        )
+    ):
+        hint = (
+            "（可能因 YouTube 更新播放器导致 yt-dlp / yt-dlp-ejs 解算失败，"
+            "请运行 `pip install -U yt-dlp yt-dlp-ejs` 或在 tool.py 中更新依赖后重试）"
+        )
+        if hint not in msg:
+            return RuntimeError(f"{msg} {hint}")
+    return err
+
+
+def _build_ydl_strategies(has_cookie: bool):
+    """
+    构建多级回退策略：
+    - 优先使用 yt-dlp 内置默认客户端（避免写死过期的 player_client）
+    - 当 main 播放器 JS 解算（yt-dlp-ejs）因 YouTube 更新崩溃或触发账号 SABR 时：
+      1) 尝试切换 player_js_variant=tv 避开 main 播放器 JS 回归
+      2) 去掉 Cookie 回退到免 JS 解算的 visionos / default 客户端（visionos 不支持 Cookie）
+      3) 最后尝试 android_vr / ios / android 等免 JS 客户端
+    """
+    if has_cookie:
+        return [
+            ("default_with_cookie", True, None),
+            ("cookie_tv_player_js", True, {"youtube": {"player_js_variant": ["tv"]}}),
+            ("no_cookie_visionos", False, {"youtube": {"player_client": ["visionos", "default"]}}),
+            ("no_cookie_mobile_fallback", False, {"youtube": {"player_client": ["android_vr", "ios", "android"]}}),
+        ]
+    return [
+        ("default_no_cookie", False, None),
+        ("no_cookie_tv_player_js", False, {"youtube": {"player_js_variant": ["tv"]}}),
+        ("no_cookie_mobile_fallback", False, {"youtube": {"player_client": ["visionos", "android_vr", "ios", "android"]}}),
+    ]
+
+
+def _run_ydl_with_fallback(action_desc, runner, extra_opts=None):
+    has_cookie = bool(find_youtube_cookie_file())
+    strategies = _build_ydl_strategies(has_cookie)
+    last_err = None
+
+    for idx, (strategy_name, use_cookie, extractor_args) in enumerate(strategies):
+        ydl_opts = get_ydl_base_opts(use_cookie=use_cookie, extractor_args=extractor_args)
+        if extra_opts:
+            ydl_opts.update(extra_opts)
+        try:
+            if idx > 0:
+                logger.warning(f"YouTube {action_desc} 尝试回退策略 [{strategy_name}]...")
+            return runner(ydl_opts, strategy_name)
+        except Exception as e:
+            last_err = e
+            err_msg = str(e)
+            if idx < len(strategies) - 1 and _should_retry_with_fallback(err_msg):
+                logger.warning(
+                    f"YouTube {action_desc} 策略 [{strategy_name}] 失败: {err_msg}，准备切换下一个回退策略"
+                )
+                continue
+            break
+
+    raise _format_final_error(last_err)
+
 
 def test_youtube_connection(video_id="QhUvJLOI6_E"):
     """测试 YouTube 连接与 Cookie 有效性"""
@@ -127,21 +237,33 @@ def test_youtube_connection(video_id="QhUvJLOI6_E"):
             return False, "无法加载或安装 yt-dlp 模块"
 
     url = f"https://www.youtube.com/watch?v={video_id}"
-    ydl_opts = get_ydl_base_opts()
-    ydl_opts["quiet"] = True
-    ydl_opts["no_warnings"] = True
 
-    try:
+    def _run(ydl_opts, strategy_name):
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            formats = [f for f in info.get("formats", []) if f.get("url")]
-            return True, {
+            # 过滤掉纯缩略图/storyboard（vcodec 和 acodec 均为 none），只统计真实可播放流
+            formats = [
+                f for f in info.get("formats", [])
+                if f.get("url") and (f.get("vcodec") != "none" or f.get("acodec") != "none")
+            ]
+            if not formats:
+                raise RuntimeError("Requested format is not available (Only images are available)")
+            return {
                 "title": info.get("title"),
                 "uploader": info.get("uploader"),
                 "duration": info.get("duration"),
                 "formats_count": len(formats),
-                "cookie_used": ydl_opts.get("cookiefile", "未配置(使用免登录移动端客户端)")
+                "strategy": strategy_name,
+                "cookie_used": ydl_opts.get("cookiefile", "未配置或已自动回退免登录客户端"),
             }
+
+    try:
+        result = _run_ydl_with_fallback(
+            "连接测试",
+            _run,
+            extra_opts={"quiet": True, "no_warnings": True},
+        )
+        return True, result
     except Exception as e:
         return False, str(e)
 
@@ -160,9 +282,8 @@ def audio_download(video_id, output_dir="data/voice/cache"):
         logger.info(f"YouTube audio cache hit: {target_file}")
         return target_file
 
-    ydl_opts = get_ydl_base_opts()
     outtmpl = os.path.join(output_dir, f"{video_id}.%(ext)s")
-    ydl_opts.update({
+    extra_opts = {
         "format": "bestaudio/best",
         "outtmpl": outtmpl,
         "postprocessors": [{
@@ -171,11 +292,15 @@ def audio_download(video_id, output_dir="data/voice/cache"):
             "preferredquality": "192",
         }],
         "overwrites": True,
-    })
+    }
 
     logger.info(f"Downloading YouTube audio: {url} -> {target_file}")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+
+    def _run(ydl_opts, _strategy_name):
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+    _run_ydl_with_fallback(f"音频下载({video_id})", _run, extra_opts=extra_opts)
 
     if not os.path.exists(target_file):
         for f in os.listdir(output_dir):
@@ -200,18 +325,21 @@ def video_download(video_id, output_dir="data/video/cache"):
         logger.info(f"YouTube video cache hit: {target_file}")
         return target_file
 
-    ydl_opts = get_ydl_base_opts()
     outtmpl = os.path.join(output_dir, f"{video_id}.%(ext)s")
-    ydl_opts.update({
+    extra_opts = {
         "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
         "outtmpl": outtmpl,
         "merge_output_format": "mp4",
         "overwrites": True,
-    })
+    }
 
     logger.info(f"Downloading YouTube video: {url} -> {target_file}")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+
+    def _run(ydl_opts, _strategy_name):
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+
+    _run_ydl_with_fallback(f"视频下载({video_id})", _run, extra_opts=extra_opts)
 
     if not os.path.exists(target_file):
         for f in os.listdir(output_dir):
@@ -257,9 +385,12 @@ def get_info(video_id):
             raise ImportError("无法加载或安装 yt-dlp 模块")
 
     url = f"https://www.youtube.com/watch?v={video_id}"
-    ydl_opts = get_ydl_base_opts()
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+
+    def _run(ydl_opts, _strategy_name):
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    info = _run_ydl_with_fallback(f"获取信息({video_id})", _run)
     print(f"标题: {info.get('title')}")
     print(f"作者: {info.get('uploader')}")
     print(f"时长(秒): {info.get('duration')}")

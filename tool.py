@@ -1045,9 +1045,10 @@ async def youtube_cookie_and_login_helper():
   [4]. 测试当前 YouTube 连接与 Cookie 有效性
   [5]. 查看获取 YouTube cookies.txt 的详细图文步骤
   [6]. 旧版 pytubefix 网页设备码 OAuth 授权登录
+  [7]. 更新 yt-dlp 与 yt-dlp-ejs (修复签名解算/格式不可用问题)
   [0]. 返回主菜单
 """)
-        sub_choice = input("请输入选项序号 [0-6]：").strip()
+        sub_choice = input("请输入选项序号 [0-7]：").strip()
 
         if sub_choice == "1":
             print("\n--- 导入本地 cookies.txt 文件 ---")
@@ -1211,6 +1212,21 @@ async def youtube_cookie_and_login_helper():
                 logger.info("pytubefix 登录流程完成！")
             except Exception as e:
                 logger.error(f"pytubefix 登录失败: {e}")
+
+        elif sub_choice == "7":
+            print("\n--- 更新 yt-dlp 与 yt-dlp-ejs ---")
+            logger.info("正在更新 yt-dlp 与 yt-dlp-ejs 到最新版本...")
+            try:
+                res = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp", "yt-dlp-ejs"],
+                    check=False,
+                )
+                if res.returncode == 0:
+                    logger.info("✅ yt-dlp 与 yt-dlp-ejs 更新完成！重启 Bot 后生效。")
+                else:
+                    logger.error(f"更新返回非零状态码 ({res.returncode})，可尝试手动执行: {sys.executable} -m pip install -U yt-dlp yt-dlp-ejs")
+            except Exception as e:
+                logger.error(f"更新 yt-dlp / yt-dlp-ejs 失败: {e}")
 
         elif sub_choice == "0":
             break

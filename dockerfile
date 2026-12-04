@@ -14,7 +14,7 @@ RUN set -eux; \
         python3-dev \
         cmake \
         meson; \
-    curl -fsSL https://deb.nodesource.com/setup_18.x | bash -; \
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; \
     apt-get install -y --no-install-recommends nodejs; \
     rm -rf /var/lib/apt/lists/*
 
@@ -49,7 +49,7 @@ RUN set -eux; \
         libcairo2 \
         tzdata \
         libzbar0; \
-    curl -fsSL https://deb.nodesource.com/setup_18.x | bash -; \
+    curl -fsSL https://deb.nodesource.com/setup_22.x | bash -; \
     apt-get install -y --no-install-recommends nodejs; \
     ln -fs /usr/share/zoneinfo/Asia/Shanghai /etc/localtime; \
     dpkg-reconfigure --frontend noninteractive tzdata; \

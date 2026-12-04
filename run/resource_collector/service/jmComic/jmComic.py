@@ -19,6 +19,10 @@ import urllib.parse
 import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
+from framework_common.utils.install_and_import import check_and_update
+
+# 导入前检查 jmcomic 版本并自动更新（受 basic_config.yaml dependency_manager 冷却间隔控制）
+check_and_update("jmcomic")
 import jmcomic
 from jmcomic import (
     JmOption, JmAlbumDetail, JmPhotoDetail,
