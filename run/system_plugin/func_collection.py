@@ -8,7 +8,7 @@ from run.basic_plugin.service.nasa_api import get_nasa_apod
 from framework_common.database_util.llmDB import delete_user_history, clear_all_history
 from framework_common.database_util.User import add_user, get_user, record_sign_in, update_user
 from datetime import datetime
-from run.group_fun.service.wife_you_want import today_check_api
+from run.group_fun.service.wife_you_want import today_check_api, save_image_response
 from io import BytesIO
 from PIL import Image as PlImage
 from run.basic_plugin.service.divination import tarotChoice
@@ -92,17 +92,26 @@ async def call_user_data_sign(bot,event,config):
     user_data.signed_days = json.loads(user_data.signed_days)
     uer_sign_days = len(user_data.signed_days)
     formatted_date = datetime.now().strftime("%Y年%m月%d日")
-    today_wife_api, header = config.group_fun.config["today_wife"]["api"], config.group_fun.config["today_wife"]["header"]
+    today_wife_cfg = config.group_fun.config["today_wife"]
+    today_wife_api = today_wife_cfg["api"]
+    header = today_wife_cfg.get("header", "")
+    priority_mode = today_wife_cfg.get("priority_mode", True)
+    priority_top_n = today_wife_cfg.get("priority_top_n", 1)
+    cache_img_path = f"data/pictures/cache/wife_{userid}.jpg"
     try:
-        response = await today_check_api(today_wife_api, header)
-        img = PlImage.open(BytesIO(response.content))
-        if config.system_plugin.config["user_data"]["签到附带原图"] and img != "data/system/oc.jpg":
-            img.save(f"data/pictures/cache/wife_{userid}.jpg")
-            img = f"data/pictures/cache/wife_{userid}.jpg"
+        response = await today_check_api(
+            today_wife_api,
+            header,
+            priority_mode=priority_mode,
+            priority_top_n=priority_top_n,
+        )
+        if response is None:
+            raise RuntimeError("所有签到图片 API 均请求失败")
+        img = save_image_response(response, cache_img_path)
     except Exception as e:
         traceback.print_exc()
-        bot.logger.error("获取图片失败，使用预设图片: data/system/oc.jpg")
-        img="data/system/oc.jpg"
+        bot.logger.error(f"获取图片失败({e})，使用预设图片: data/system/oc.jpg")
+        img = "data/system/oc.jpg"
     tarottxt, tarotimg, tarots = tarotChoice(config.basic_plugin.config["tarot"]["mode"])
     r = random.randint(1, 100)
     if r <= 10:

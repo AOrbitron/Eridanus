@@ -1,8 +1,11 @@
 import asyncio
 import calendar
+import os
+import random
 import time
 import gc
 import traceback
+from io import BytesIO
 
 from framework_common.database_util.ManShuoDrawCompatibleDataBase import AsyncSQLiteDatabase
 from framework_common.manshuo_draw.manshuo_draw import manshuo_draw
@@ -211,40 +214,99 @@ def run_async_task():
         gc.collect()
 
 
-async def today_check_api(today_wife_api, header, num_check=None):
-    headers = {'Referer': header}
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
-    async def try_single_api(api_url):
-        try:
-            async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
-                response = await client.get(api_url, headers=headers)
-                content_type = response.headers.get('Content-Type', '').lower()
-                #print(f"API: {api_url}, Final URL: {response.url}, Status: {response.status_code}, "
-                #      f"Content-Type: {content_type}, Content-Length: {len(response.content)}, "
-                #      f"First-Bytes: {response.content[:10]}")
-                if (response.status_code == 200 and
-                        len(response.content) > 0 and
-                        ('image' in content_type or
-                         response.content.startswith(b'\xff\xd8') or  # JPEG
-                         response.content.startswith(b'\x89PNG'))):  # PNG
-                    return response
-                return None
-        except Exception as e:
-            print(f"Request error for {api_url}: {e}")
-            return None
 
+def _is_valid_image_bytes(content: bytes, content_type: str = "") -> bool:
+    if not content or len(content) < 1024:
+        return False
+    is_image_header = (
+        'image' in content_type
+        or content.startswith(b'\xff\xd8')  # JPEG
+        or content.startswith(b'\x89PNG')  # PNG
+        or (content.startswith(b'RIFF') and content[8:12] == b'WEBP')  # WEBP
+        or content.startswith((b'GIF87a', b'GIF89a'))  # GIF
+    )
+    if not is_image_header:
+        return False
     try:
-        tasks = [asyncio.create_task(try_single_api(api)) for api in today_wife_api]
+        with Image.open(BytesIO(content)) as img:
+            img.verify()
+        return True
+    except Exception:
+        return False
 
-        for task in asyncio.as_completed(tasks):
-            result = await task
-            if result is not None:
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                return result
+
+def save_image_response(response, save_path: str) -> str:
+    """将图片响应安全解码并保存为标准 JPEG，兼容 WEBP/PNG/RGBA 等格式。"""
+    if response is None or not getattr(response, "content", None):
+        raise ValueError("Empty image response")
+    parent = os.path.dirname(save_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with Image.open(BytesIO(response.content)) as img:
+        if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[-1])
+            background.save(save_path, format="JPEG", quality=92)
+            rgba.close()
+            background.close()
+        else:
+            rgb = img.convert("RGB") if img.mode != "RGB" else img
+            rgb.save(save_path, format="JPEG", quality=92)
+            if rgb is not img:
+                rgb.close()
+    return save_path
+
+
+async def today_check_api(
+    today_wife_api,
+    header=None,
+    num_check=None,
+    priority_mode: bool = True,
+    priority_top_n: int = 1,
+):
+    headers = {'User-Agent': _DEFAULT_USER_AGENT}
+    if header and isinstance(header, str) and header.strip():
+        headers['Referer'] = header.strip()
+
+    if isinstance(today_wife_api, str):
+        api_candidates = [today_wife_api]
+    else:
+        api_candidates = [u for u in (today_wife_api or []) if isinstance(u, str) and u.strip()]
+
+    if not api_candidates:
         return None
 
+    if not priority_mode:
+        random.shuffle(api_candidates)
+    else:
+        top_n = max(1, int(priority_top_n or 1))
+        if top_n > 1 and len(api_candidates) > 1:
+            primary = api_candidates[:top_n]
+            fallback = api_candidates[top_n:]
+            random.shuffle(primary)
+            api_candidates = primary + fallback
+
+    timeout = httpx.Timeout(12.0, connect=5.0)
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            for api_url in api_candidates:
+                try:
+                    response = await client.get(api_url, headers=headers)
+                    content_type = response.headers.get('Content-Type', '').lower()
+                    if response.status_code == 200 and _is_valid_image_bytes(response.content, content_type):
+                        return response
+                    print(f"Invalid image response from {api_url}: status={response.status_code}, content-type={content_type}, len={len(response.content)}")
+                except Exception as e:
+                    print(f"Request error for {api_url}: {e}")
+        return None
     finally:
         gc.collect()
 

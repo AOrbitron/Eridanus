@@ -50,9 +50,9 @@ protocol:
     access_token: ""   # Milky 鉴权 token，默认为空（Bearer Token）
     client:            # Eridanus 主动连接 Milky 服务端
       enable: true
-      api_url: "http://127.0.0.1:3001"        # Milky HTTP API 根地址
+      api_url: "http://127.0.0.1:3002"        # Milky HTTP API 根地址
       api_timeout: 60                         # 单次请求超时秒数；发送超时不自动重发，避免重复消息
-      event_ws_url: "ws://127.0.0.1:3001/event" # Milky 事件流 WebSocket 地址
+      event_ws_url: "ws://127.0.0.1:3002/event" # Milky 事件流 WebSocket 地址
     webhook_server:    # Eridanus 作为 Webhook 服务端接收事件上报，默认关闭
       enable: false
       host: "0.0.0.0"
@@ -79,3 +79,7 @@ git_update_source: 0 # 默认更新使用的Git源序号：0为官方GitHub源(h
 
 
 pypi_source: "https://mirrors.aliyun.com/pypi/simple/" # PyPI 镜像源配置：默认阿里源(https://mirrors.aliyun.com/pypi/simple/)，海外机器或需要官方源可配置为 https://pypi.org/simple/ 或其他镜像
+dependency_manager: # 依赖自动检查与更新配置（update_and_import / check_and_update）
+  auto_update: true          # 是否在导入易失效依赖（如 yt-dlp / jmcomic）前自动检查并更新版本
+  check_interval_hours: 6    # 同一依赖检查更新的冷却间隔（小时），0 表示每次启动都检查
+  check_timeout: 6           # 检查远端版本的网络超时时间（秒），超时将跳过并直接使用本地版本

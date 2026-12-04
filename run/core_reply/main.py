@@ -607,10 +607,17 @@ def main(bot: ExtendBot, config: YAMLManager):
             await add_to_context()
             return
 
-        # 桌面屏幕感知副驾驶：仅当来自启用了副驾驶的 Live2D 端时附带当前屏幕与活动窗口上下文
-        copilot_prefix = None
+        # Live2D 桌面形象服务提示词 + 可选桌面屏幕感知副驾驶
+        prefix_parts = []
         history_user_override = None
         is_proactive_copilot = False
+        is_live2d = bool(getattr(event, "live2d", False) or getattr(event, "copilot", False))
+        if is_live2d:
+            try:
+                from run.live2d.service.screen_copilot import build_live2d_system_prefix
+                prefix_parts.append(build_live2d_system_prefix())
+            except Exception as l2d_err:
+                bot.logger.debug(f"[MaiReply] 加载 Live2D 服务提示词失败: {l2d_err}")
         if getattr(event, "copilot", False):
             try:
                 from run.live2d.service.screen_copilot import (
@@ -630,7 +637,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                     }
                 else:
                     screen_ctx = await asyncio.to_thread(capture_screen_context)
-                copilot_prefix = build_copilot_system_prefix(screen_ctx, proactive=is_proactive_copilot)
+                prefix_parts.append(build_copilot_system_prefix(screen_ctx, proactive=is_proactive_copilot))
                 if screen_ctx.get("image_data_url"):
                     img_part = {"type": "image_url", "image_url": {"url": screen_ctx["image_data_url"]}}
                     if isinstance(content, list):
@@ -641,6 +648,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                 history_user_override = "[主动观察桌面]" if is_proactive_copilot else clean_text
             except Exception as copilot_err:
                 bot.logger.warning(f"[MaiReply] 屏幕副驾驶采集失败（降级为纯文本对话）: {copilot_err}")
+        copilot_prefix = "\n\n".join(p for p in prefix_parts if p) or None
 
         # 异步处理，传入 triggered_by_llm 标记
         asyncio.create_task(
@@ -669,10 +677,17 @@ def main(bot: ExtendBot, config: YAMLManager):
         pure_text, content = await extract_message_content(event, bot)
         clean_text = pure_text or text
 
-        # 桌面屏幕感知副驾驶：私聊模式下同样支持 Live2D 屏幕与窗口上下文及主动观察
-        copilot_prefix = None
+        # Live2D 桌面形象服务提示词 + 可选私聊桌面屏幕感知副驾驶
+        prefix_parts = []
         history_user_override = None
         is_proactive_copilot = False
+        is_live2d = bool(getattr(event, "live2d", False) or getattr(event, "copilot", False))
+        if is_live2d:
+            try:
+                from run.live2d.service.screen_copilot import build_live2d_system_prefix
+                prefix_parts.append(build_live2d_system_prefix())
+            except Exception as l2d_err:
+                bot.logger.debug(f"[MaiReply] 加载私聊 Live2D 服务提示词失败: {l2d_err}")
         if getattr(event, "copilot", False):
             try:
                 from run.live2d.service.screen_copilot import (
@@ -692,7 +707,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                     }
                 else:
                     screen_ctx = await asyncio.to_thread(capture_screen_context)
-                copilot_prefix = build_copilot_system_prefix(screen_ctx, proactive=is_proactive_copilot)
+                prefix_parts.append(build_copilot_system_prefix(screen_ctx, proactive=is_proactive_copilot))
                 if screen_ctx.get("image_data_url"):
                     img_part = {"type": "image_url", "image_url": {"url": screen_ctx["image_data_url"]}}
                     if isinstance(content, list):
@@ -703,6 +718,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                 history_user_override = "[主动观察桌面]" if is_proactive_copilot else clean_text
             except Exception as copilot_err:
                 bot.logger.warning(f"[MaiReply] 私聊屏幕副驾驶采集失败（降级为纯文本对话）: {copilot_err}")
+        copilot_prefix = "\n\n".join(p for p in prefix_parts if p) or None
 
         # 私聊不传 triggered_by_llm，不限制长度
         asyncio.create_task(

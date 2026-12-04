@@ -751,7 +751,7 @@ async function playPcmStream(resp, sampleRate, channels, gen) {
       const src = ctx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(analyser);
-      const startAt = Math.max(ctx.currentTime + 0.03, nextPlayTime);
+      const startAt = Math.max(ctx.currentTime + 0.06, nextPlayTime);
       nextPlayTime = startAt + audioBuf.duration;
       state.activeStreamSources.add(src);
       src.onended = () => {
@@ -1130,7 +1130,7 @@ function getChatMode() {
 
 function buildOutboundPayload(text, extraMeta) {
   const mode = getChatMode();
-  const meta = { msg_id: Date.now(), chat_mode: mode, ...(extraMeta || {}) };
+  const meta = { msg_id: Date.now(), chat_mode: mode, live2d: true, ...(extraMeta || {}) };
   if (mode === "group") {
     return [
       meta,

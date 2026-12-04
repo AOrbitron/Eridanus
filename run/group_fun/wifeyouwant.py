@@ -22,7 +22,7 @@ from developTools.event.events import GroupMessageEvent, LifecycleMetaEvent
 from developTools.message.message_components import Node, Text, Image, At
 from run.group_fun.service.wife_you_want import manage_group_status, manage_group_add, \
     manage_group_check, PIL_lu_maker, \
-    run_async_task, today_check_api, query_group_users, add_or_update_user_collect
+    run_async_task, today_check_api, save_image_response, query_group_users, add_or_update_user_collect
 
 
 WORDS_MAPPING = {
@@ -90,8 +90,14 @@ def main(bot, config):
     scheduler.add_job(cleanup_memory, trigger=CronTrigger(minute=0))  # 每小时清理一次
     scheduler.start()
 
-    today_wife_api, header = config.group_fun.config["today_wife"]["api"], config.group_fun.config["today_wife"][
-        "header"]
+    async def fetch_today_wife_image():
+        cfg = config.group_fun.config["today_wife"]
+        return await today_check_api(
+            cfg["api"],
+            cfg.get("header", ""),
+            priority_mode=cfg.get("priority_mode", True),
+            priority_top_n=cfg.get("priority_top_n", 1),
+        )
 
 
 
@@ -117,10 +123,9 @@ def main(bot, config):
                     # 批量处理图片，避免多次创建临时文件
                     for i in range(number):
                         try:
-                            response = await today_check_api(today_wife_api, header)
+                            response = await fetch_today_wife_image()
                             temp_path = f'{filepath}/today_wife_{i}.jpg'
-                            with open(temp_path, 'wb') as file:
-                                file.write(response.content)
+                            save_image_response(response, temp_path)
                             bot.logger.info(f"api获取到第{i + 1}个老婆！")
                             cmList.append(Node(content=[Image(file=temp_path)]))
                         except Exception as e:
@@ -141,10 +146,9 @@ def main(bot, config):
                             pass
                 else:
                     try:
-                        response = await today_check_api(today_wife_api, header)
+                        response = await fetch_today_wife_image()
                         img_path = f'{filepath}/today_wife.jpg'
-                        with open(img_path, 'wb') as file:
-                            file.write(response.content)
+                        save_image_response(response, img_path)
                         await bot.send(event, Image(file=img_path))
 
                         # 清理临时文件
@@ -240,12 +244,10 @@ def main(bot, config):
 
             try:
                 #pprint.pprint((await bot.get_group_member_info(target_group, target_id))['data'])
-                today_wife_api, header = config.group_fun.config["today_wife"]["api"], config.group_fun.config["today_wife"]["header"]
-                response = await today_check_api(today_wife_api, header)
+                response = await fetch_today_wife_image()
                 img_path = f'data/pictures/wife_you_want_img/today_wife.jpg'
 
-                with open(img_path, 'wb') as file:
-                    file.write(response.content)
+                save_image_response(response, img_path)
 
                 if config.group_fun.config["today_wife"]["is_at"]:
                     await bot.send_group_message(target_group, [f'这里是今天的 ', At(qq=target_id), f' 哟~~~\n',
@@ -607,12 +609,16 @@ class GroupFunHandler:
         """发送今日群主消息"""
         try:
             api = self.config["api"]
-            header = self.config["header"]
-            response = await today_check_api(api, header)
+            header = self.config.get("header", "")
+            response = await today_check_api(
+                api,
+                header,
+                priority_mode=self.config.get("priority_mode", True),
+                priority_top_n=self.config.get("priority_top_n", 1),
+            )
 
             img_path = 'data/pictures/wife_you_want_img/today_wife.jpg'
-            with open(img_path, 'wb') as file:
-                file.write(response.content)
+            save_image_response(response, img_path)
 
             result = await self.bot.send(event, [
                 f'这里是今天的{target_name}哟~~~\n',

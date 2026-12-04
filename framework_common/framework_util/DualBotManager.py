@@ -99,6 +99,7 @@ class DualBotManager:
                             # 事件对象上，供下游(如 JM)据此跳过仅面向公开平台的脱敏处理。
                             try:
                                 event_obj.from_secondary = bool(getattr(self.secondary_bot, "is_secondary", True))
+                                event_obj.live2d = bool(data.get("live2d", False))
                                 event_obj.copilot = bool(data.get("copilot", False))
                                 event_obj.proactive_copilot = bool(data.get("proactive_copilot", False))
                                 if data.get("copilot_image"):

@@ -1,10 +1,14 @@
 today_wife:
   api:
-  - 'https://sese.iw233.top/iapi.php?sort=random'
-  - 'https://moe.jitsu.top/api'
-  - 'https://api.seaya.link/wap'
-  - 'https://cnmiw.com/api.php?sort=CDNtop'
-  header: 'https://weibo.com/'          #知道的自己改，不知道的不要动
+  - 'https://t.alcy.cc/ycy'
+  - 'https://t.alcy.cc/mp'
+  - 'https://api.yujn.cn/api/ACG.php'
+  - 'https://pic.re/image'
+  - 'https://www.loliapi.com/acg/'
+  - 'https://www.dmoe.cc/random.php'
+  priority_mode: true                   #true=按列表从上到下优先请求(失败自动降级)；false=全部随机轮换
+  priority_top_n: 1                     #第一梯队接口数量(设为1严格优先第1个；设为2则前2个同级随机并优先于后续备用源)
+  header: ''                            #可选自定义Referer，留空则不发送Referer
   wifePrefix: '/'                       #透群友的指令前缀
   今日萝莉: True
   今日老公: True

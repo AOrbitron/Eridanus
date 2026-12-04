@@ -1819,6 +1819,7 @@ def handle_websocket(ws):
                 is_update = True
                 message_id = time_now
                 chat_mode = "group"
+                live2d_flag = False
                 copilot_flag = False
                 proactive_copilot_flag = False
                 copilot_image = None
@@ -1830,6 +1831,7 @@ def handle_websocket(ws):
                         chat_mode = raw_mode
                     copilot_flag = bool(message[0].get("copilot", False))
                     proactive_copilot_flag = bool(message[0].get("proactive_copilot", False))
+                    live2d_flag = bool(message[0].get("live2d", False) or ("copilot" in message[0]) or proactive_copilot_flag)
                     raw_img = message[0].get("copilot_image")
                     if isinstance(raw_img, str) and raw_img.startswith("data:image/") and len(raw_img) <= 6 * 1024 * 1024:
                         copilot_image = raw_img
@@ -1879,6 +1881,7 @@ def handle_websocket(ws):
                         'message_format': 'array',
                         'post_type': 'message',
                         'adapter_source': 'webui',
+                        'live2d': live2d_flag,
                         'copilot': copilot_flag,
                         'proactive_copilot': proactive_copilot_flag,
                     }
@@ -1906,6 +1909,7 @@ def handle_websocket(ws):
                         'post_type': 'message',
                         'group_id': 879886836,
                         'adapter_source': 'webui',
+                        'live2d': live2d_flag,
                         'copilot': copilot_flag,
                         'proactive_copilot': proactive_copilot_flag,
                     }
