@@ -99,11 +99,29 @@ class EpisodeArchive:
 
         self._trig_keys = keys
 
+    @staticmethod
+    def _sanitize_event_text(text: str, max_chars: int = 1500) -> str:
+        """Compact oversized raw payloads (e.g. QQ light_app JSON cards or repeated emoji spam) before archiving."""
+        raw = str(text or "").strip()
+        if not raw:
+            return ""
+        # Compact giant raw light_app JSON payloads to keep prompt/app_name instead of 15KB JSON blobs
+        if len(raw) > 500 and "'type': 'light_app'" in raw and "json_payload" in raw:
+            prompt_m = re.search(r'"prompt"\s*:\s*"([^"]{1,120})"', raw)
+            app_m = re.search(r"'app_name'\s*:\s*'([^']{1,80})'", raw)
+            label = prompt_m.group(1) if prompt_m else (app_m.group(1) if app_m else "light_app")
+            return f"[QQ小程序/卡片: {label}]"
+        # Collapse extreme single-character / emoji spam (e.g. 5000x 🦌)
+        raw = re.sub(r"(.)\1{19,}", lambda m: m.group(1) * 12 + "…", raw)
+        if len(raw) > max_chars:
+            raw = raw[:max_chars] + "…"
+        return raw
+
     def _event(self, speaker_name: str, speaker_id: str, text: str, is_bot: bool, ts: float, message_id: Optional[str] = None) -> Dict[str, Any]:
         return {
             "name": str(speaker_name),
             "id": str(speaker_id),
-            "text": str(text).strip(),
+            "text": self._sanitize_event_text(text),
             "is_bot": bool(is_bot),
             "ts": float(ts),
             "message_id": str(message_id) if message_id else None,
@@ -627,9 +645,19 @@ class EpisodeArchive:
         """, (self._namespace, limit)).fetchall()
 
     def _embedding_text(self, text: str, fact_type: str = "episode") -> str:
+        t = str(text or "")
+        # Collapse extreme repeated-character spam (e.g. legacy 9000+ emoji episodes) before embedding
+        if len(t) > 500:
+            t = re.sub(r"(.)\1{19,}", lambda m: m.group(1) * 12 + "…", t)
+        max_chars = int(self.cfg.get("index", {}).get("max_message_chars", 16000) or 16000)
+        if getattr(self, "_provider", "") == "cloudflare":
+            # @cf/baai/bge-m3 has an 8192-token ceiling; keep pre-trim generous and let _embed shrink if needed
+            max_chars = min(max_chars, 10000)
+        if max_chars > 0 and len(t) > max_chars:
+            t = t[:max_chars]
         if fact_type == "fact":
-            return f"事实记忆: {text}"
-        return text
+            return f"事实记忆: {t}"
+        return t
 
     def _recent_events(self, db, scope: str, limit: int = 6):
         return db.execute("""

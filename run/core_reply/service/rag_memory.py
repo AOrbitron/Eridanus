@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -370,13 +371,46 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
             state.count = 0
 
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            async def request_batch(batch, allow_fallback=True):
+            _seq_len_re = re.compile(r"sequence too long[:\s]*(\d+)\s*>\s*(\d+)", re.IGNORECASE)
+
+            def _is_context_length_error(status_code: int, body_text: str) -> bool:
+                if status_code not in (400, 413):
+                    return False
+                err = (body_text or "").lower()
+                return any(
+                    marker in err for marker in (
+                        'max context reached', 'maximum context length',
+                        'context length exceeded', 'too many tokens',
+                        'maximum number of tokens', 'input is too long',
+                        'sequence too long', 'exceeds maximum',
+                        'exceeds the maximum', 'token limit',
+                        '"code":8007', '"code": 8007',
+                    )
+                )
+
+            def _shrink_single_text(text_val: str, body_text: str) -> str:
+                cur_len = len(text_val)
+                if cur_len <= 128:
+                    return text_val
+                m = _seq_len_re.search(body_text or "")
+                if m:
+                    actual_tok, max_tok = int(m.group(1)), int(m.group(2))
+                    if actual_tok > max_tok > 0:
+                        ratio = max(0.25, min(0.85, (max_tok / actual_tok) * 0.85))
+                    else:
+                        ratio = 0.65
+                else:
+                    ratio = 0.65
+                new_len = max(128, min(cur_len - 1, int(cur_len * ratio)))
+                return text_val[:new_len]
+
+            async def request_batch(batch, single_shrink_retries=4):
                 nonlocal request_count
                 limit = getattr(self, '_embedding_batch_limit', 0)
                 if limit and len(batch) > limit:
                     result = []
                     for offset in range(0, len(batch), limit):
-                        result.extend(await request_batch(batch[offset:offset + limit], allow_fallback))
+                        result.extend(await request_batch(batch[offset:offset + limit], single_shrink_retries))
                     return result
 
                 wire = dict(payload)
@@ -386,24 +420,24 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                     state.count = request_count
                 response = await client.post(url, headers=headers, json=wire)
                 if response.status_code != 200:
-                    error = response.text.lower()
-                    context_error = response.status_code in (400, 413) and any(
-                        marker in error for marker in (
-                            'max context reached', 'maximum context length',
-                            'context length exceeded', 'too many tokens',
-                            'maximum number of tokens', 'input is too long'))
-                    if context_error and len(batch) > 1 and allow_fallback:
+                    context_error = _is_context_length_error(response.status_code, response.text)
+                    if context_error and len(batch) > 1:
                         middle = len(batch) // 2
-                        learned = max(1, middle)
-                        old_limit = getattr(self, '_embedding_batch_limit', 0)
-                        self._embedding_batch_limit = min(old_limit, learned) if old_limit else learned
                         self._warn(
-                            "[MaiReply RAG] Embedding输入超限，拆批 %d -> %d+%d；"
-                            "原文不截断，后续请求最多 %d 条",
-                            len(batch), middle, len(batch) - middle,
-                            self._embedding_batch_limit)
-                        return await request_batch(batch[:middle], False) + await request_batch(batch[middle:], False)
-                    detail = (' (single text exceeds model context; not truncated)' if len(batch) == 1
+                            "[MaiReply RAG] Embedding输入超限，二分拆批 %d -> %d+%d 以隔离超长条目",
+                            len(batch), middle, len(batch) - middle)
+                        return (
+                            await request_batch(batch[:middle], single_shrink_retries)
+                            + await request_batch(batch[middle:], single_shrink_retries)
+                        )
+                    if context_error and len(batch) == 1 and single_shrink_retries > 0:
+                        shrunk = _shrink_single_text(batch[0], response.text)
+                        if len(shrunk) < len(batch[0]):
+                            self._warn(
+                                "[MaiReply RAG] 单条记忆超出向量模型上下文上限，自动缩减向量化输入 %d -> %d 字符（原文不变，剩余重试 %d 次）",
+                                len(batch[0]), len(shrunk), single_shrink_retries - 1)
+                            return await request_batch([shrunk], single_shrink_retries - 1)
+                    detail = (' (single text exceeds model context after shrink retries)' if len(batch) == 1
                               else ' (context fallback exhausted; no further immediate retry)') if context_error else ''
                     raise RuntimeError(
                         f'Embedding API HTTP {response.status_code}{detail}: {response.text[:200]}')
