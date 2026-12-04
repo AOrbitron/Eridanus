@@ -3,7 +3,7 @@ webui_enable: true        # 开启后浏览器访问 http://localhost:5007/live2
 webui_password: "eridanus"
 master_only: true          # 纯桌宠模式
 model_path: ""             # 自定义模型文件夹（相对项目根目录或绝对路径），优先生效。留空则用下方内置 model
-model: "灵魂潮汐-阿卡赛特 心核恒慕"  # 内置模型：desktop/models 下的文件夹名（可切换 hiyori_pro_en 等）
+model: "灵魂潮汐-爱莉莎 完美篇章"  # 内置默认模型：desktop/models 下的文件夹名
 auto_install: true         # 首次启用时若缺 node_modules 则自动执行 npm install
 electron_mirror: "https://registry.npmmirror.com/-/binary/electron/"
 npm_registry: "https://registry.npmmirror.com/"
@@ -21,6 +21,7 @@ interaction:               # 引擎交互增强配置
   motion_sound: true       # 启用动作音声（需关闭下方屏蔽开关才播放）
   suppress_model_media: true # 默认屏蔽原模型自带语音与台词，避免与 bot 人设冲突
   key_triggers: true       # 启用模型自带 KeyTrigger 热键（如按 1 切换戒指）
+  chat_mode: "private"     # 对话事件模式：private（默认，走 PrivateMessageEvent 共享 QQ 私聊上下文）/ group（群聊模式，适合触发纯指令）
   copilot_chat: true       # 桌宠发消息时附带当前屏幕与活动窗口上下文（副驾驶）
   copilot_proactive: false # 是否定时主动观察屏幕变动并轻声吐槽/协助
   copilot_interval_sec: 45 # 主动观察检测间隔（秒）

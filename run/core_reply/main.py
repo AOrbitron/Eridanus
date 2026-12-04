@@ -666,8 +666,55 @@ def main(bot: ExtendBot, config: YAMLManager):
             return
 
         pure_text, content = await extract_message_content(event, bot)
+        clean_text = pure_text or text
+
+        # 桌面屏幕感知副驾驶：私聊模式下同样支持 Live2D 屏幕与窗口上下文及主动观察
+        copilot_prefix = None
+        history_user_override = None
+        is_proactive_copilot = False
+        if getattr(event, "copilot", False):
+            try:
+                from run.live2d.service.screen_copilot import (
+                    build_copilot_system_prefix,
+                    capture_screen_context,
+                )
+                is_proactive_copilot = bool(getattr(event, "proactive_copilot", False))
+                remote_img = getattr(event, "copilot_image", None)
+                remote_win = getattr(event, "copilot_window", None)
+                if isinstance(remote_img, str) and remote_img.startswith("data:image/"):
+                    win_info = remote_win if isinstance(remote_win, dict) else {}
+                    screen_ctx = {
+                        "window_title": str(win_info.get("title") or ""),
+                        "process_name": str(win_info.get("process") or ""),
+                        "image_data_url": remote_img,
+                        "capture_error": "",
+                    }
+                else:
+                    screen_ctx = await asyncio.to_thread(capture_screen_context)
+                copilot_prefix = build_copilot_system_prefix(screen_ctx, proactive=is_proactive_copilot)
+                if screen_ctx.get("image_data_url"):
+                    img_part = {"type": "image_url", "image_url": {"url": screen_ctx["image_data_url"]}}
+                    if isinstance(content, list):
+                        content.append(img_part)
+                    else:
+                        base_text = str(content or clean_text or "看看我现在的桌面屏幕")
+                        content = [{"type": "text", "text": base_text}, img_part]
+                history_user_override = "[主动观察桌面]" if is_proactive_copilot else clean_text
+            except Exception as copilot_err:
+                bot.logger.warning(f"[MaiReply] 私聊屏幕副驾驶采集失败（降级为纯文本对话）: {copilot_err}")
+
         # 私聊不传 triggered_by_llm，不限制长度
-        asyncio.create_task(engine.handle(bot, event, pure_text or text, multimodal_content=content))
+        asyncio.create_task(
+            engine.handle(
+                bot,
+                event,
+                clean_text,
+                multimodal_content=content,
+                system_prompt_prefix=copilot_prefix,
+                history_user_text=history_user_override,
+                allow_silent=is_proactive_copilot,
+            )
+        )
 
     def prefix_check(message: str, prefix: list):
         for p in prefix:

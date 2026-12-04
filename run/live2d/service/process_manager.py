@@ -48,7 +48,7 @@ def resolve_model_dir(config):
     if model_path:
         base = model_path if os.path.isabs(model_path) else os.path.join(PROJECT_ROOT, model_path)
         return os.path.abspath(base)
-    return os.path.join(MODELS_DIR, config.get("model", "hiyori_pro_en"))
+    return os.path.join(MODELS_DIR, config.get("model", "灵魂潮汐-爱莉莎 完美篇章"))
 
 
 AUG_SUFFIX = ".eridanus.model3.json"  # 自动生成的增强模型文件后缀
@@ -313,6 +313,7 @@ class Live2DProcessManager:
             "motion_sound": True,
             "suppress_model_media": True,
             "key_triggers": True,
+            "chat_mode": "private",
             "copilot_chat": True,
             "copilot_proactive": False,
             "copilot_interval_sec": 45,

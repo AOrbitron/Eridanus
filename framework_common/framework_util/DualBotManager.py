@@ -170,8 +170,9 @@ class DualBotManager:
                     is_virtual_group = True
 
             if is_virtual_group:
-                # 使用副Bot发送
-                self.primary_bot.logger.info_msg(f"消息路由到副Bot发送，群号: {event.group_id}")
+                # 使用副Bot发送（同时兼容 GroupMessageEvent 与 PrivateMessageEvent）
+                target_desc = f"群号: {event.group_id}" if hasattr(event, "group_id") else f"私聊: {getattr(event, 'user_id', '')}"
+                self.primary_bot.logger.info_msg(f"消息路由到副Bot发送，{target_desc}")
                 return await self._send_via_secondary_bot(event, components, Quote)
             else:
                 # 使用主Bot的原始发送逻辑

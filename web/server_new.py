@@ -1814,16 +1814,20 @@ def handle_websocket(ws):
                         except Exception:
                             clients.discard(client)
 
-            # 3. 原始 WebUI 前端发送的 Array 格式消息，包装为标准 OneBot v11 Group 消息并注入
+            # 3. WebUI / Live2D 前端发送的 Array 格式消息，按 chat_mode 包装为标准 OneBot v11 Private 或 Group 事件并注入
             elif isinstance(message, list):
                 is_update = True
                 message_id = time_now
+                chat_mode = "group"
                 copilot_flag = False
                 proactive_copilot_flag = False
                 copilot_image = None
                 copilot_window = None
                 if message and isinstance(message[0], dict) and "msg_id" in message[0] and "type" not in message[0]:
                     message_id = message[0]["msg_id"]
+                    raw_mode = str(message[0].get("chat_mode") or "").strip().lower()
+                    if raw_mode in ("private", "group"):
+                        chat_mode = raw_mode
                     copilot_flag = bool(message[0].get("copilot", False))
                     proactive_copilot_flag = bool(message[0].get("proactive_copilot", False))
                     raw_img = message[0].get("copilot_image")
@@ -1847,32 +1851,64 @@ def handle_websocket(ws):
                     except Exception as ex:
                         logger.warning(f"消息记录更新失败: {ex}")
 
-                onebot_event = {
-                    'self_id': 1000000,
-                    'user_id': 111111111,
-                    'time': time_now,
-                    'message_id': message_id,
-                    'real_id': 1253451396,
-                    'message_seq': 1253451396,
-                    'message_type': 'group',
-                    'sender': {
+                if chat_mode == "private":
+                    # 私聊事件自动剥离群聊专用的 @Bot 占位段，并走 PrivateMessageEvent 与 QQ 私聊共享上下文
+                    priv_message = [
+                        seg for seg in message
+                        if not (isinstance(seg, dict) and seg.get("type") == "at" and str((seg.get("data") or {}).get("qq", "")) in ("1000000", "0"))
+                    ]
+                    onebot_event = {
+                        'self_id': 1000000,
                         'user_id': 111111111,
-                        'nickname': '主人',
-                        'card': '',
-                        'role': 'member',
-                        'title': ''
-                    },
-                    'raw_message': "",
-                    'font': 14,
-                    'sub_type': 'normal',
-                    'message': message,
-                    'message_format': 'array',
-                    'post_type': 'message',
-                    'group_id': 879886836,
-                    'adapter_source': 'webui',
-                    'copilot': copilot_flag,
-                    'proactive_copilot': proactive_copilot_flag,
-                }
+                        'time': time_now,
+                        'message_id': message_id,
+                        'real_id': 1253451396,
+                        'message_seq': 1253451396,
+                        'message_type': 'private',
+                        'sender': {
+                            'user_id': 111111111,
+                            'nickname': '主人',
+                            'card': '',
+                            'role': 'member',
+                            'title': ''
+                        },
+                        'raw_message': "",
+                        'font': 14,
+                        'sub_type': 'friend',
+                        'message': priv_message,
+                        'message_format': 'array',
+                        'post_type': 'message',
+                        'adapter_source': 'webui',
+                        'copilot': copilot_flag,
+                        'proactive_copilot': proactive_copilot_flag,
+                    }
+                else:
+                    onebot_event = {
+                        'self_id': 1000000,
+                        'user_id': 111111111,
+                        'time': time_now,
+                        'message_id': message_id,
+                        'real_id': 1253451396,
+                        'message_seq': 1253451396,
+                        'message_type': 'group',
+                        'sender': {
+                            'user_id': 111111111,
+                            'nickname': '主人',
+                            'card': '',
+                            'role': 'member',
+                            'title': ''
+                        },
+                        'raw_message': "",
+                        'font': 14,
+                        'sub_type': 'normal',
+                        'message': message,
+                        'message_format': 'array',
+                        'post_type': 'message',
+                        'group_id': 879886836,
+                        'adapter_source': 'webui',
+                        'copilot': copilot_flag,
+                        'proactive_copilot': proactive_copilot_flag,
+                    }
                 if copilot_image:
                     onebot_event['copilot_image'] = copilot_image
                 if copilot_window:

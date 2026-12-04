@@ -24,6 +24,7 @@ const state = {
     motion_sound: true,
     suppress_model_media: true,
     key_triggers: true,
+    chat_mode: "private",
     copilot_chat: true,
     copilot_proactive: false,
     copilot_interval_sec: 45,
@@ -918,6 +919,23 @@ function formatTouchInteractionPrompt(areaLabel, motionGroup) {
   return "（主人在桌面轻轻碰了碰你）";
 }
 
+function getChatMode() {
+  return state.interaction && state.interaction.chat_mode === "group" ? "group" : "private";
+}
+
+function buildOutboundPayload(text, extraMeta) {
+  const mode = getChatMode();
+  const meta = { msg_id: Date.now(), chat_mode: mode, ...(extraMeta || {}) };
+  if (mode === "group") {
+    return [
+      meta,
+      { type: "at", data: { qq: "1000000", name: "Eridanus" } },
+      { type: "text", data: { text } },
+    ];
+  }
+  return [meta, { type: "text", data: { text } }];
+}
+
 function triggerAiTouchInteraction(areaLabel, motionGroup) {
   const ws = state.webuiWs;
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -926,11 +944,7 @@ function triggerAiTouchInteraction(areaLabel, motionGroup) {
   _lastTouchAiTs = now;
   clearBubbleBurst();
   const text = formatTouchInteractionPrompt(areaLabel, motionGroup);
-  const payload = [
-    { msg_id: now, copilot: false },
-    { type: "at", data: { qq: "1000000", name: "Eridanus" } },
-    { type: "text", data: { text } },
-  ];
+  const payload = buildOutboundPayload(text, { msg_id: now, copilot: false });
   ws.send(JSON.stringify(payload));
   addHistory("user", "text", text);
 }
@@ -1144,6 +1158,7 @@ function bindGlobalInteractions() {
       gaze: !!state.interaction.gaze_tracking,
       muted: !!state.muted,
       suppressMedia: !!state.interaction.suppress_model_media,
+      chatMode: getChatMode(),
       copilotChat: !!state.interaction.copilot_chat,
       copilotProactive: !!state.interaction.copilot_proactive,
       stickyExpr: state.stickyExpr,
@@ -1291,6 +1306,7 @@ function refreshControlsUI() {
   const gazeBtn = document.getElementById("toggle-gaze");
   const muteBtn = document.getElementById("toggle-mute");
   const suppressBtn = document.getElementById("toggle-suppress-media");
+  const chatModeBtn = document.getElementById("toggle-chat-mode");
   const copilotChatBtn = document.getElementById("toggle-copilot-chat");
   const copilotProBtn = document.getElementById("toggle-copilot-proactive");
 
@@ -1349,6 +1365,11 @@ function refreshControlsUI() {
     suppressBtn.classList.toggle("on", sup);
     suppressBtn.textContent = sup ? "🔇 屏蔽原模语音" : "🔊 保留原模语音";
   }
+  if (chatModeBtn) {
+    const isPriv = getChatMode() === "private";
+    chatModeBtn.classList.toggle("on", isPriv);
+    chatModeBtn.textContent = isPriv ? "💬 私聊模式（共享QQ私聊）" : "👥 群聊模式（支持纯指令）";
+  }
   if (copilotChatBtn) {
     const on = !!state.interaction.copilot_chat;
     copilotChatBtn.classList.toggle("on", on);
@@ -1370,6 +1391,7 @@ function setupControlsUI() {
   const gazeBtn = document.getElementById("toggle-gaze");
   const muteBtn = document.getElementById("toggle-mute");
   const suppressBtn = document.getElementById("toggle-suppress-media");
+  const chatModeBtn = document.getElementById("toggle-chat-mode");
   const copilotChatBtn = document.getElementById("toggle-copilot-chat");
   const copilotProBtn = document.getElementById("toggle-copilot-proactive");
 
@@ -1421,6 +1443,12 @@ function setupControlsUI() {
       refreshControlsUI();
     });
   }
+  if (chatModeBtn) {
+    chatModeBtn.addEventListener("click", () => {
+      state.interaction.chat_mode = getChatMode() === "private" ? "group" : "private";
+      refreshControlsUI();
+    });
+  }
   if (copilotChatBtn) {
     copilotChatBtn.addEventListener("click", () => {
       state.interaction.copilot_chat = !state.interaction.copilot_chat;
@@ -1447,6 +1475,9 @@ function setupControlsUI() {
         refreshControlsUI();
       } else if (action.type === "toggle-suppress-media") {
         state.interaction.suppress_model_media = !state.interaction.suppress_model_media;
+        refreshControlsUI();
+      } else if (action.type === "toggle-chat-mode") {
+        state.interaction.chat_mode = getChatMode() === "private" ? "group" : "private";
         refreshControlsUI();
       } else if (action.type === "toggle-copilot-chat") {
         state.interaction.copilot_chat = !state.interaction.copilot_chat;
@@ -1490,11 +1521,7 @@ function triggerCopilotObserve(isProactive) {
   const promptText = isProactive
     ? "（看了一眼你现在正在操作的电脑屏幕）"
     : "看看我现在电脑屏幕上正在做什么，给我点反应或帮帮我";
-  const payload = [
-    { msg_id: Date.now(), copilot: true, proactive_copilot: !!isProactive },
-    { type: "at", data: { qq: "1000000", name: "Eridanus" } },
-    { type: "text", data: { text: promptText } },
-  ];
+  const payload = buildOutboundPayload(promptText, { copilot: true, proactive_copilot: !!isProactive });
   ws.send(JSON.stringify(payload));
   if (!isProactive) {
     showBubble("👀 正在看你的屏幕…", 3500);
@@ -1973,11 +2000,7 @@ function setupChatUI() {
       return;
     }
     const useCopilot = !IS_WEB && !!state.interaction.copilot_chat;
-    const payload = [
-      { msg_id: Date.now(), copilot: useCopilot },
-      { type: "at", data: { qq: "1000000", name: "Eridanus" } },
-      { type: "text", data: { text } },
-    ];
+    const payload = buildOutboundPayload(text, { copilot: useCopilot });
     ws.send(JSON.stringify(payload));
     clearBubbleBurst();
     addHistory("user", "text", text);

@@ -1,6 +1,8 @@
 update:
   - jmcomic
   - pytubefix
+  - yt-dlp
+  - yt-dlp-ejs
   - openai
 restrict:
   - httpx==0.27.2

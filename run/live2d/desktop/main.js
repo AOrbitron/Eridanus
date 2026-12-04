@@ -195,6 +195,10 @@ ipcMain.on("live2d:context-menu", (_event, menuState) => {
       click: () => sendAction({ type: "toggle-suppress-media" }),
     },
     {
+      label: st.chatMode === "group" ? "对话模式：群聊（点击切回私聊）" : "✓ 对话模式：私聊（共享QQ私聊）",
+      click: () => sendAction({ type: "toggle-chat-mode" }),
+    },
+    {
       label: st.copilotChat ? "✓ 屏幕副驾驶（聊天看屏幕）" : "屏幕副驾驶（已关闭）",
       click: () => sendAction({ type: "toggle-copilot-chat" }),
     },
