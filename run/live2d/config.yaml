@@ -1,7 +1,7 @@
-enable: true              # 开启后会在桌面显示 Live2D 桌宠（或群内 /live2d on / off 切换）
-webui_enable: true        # 开启后浏览器访问 http://localhost:5007/live2dchat 即网页版桌宠
+enable: false              # 开启后会在桌面显示 Live2D 桌宠（或群内 /live2d on / off 切换）
+webui_enable: false        # 开启后浏览器访问 http://localhost:5007/live2dchat 即网页版桌宠
 webui_password: "eridanus"
-master_only: true          # 纯桌宠模式
+master_only: false          # 纯桌宠模式
 model_path: ""             # 自定义模型文件夹（相对项目根目录或绝对路径），优先生效。留空则用下方内置 model
 model: "灵魂潮汐-爱莉莎 完美篇章"  # 内置默认模型：desktop/models 下的文件夹名
 auto_install: true         # 首次启用时若缺 node_modules 则自动执行 npm install
