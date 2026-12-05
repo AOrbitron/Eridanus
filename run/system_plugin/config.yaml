@@ -1,5 +1,6 @@
 api_implements: #花里胡哨
   nudge:                #戳一戳设置。
+    enable: True  #戳一戳总开关，关闭后不再响应戳一戳
     counter_probability: 50  #反击概率
     is_Reply_with_meme: True  #戳一戳是否返回一张表情包
     Reply_with_meme_probability: 50  #戳一戳回复表情包概率

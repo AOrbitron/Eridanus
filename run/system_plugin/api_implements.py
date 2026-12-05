@@ -127,6 +127,8 @@ def main(bot, config):
         """
         戳一戳的功能实现，之所以这么复杂，是因为要获取戳一戳的具体内容。
         """
+        if not config.system_plugin.config.get("api_implements", {}).get("nudge", {}).get("enable", True):
+            return
         if event.group_id and event.group_id in [913122269,1050663831]:
             return
         if event.target_id == bot.id:
