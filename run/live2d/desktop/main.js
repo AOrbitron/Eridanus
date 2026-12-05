@@ -10,7 +10,6 @@ function readRuntimeConfig() {
   const defaults = {
     model_url: null,
     webui: { host: "127.0.0.1", port: 5007 },
-    chat: { enable: true },
     interaction: {
       gaze_tracking: true,
       auto_idle: true,
@@ -38,7 +37,6 @@ function readRuntimeConfig() {
       ...defaults,
       ...parsed,
       webui: { ...defaults.webui, ...(parsed.webui || {}) },
-      chat: { ...defaults.chat, ...(parsed.chat || {}) },
       interaction: { ...defaults.interaction, ...(parsed.interaction || {}) },
       window: { ...defaults.window, ...(parsed.window || {}) },
     };

@@ -324,7 +324,6 @@ class Live2DProcessManager:
             "model_url": model_url,
             "webui": self.config.get("webui", {"host": "127.0.0.1", "port": 5007}),
             "window": self.config.get("window", {}),
-            "chat": self.config.get("chat", {"enable": True}),
             "interaction": interaction,
             "lip_sync_parameter_ids": self.config.get("lip_sync_parameter_ids", ["ParamMouthOpenY"]),
             "expression": expr_public,

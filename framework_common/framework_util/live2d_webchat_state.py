@@ -13,7 +13,6 @@ _STATE: Dict[str, Any] = {
     "runtime": None,
     "model_dir": None,
     "model_entry": None,
-    "password": "",
 }
 
 
@@ -21,7 +20,6 @@ def set_runtime(
     runtime: Dict[str, Any],
     model_dir: Optional[str] = None,
     model_entry: Optional[str] = None,
-    password: Optional[str] = None,
 ) -> None:
     with _LOCK:
         _STATE["runtime"] = runtime
@@ -29,8 +27,6 @@ def set_runtime(
             _STATE["model_dir"] = model_dir
         if model_entry is not None:
             _STATE["model_entry"] = model_entry
-        if password is not None:
-            _STATE["password"] = password
 
 
 def get_state() -> Dict[str, Any]:

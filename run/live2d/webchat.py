@@ -1,8 +1,8 @@
 """
-Live2D 网页版与桌宠后端桥接路由（/live2dchat/*）：
+Live2D 桌宠后端桥接路由（/live2dchat/*）：
 - 统一托管模型静态资源、模型列表与热切换、.wpk/.lpk 在线导入；
-- 在服务端代理表情识别 LLM 与语音合成（优先 Breeze-TTS 2，兼容 GPT-SoVITS），
-  所有 API Key 仅停留在服务端内存/环境变量中，绝不下发浏览器或写入磁盘配置。
+- 在服务端代理表情识别 LLM 与流式语音合成（优先 Breeze-TTS 2，兼容 GPT-SoVITS），
+  所有 API Key 仅停留在服务端内存/环境变量中，绝不下发客户端或写入磁盘配置。
 """
 
 from __future__ import annotations
@@ -12,7 +12,6 @@ import functools
 import ipaddress
 import json
 import os
-import secrets
 import tempfile
 import threading
 import time
@@ -22,7 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import httpx
-from flask import Response, abort, jsonify, make_response, request, send_from_directory, stream_with_context
+from flask import Response, abort, jsonify, request, send_from_directory, stream_with_context
 
 from framework_common.framework_util.live2d_webchat_state import get_state, set_runtime
 from framework_common.framework_util.yamlLoader import YAMLManager

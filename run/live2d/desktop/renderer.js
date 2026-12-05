@@ -2223,12 +2223,6 @@ async function fastLLM(_cfg, prompt) {
 // ---------- 聊天输入条 ----------
 
 function setupChatUI() {
-  const chatEnabled = !state.config.chat || state.config.chat.enable !== false;
-  const bar = document.getElementById("chat-bar");
-  if (!chatEnabled) {
-    if (bar) bar.style.display = "none";
-    return;
-  }
   const input = document.getElementById("chat-input");
   const sendBtn = document.getElementById("chat-send");
   const observeBtn = document.getElementById("copilot-observe");
