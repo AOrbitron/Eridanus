@@ -36,8 +36,6 @@ MODELS_DIR = os.path.join(DESKTOP_DIR, "models")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(PLUGIN_DIR))
 
 _LLM_TIMEOUT = 20.0
-_TOKENS: set[str] = set()
-_COOKIE = "live2d_token"
 _WEBUI_AUTH_INFO: Dict[str, Any] = {}
 
 
@@ -190,7 +188,6 @@ def _build_runtime_from_files() -> tuple[dict, dict, dict]:
         runtime,
         model_dir=runtime.get("model_dir"),
         model_entry=runtime.get("model_entry"),
-        password=str(live.get("webui_password") or ""),
     )
     return runtime, expr_ep, tts_ep
 
@@ -234,7 +231,7 @@ def _extract_client_tokens() -> list[str]:
         v = str(request.args.get(qk) or "").strip()
         if v:
             tokens.append(v)
-    for ck in ("auth_token", _COOKIE):
+    for ck in ("auth_token",):
         v = str(request.cookies.get(ck) or "").strip()
         if v:
             tokens.append(v)
@@ -242,29 +239,20 @@ def _extract_client_tokens() -> list[str]:
 
 
 def _is_authorized(allow_loopback: bool = False) -> bool:
-    st = get_state()
-    pwd = st.get("password")
-    if pwd is None:
-        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
-        pwd = str(live.get("webui_password") or "")
-
-    # 1. 本地桌宠（file:// 或无 Origin 的回环请求）放行
+    # 1. 本地桌宠（file:// 或无 Origin 的回环直连请求）放行
     if allow_loopback and _is_loopback_client():
         origin = request.headers.get("Origin", "")
         if not origin or origin == "null" or origin.startswith("file://"):
             return True
 
-    # 2. 已登录 WebUI 的 auth_token（Cookie / Bearer / Query）或 /live2dchat/auth 令牌
+    # 2. 已登录 WebUI 的 auth_token（Header / Query / Cookie）
     for tok in _extract_client_tokens():
-        if tok in _TOKENS:
-            return True
         if _WEBUI_AUTH_INFO.get(tok, 0) > time.time():
             return True
 
-    # 3. 本机直连调试（无公网代理头）：仅在未配置独立口令或本地直连时放行
-    if _is_loopback_client():
-        if not pwd or not request.headers.get("Origin"):
-            return True
+    # 3. 本机无 Origin 调试直连放行
+    if _is_loopback_client() and not request.headers.get("Origin"):
+        return True
 
     return False
 
@@ -337,49 +325,15 @@ def _synthesize_with_sovits(text: str, tts_ep: dict) -> bytes:
 
 
 def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
-    """在 WebUI Flask app 上注册 /live2dchat 路由。"""
+    """在 WebUI Flask app 上注册 /live2dchat/* 后端接口（供内置桌宠与远程独立客户端使用）。"""
     global _WEBUI_AUTH_INFO
     if auth_info is not None:
         _WEBUI_AUTH_INFO = auth_info
 
-    @app.route("/live2dchat", methods=["GET"])
-    @app.route("/live2dchat/", methods=["GET"])
-    def live2dchat_page():
-        return send_from_directory(DESKTOP_DIR, "webchat.html")
-
-    @app.route("/live2dchat/static/<path:filename>", methods=["GET"])
-    def live2dchat_static(filename):
-        return send_from_directory(DESKTOP_DIR, filename)
-
-    @app.route("/live2dchat/asset/bg.jpg", methods=["GET"])
-    def live2dchat_bg():
-        if os.path.isfile(os.path.join(PLUGIN_DIR, "bg.jpg")):
-            return send_from_directory(PLUGIN_DIR, "bg.jpg")
-        abort(404)
-
-    @app.route("/live2dchat/auth", methods=["POST"])
-    def live2dchat_auth():
-        body = request.get_json(silent=True) or {}
-        pwd_in = str(body.get("password") or "")
-        live = _load_yaml(os.path.join(PLUGIN_DIR, "config.yaml"))
-        expected = str(get_state().get("password") or live.get("webui_password") or "")
-        if not expected:
-            if not _is_loopback_client():
-                return jsonify({"error": "远程接入请使用 WebUI 账号密码登录，或在 live2d/config.yaml 设置 webui_password"}), 403
-        elif pwd_in != expected:
-            return jsonify({"error": "口令错误"}), 401
-        tok = secrets.token_urlsafe(24)
-        _TOKENS.add(tok)
-        resp = make_response(jsonify({"ok": True, "token": tok}))
-        resp.set_cookie(_COOKIE, tok, httponly=True, samesite="Lax")
-        return resp
-
     @app.route("/live2dchat/config", methods=["GET"])
     @_require_auth(allow_loopback=True)
     def live2dchat_config():
-        live, runtime, _expr_ep, _tts_ep = _get_live_and_endpoints()
-        if live.get("webui_enable") is False and not _is_loopback_client():
-            return jsonify({"error": "Live2D 网页版未启用"}), 503
+        _live, runtime, _expr_ep, _tts_ep = _get_live_and_endpoints()
 
         from run.live2d.service.process_manager import sanitize_runtime_for_disk
         safe_rt = sanitize_runtime_for_disk(runtime)
@@ -590,6 +544,9 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
             slot["bytes"] = audio_bytes
             with _tts_dedup_lock:
                 _tts_cache[cache_key] = (time.time(), audio_bytes)
+                while len(_tts_cache) > 8:
+                    oldest_key = min(_tts_cache.items(), key=lambda kv: kv[1][0])[0]
+                    _tts_cache.pop(oldest_key, None)
             return Response(audio_bytes, mimetype="audio/wav")
         except Exception as e:
             slot["err"] = str(e)

@@ -1,60 +1,30 @@
-enable: true              # 开启后会在桌面显示 Live2D 桌宠（或群内 /live2d on / off 切换）
-webui_enable: true        # 开启后浏览器访问 http://localhost:5007/live2dchat 即网页版桌宠
-webui_password: "eridanus"
-master_only: true          # 纯桌宠模式
-model_path: ""             # 自定义模型文件夹（相对项目根目录或绝对路径），优先生效。留空则用下方内置 model
-model: "灵魂潮汐-爱莉莎 完美篇章"  # 内置默认模型：desktop/models 下的文件夹名
-auto_install: true         # 首次启用时若缺 node_modules 则自动执行 npm install
+desktop_enable: false         # 总开关：默认关闭；开启后启动内置桌面 Live2D 桌宠（也可在 QQ 发 /live2d on | off 切换）
+master_only: true             # 仅主人可使用 /live2d 指令
+model_path: ""                # 自定义模型文件夹（相对项目根目录或绝对路径），优先生效；留空使用下方内置 model
+model: "灵魂潮汐-爱莉莎 完美篇章" # 内置默认模型（desktop/models 下的文件夹名）
+auto_install: true            # 首次启用内置桌宠且缺 node_modules 时自动执行 npm install
 electron_mirror: "https://registry.npmmirror.com/-/binary/electron/"
 npm_registry: "https://registry.npmmirror.com/"
-lip_sync_parameter_ids:
-- ParamMouthOpenY
-chat:
-  enable: true
 webui:
   host: 127.0.0.1
   port: 5007
-interaction:               # 引擎交互增强配置
-  gaze_tracking: true      # 指针视线跟随
-  auto_idle: true          # 动作播完自动回归 Idle 待机循环
-  hit_areas: true          # 点击模型身体部位触发 HitAreas 对应动作
-  motion_sound: true       # 启用动作音声（需关闭下方屏蔽开关才播放）
-  suppress_model_media: true # 默认屏蔽原模型自带语音与台词，避免与 bot 人设冲突
-  key_triggers: true       # 启用模型自带 KeyTrigger 热键（如按 1 切换戒指）
-  chat_mode: "private"     # 对话事件模式：private（默认，走 PrivateMessageEvent 共享 QQ 私聊上下文）/ group（群聊模式，适合触发纯指令）
-  copilot_chat: true       # 桌宠发消息时附带当前屏幕与活动窗口上下文（副驾驶）
-  copilot_proactive: false # 是否定时主动观察屏幕变动并轻声吐槽/协助
-  copilot_interval_sec: 45 # 主动观察检测间隔（秒）
+interaction:
+  gaze_tracking: true         # 指针视线跟随
+  auto_idle: true             # 动作播完自动回归 Idle 待机循环
+  hit_areas: true             # 点击模型身体部位触发互动
+  suppress_model_media: true  # 默认屏蔽原模型自带语音与台词，避免与 bot 人设冲突
+  key_triggers: true          # 启用模型自带 KeyTrigger 热键
+  chat_mode: "private"        # 对话模式：private（默认，共享 QQ 私聊上下文）/ group（群聊模式，支持纯指令）
+  copilot_chat: true          # 桌宠发消息时附带当前屏幕与活动窗口上下文（副驾驶）
+  copilot_proactive: false    # 定时主动观察屏幕（默认关闭以节省资源）
+  copilot_interval_sec: 45    # 主动观察检测间隔（秒）
 tts:
   enable: true
-  provider: "auto"         # auto / breeze_tts / gpt_sovits（auto 优先使用 tts_v2 的 breeze_tts）
-  speaker: ""              # 留空复用 tts_v2.breeze_tts 默认发音人
-  api_base: ""             # gpt_sovits 备用端点
-  ref_audio_path: ""
-  ref_text: ""
+  provider: "auto"            # auto / breeze_tts / gpt_sovits（自动复用 tts_v2 配置）
+  speaker: ""                 # 留空复用 tts_v2 默认发音人
 expression:
   enable: true
   reset_delay_ms: 6000
-  emotions:                # 会按当前加载模型实际可用的表情/动作自动匹配；未命中时安全忽略
-    neutral: {expression: "", motion: ""}
-    happy: {expression: "猫猫嘴", motion: "摸头"}
-    excited: {expression: "星星眼", motion: "左手"}
-    love: {expression: "戒指", motion: "胸"}
-    shy: {expression: "猫猫嘴", motion: "摸腿2"}
-    playful: {expression: "舌头伸出", motion: "摸腿"}
-    smug: {expression: "歪嘴", motion: "右手"}
-    sad: {expression: "泪汪汪", motion: ""}
-    cry: {expression: "眼泪", motion: "tear"}
-    angry: {expression: "黑脸", motion: ""}
-    awkward: {expression: "黑脸", motion: ""}
-    confused: {expression: "蚊香眼", motion: "右手"}
-    surprised: {expression: "星星眼", motion: "摸头"}
-  scenes:
-    greeting: {motion: "左手"}
-    farewell: {motion: "摸头"}
-bridge:
-  host: 127.0.0.1
-  port: 7765
 window:
   width: 420
   height: 640

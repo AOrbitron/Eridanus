@@ -2,8 +2,8 @@
 Live2D 桌宠与网页端插件主入口。
 
 指令：
-    /live2d on                  开启桌宠（持久化 enable=true）
-    /live2d off                 关闭桌宠（持久化 enable=false）
+    /live2d on                  开启桌宠（持久化 desktop_enable=true）
+    /live2d off                 关闭桌宠（持久化 desktop_enable=false）
     /live2d 模型 <folder|路径>   切换模型（更新配置并重启桌宠窗口）
     /live2d 导入 <wpk|lpk路径>   解包 Live2DViewerEX .wpk/.lpk 并接入模型库
     /live2d 状态                查看运行状态
@@ -39,48 +39,55 @@ def _resolve_tts_endpoint(config):
 
 
 def main(bot: ExtendBot, config: YAMLManager):
-    cfg = config.live2d.config
     manager = Live2DProcessManager(
-        cfg,
+        config.live2d.config,
         expression_endpoint=_resolve_expr_endpoint(config),
         tts_endpoint=_resolve_tts_endpoint(config),
     )
 
     atexit.register(manager.stop)
 
-    # 同步运行时到 WebUI 网页版（不写入任何密钥到磁盘）
-    if cfg.get("webui_enable", True):
+    def _is_desktop_enabled() -> bool:
+        return bool(config.live2d.config["desktop_enable"]) if "desktop_enable" in config.live2d.config else False
+
+    def _sync_manager():
+        manager.config = config.live2d.config
+        manager.expression_endpoint = _resolve_expr_endpoint(config)
+        manager.tts_endpoint = _resolve_tts_endpoint(config)
+
+    def _persist_enable(value: bool):
+        new_data = dict(config.live2d.config)
+        new_data["desktop_enable"] = value
+        new_data.pop("enable", None)
+        config.live2d.config = new_data
+        _sync_manager()
+
+    def _start_async():
+        _sync_manager()
+        threading.Thread(target=manager.start, name="Live2DStart", daemon=True).start()
+
+    def _restart_async():
+        _sync_manager()
+        threading.Thread(target=manager.restart, name="Live2DRestart", daemon=True).start()
+
+    if _is_desktop_enabled():
         try:
+            _sync_manager()
             runtime = manager.build_runtime_config()
             set_runtime(
                 runtime,
                 model_dir=runtime.get("model_dir"),
                 model_entry=runtime.get("model_entry"),
-                password=str(cfg.get("webui_password") or ""),
             )
-            bot.logger.server("🔧 Live2D 网页版已就绪：浏览器访问 http://localhost:5007/live2dchat")
         except Exception as e:
-            bot.logger.warning(f"[Live2D] 网页版运行时同步失败：{e}")
-
-    def _persist_enable(value: bool):
-        new_data = dict(config.live2d.config)
-        new_data["enable"] = value
-        config.live2d.config = new_data
-
-    def _start_async():
-        threading.Thread(target=manager.start, name="Live2DStart", daemon=True).start()
-
-    def _restart_async():
-        threading.Thread(target=manager.restart, name="Live2DRestart", daemon=True).start()
-
-    if cfg.get("enable"):
+            bot.logger.warning(f"[Live2D] 运行时同步失败：{e}")
         bot.logger.server("🔧 Live2D 桌宠已启用，正在拉起桌面渲染窗口…")
         _start_async()
     else:
-        bot.logger.info("[Live2D] 已加载（默认关闭，发送 /live2d on 开启）")
+        bot.logger.info("[Live2D] 已加载（默认关闭，不启动桌面进程；发送 /live2d on 开启）")
 
     def _is_authorized(event):
-        if not cfg.get("master_only", True):
+        if not config.live2d.config.get("master_only", True):
             return True
         master = config.common_config.basic_config["master"]["id"]
         try:
@@ -112,13 +119,13 @@ def main(bot: ExtendBot, config: YAMLManager):
 
         if args in ("status", "状态"):
             running = manager.is_running()
-            cur_model = cfg.get("model_path") or cfg.get("model")
-            webui = cfg.get("webui", {}) or {}
+            cur_model = config.live2d.config.get("model_path") or config.live2d.config.get("model")
+            webui = config.live2d.config.get("webui", {}) or {}
             expr = _resolve_expr_endpoint(config)
             tts = _resolve_tts_endpoint(config)
             await bot.send(
                 event,
-                f"Live2D 桌宠状态：\n运行中：{running}\n当前模型：{cur_model}\n"
+                f"Live2D 桌宠状态：\n配置开关：{_is_desktop_enabled()}\n运行中：{running}\n当前模型：{cur_model}\n"
                 f"对话后端：ws://{webui.get('host', '127.0.0.1')}:{webui.get('port', 5007)}/api/ws\n"
                 f"表情控制：{'开启' if expr['enable'] and expr['base_url'] else '关闭'}（{expr['model']}）\n"
                 f"语音引擎：{tts['provider']}（speaker={tts.get('speaker') or '默认'}）",
@@ -156,8 +163,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                 new_data["model_path"] = ""
                 new_data["model"] = target
             config.live2d.config = new_data
-            cfg.update(new_data)
-            manager.config.update(new_data)
+            _sync_manager()
             runtime = manager.build_runtime_config()
             set_runtime(runtime, model_dir=runtime.get("model_dir"), model_entry=runtime.get("model_entry"))
             _restart_async()
@@ -171,8 +177,11 @@ def main(bot: ExtendBot, config: YAMLManager):
 
     @bot.on(LifecycleMetaEvent)
     async def _on_lifecycle(event: LifecycleMetaEvent):
-        if cfg.get("enable") and not manager.is_running():
-            _start_async()
+        if _is_desktop_enabled():
+            if not manager.is_running():
+                _start_async()
+        elif manager.is_running():
+            manager.stop()
 
     @bot.on(GroupMessageEvent)
     async def _on_group(event: GroupMessageEvent):

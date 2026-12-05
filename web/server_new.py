@@ -100,8 +100,41 @@ user_file = "./user_info.yaml"
 
 yaml_save_lock = threading.Lock()
 
-# 会话信息字典（token跟expires）
-auth_info = {}
+# 会话信息字典（token跟expires），持久化到 data/webui_sessions.json 防止重启后远程桌宠全部掉登录
+AUTH_SESSIONS_FILE = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "webui_sessions.json"))
+_auth_sessions_lock = threading.Lock()
+
+
+def _load_auth_sessions() -> dict:
+    now = int(time.time())
+    try:
+        if os.path.exists(AUTH_SESSIONS_FILE):
+            with open(AUTH_SESSIONS_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                return {str(k): int(v) for k, v in raw.items() if isinstance(v, (int, float)) and int(v) > now}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_auth_sessions():
+    now = int(time.time())
+    with _auth_sessions_lock:
+        valid = {str(k): int(v) for k, v in list(auth_info.items()) if isinstance(v, (int, float)) and int(v) > now}
+        auth_info.clear()
+        auth_info.update(valid)
+        try:
+            os.makedirs(os.path.dirname(AUTH_SESSIONS_FILE), exist_ok=True)
+            tmp = AUTH_SESSIONS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(valid, f)
+            os.replace(tmp, AUTH_SESSIONS_FILE)
+        except Exception:
+            pass
+
+
+auth_info = _load_auth_sessions()
 
 # 会话有效时长，秒数为单位
 auth_duration = 720000
@@ -157,7 +190,6 @@ def build_yaml_file_map(run_dir):
 
 RUN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'run'))
 YAML_FILES = build_yaml_file_map(RUN_DIR)
-YAML_FILES.pop("live2d desktop pet.config", None)
 YAML_FILES.pop("定时任务.sheduled_tasks_push_groups_ordinary", None)
 
 # 指定前置顺序
@@ -169,7 +201,7 @@ priority_keys = [
     "core_reply 新版ai对话.proactive",
     "ai绘画.config",
     "qq空间.config",
-    #"live2d desktop pet.config",
+    "live2d",
 ]
 
 # 重新排序
@@ -336,19 +368,19 @@ def save_yaml(file_path, data):
     return conflict_file_dealer(data["data"], file_path)
 
 def _extract_server_auth_token():
-    """提取认证令牌，返回 (token, from_cookie)。"""
-    cookie_tok = request.cookies.get("auth_token") or ""
-    if cookie_tok and cookie_tok not in {"null", "undefined"}:
-        return cookie_tok, True
+    """提取认证令牌，返回 (token, from_cookie)。显式 Header/Query 优先于 Cookie，避免过期旧 Cookie 盖掉新令牌。"""
     auth_hdr = str(request.headers.get("Authorization") or "").strip()
     if auth_hdr.lower().startswith("bearer "):
         tok = auth_hdr[7:].strip()
-        if tok:
+        if tok and tok not in {"null", "undefined"}:
             return tok, False
     for cand in (request.headers.get("X-Auth-Token"), request.args.get("auth_token")):
         tok = str(cand or "").strip()
         if tok and tok not in {"null", "undefined"}:
             return tok, False
+    cookie_tok = request.cookies.get("auth_token") or ""
+    if cookie_tok and cookie_tok not in {"null", "undefined"}:
+        return cookie_tok, True
     return "", False
 
 
@@ -615,6 +647,7 @@ def login():
         auth_token = Fernet.generate_key().decode()  # 生成token
         auth_expires = int(time.time() + auth_duration)  # 生成过期时间
         auth_info[auth_token] = auth_expires  # 加入字典
+        _save_auth_sessions()
         resp = make_response(jsonify({"message": "登录成功", "auth_token": auth_token}))
         resp.set_cookie("auth_token", auth_token)
         resp.set_cookie("auth_expires", str(auth_expires))
@@ -631,6 +664,7 @@ def logout():
     recv_token = request.cookies.get('auth_token')
     try:
         del auth_info[recv_token]
+        _save_auth_sessions()
         # logger.server("用户登出")
         return jsonify({"message": "退出登录成功"})
     except:
@@ -1650,15 +1684,19 @@ def websocket_authenticated():
         return False
 
     # 浏览器 Cookie 会自动携带，因此必须严格校验证书来源阻止 CSWSH；
-    # 显式传递的 Bearer/Query token 允许 file:// 等桌面客户端跨网络接入。
+    # 显式传递的 Bearer/Query token 允许 file:// 等桌面客户端跨网络接入，并兼容反代 X-Forwarded-Host。
     if origin:
+        allowed_hosts = {request.host}
+        xfh = str(request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+        if xfh:
+            allowed_hosts.add(xfh)
         if from_cookie:
             parsed = urllib.parse.urlsplit(origin)
-            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.host:
+            if parsed.scheme not in {"http", "https"} or parsed.netloc not in allowed_hosts:
                 return False
         elif origin not in {"file://", "null"} and not origin.startswith("file://"):
             parsed = urllib.parse.urlsplit(origin)
-            if parsed.scheme not in {"http", "https"} or parsed.netloc != request.host:
+            if parsed.scheme not in {"http", "https"} or parsed.netloc not in allowed_hosts:
                 return False
     return True
 
@@ -1683,6 +1721,14 @@ def handle_websocket(ws):
                 break
             # logger.server(f"收到前端消息: {message} {type(message)}")
             message = json.loads(message)
+
+            # 心跳保活帧：直接回应 pong，防止反代/FRP/NAT 掐断空闲 WebSocket
+            if isinstance(message, dict) and message.get("action") == "ping":
+                try:
+                    ws.send(json.dumps({"action": "pong", "ts": int(time.time() * 1000)}))
+                except Exception:
+                    break
+                continue
 
             # 外部适配器（如 TelegramAdapter）对 Action（如 get_msg）的响应帧，直接转发给主程序/请求端
             if isinstance(message, dict) and "status" in message and "echo" in message:
@@ -1948,7 +1994,7 @@ try:
 
     register_ws_broadcaster(_broadcast_ws_payload)
     register_live2d_webchat(app, auth_info=auth_info)
-    logger.server("🔧 Live2D 网页版路由已注册：/live2dchat（需 live2d 配置 webui_enable: true）")
+    logger.server("🔧 Live2D 后端接口已注册：/live2dchat/*（供内置桌宠与远程独立客户端调用）")
 except Exception as e:
     logger.warning(f"Live2D /live2dchat 注册失败（不影响 WebUI）：{e}")
 

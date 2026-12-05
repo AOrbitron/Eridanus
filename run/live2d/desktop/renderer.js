@@ -377,12 +377,17 @@ function disposeModel() {
   if (state.model) {
     try {
       state.app.stage.removeChild(state.model);
-      state.model.destroy({ children: true });
+      state.model.destroy({ children: true, texture: true, baseTexture: true });
     } catch (err) {
       console.warn("[live2d] 销毁模型失败:", err);
     }
   }
   state.model = null;
+  try {
+    if (PIXI && PIXI.utils && typeof PIXI.utils.clearTextureCache === "function") {
+      PIXI.utils.clearTextureCache();
+    }
+  } catch (e) { /* ignore */ }
 }
 
 // ---------- 口型同步与无缝 Idle 动作复位 ----------
@@ -2313,7 +2318,11 @@ async function loadHistory() {
 function saveHistory() {
   if (IS_WEB) return;
   try {
-    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(state.history.slice(-HISTORY_MAX)));
+    // 跳过巨型内联 data: base64 图片持久化，避免膨胀 localStorage 与渲染器内存
+    const compact = state.history
+      .slice(-HISTORY_MAX)
+      .filter((it) => !(it && typeof it.content === "string" && it.content.startsWith("data:image/") && it.content.length > 32768));
+    window.localStorage.setItem(HISTORY_KEY, JSON.stringify(compact));
   } catch (e) { /* ignore */ }
 }
 
@@ -2434,7 +2443,11 @@ function isInteractiveAt(clientX, clientY) {
   return isOpaqueModelPixel(clientX, clientY);
 }
 
+let _lastMouseThroughAt = 0;
 function updateMouseThrough(clientX, clientY) {
+  const now = performance.now();
+  if (now - _lastMouseThroughAt < 45) return;
+  _lastMouseThroughAt = now;
   const interactive = isInteractiveAt(clientX, clientY);
   const ignore = !interactive;
   if (ignore !== state.ignoringMouse) {
@@ -2479,6 +2492,14 @@ async function boot() {
     }
     positionBubble();
   });
+
+  if (typeof HOST.onVisibilityChange === "function") {
+    HOST.onVisibilityChange((visible) => {
+      if (!state.app || !state.app.ticker) return;
+      if (visible) state.app.ticker.start();
+      else state.app.ticker.stop();
+    });
+  }
 
   await loadHistory();
   bindGlobalInteractions();

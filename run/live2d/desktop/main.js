@@ -104,6 +104,16 @@ function createWindow() {
     }
   });
 
+  const sendVisibility = (visible) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("live2d:visibility", Boolean(visible));
+    }
+  };
+  mainWindow.on("minimize", () => sendVisibility(false));
+  mainWindow.on("hide", () => sendVisibility(false));
+  mainWindow.on("restore", () => sendVisibility(true));
+  mainWindow.on("show", () => sendVisibility(true));
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });

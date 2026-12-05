@@ -1,4 +1,4 @@
-plugin_description = "live2d desktop pet"
+plugin_description = "live2d"
 
 dynamic_imports = {
     "run.live2d.service.live2d_bridge": [

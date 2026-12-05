@@ -14,4 +14,8 @@ contextBridge.exposeInMainWorld("desktop", {
     if (typeof cb !== "function") return;
     ipcRenderer.on("live2d:menu-action", (_ev, action) => cb(action));
   },
+  onVisibilityChange: (cb) => {
+    if (typeof cb !== "function") return;
+    ipcRenderer.on("live2d:visibility", (_ev, visible) => cb(Boolean(visible)));
+  },
 });
