@@ -1,0 +1,71 @@
+# meme-generator 表情包插件（giftoolbox 子模块）
+# 内置生成引擎：用 Pillow 兼容层直接执行 meme 定义，无需外部服务或额外依赖。
+# 本文件由 YAMLManager 加载为 config.giftoolbox["meme.config"]；改动后会自动热重载插件。
+
+enable: false                  # 总开关：false 时不加载功能、不扫描 memes、不响应指令
+enable_private: true           # 是否响应私聊消息
+
+# 表情素材 / 定义目录：相对路径基于 Eridanus 根目录。
+# 直接放 meme-generator 原生的表情包（每个表情一个子目录，含 __init__.py），多个包并排放即可。
+memes_dir: "data/pictures/giftoolbox/memes"
+
+# 是否自动下载 meme 专用扩展字体包（约 84.5 MB，共 16 个字体，存放于 data/pictures/giftoolbox/fonts/）。
+# 默认关闭（false）：关闭时不联网下载，缺失字体自动回退到项目内置 manshuo 字体或系统字体；
+# 开启（true）后在插件启动（或执行 meme刷新）时后台异步下载缺失字体，不阻塞机器人响应。
+auto_download_fonts: false
+# 字体资源仓库基础地址列表（按顺序尝试；支持 GitCode API raw、GitHub raw 根目录或 .zip 压缩包直链）。
+# 默认优先走国内免代理的 GitCode 源，失败时自动回退 GitHub 源。
+font_pack_urls:
+- "https://api.gitcode.com/api/v5/repos/faasf/Eridanus-meme-fonts/raw?ref=main"
+- "https://raw.githubusercontent.com/AOrbitron/Eridanus-meme-fonts/main"
+font_download_timeout: 120    # 单个字体下载超时（秒）
+
+# 按子目录屏蔽表情：填 memes_dir 下的一级目录名，留空表示全部启用。例如 ["meme_nsfw"]
+disabled_folders: []
+
+# 菜单索引与菜单页缓存目录（持久化存放，避免被全局缓存清理误删）
+cache_dir: "data/pictures/giftoolbox"
+
+# 生成的临时表情图片输出目录：默认放到 Eridanus 全局缓存目录，纳入定时自动清理（同时保留 30 分钟自清理）
+output_dir: "data/pictures/cache"
+
+# 帮助指令触发词（需整句匹配，防止误触）
+help_triggers:
+- meme帮助
+- meme菜单
+refresh_triggers:             # 强制重新扫描 memes 并发送菜单
+- meme刷新
+search_triggers:              # 后面跟关键词，如「meme搜索 举牌」，以文字回复匹配的表情
+- meme搜索
+prefixes:                     # 可选前缀，会先剥掉再匹配，例如 /摸
+- /
+- '#'
+- ＃
+help_debounce_seconds: 3      # 同一用户重复发帮助 / 刷新 / 搜索指令的最短间隔（秒）
+search_limit: 15              # 搜索最多回复多少条
+
+# 带文字的图片表情是否接受「关键词 + 空格 + 文字」（如「入典 你好」）。
+# 关掉后这类表情只能整句匹配关键词、使用默认文案；纯图片表情始终只认整句精确匹配。
+image_meme_text_args: true
+
+# 生成失败时是否回复原因（文字太长 / 缺文字 / 图片不够等），回复 10 秒后自动撤回
+error_feedback: true
+
+# 同时生成的上限。多数表情只占几十 MB 内存，但个别大 GIF 表情单个就要 200~500 MB，
+# 2 核 2G 的服务器建议保持 1；内存宽裕可以调到 2~3
+max_concurrent: 1
+# 名额已满时最多排队等多久（秒），等不到再提示「稍后再试」；0 表示不排队、直接提示
+queue_wait_seconds: 8
+# 可用内存偏低时先生成前排队等一会儿。阈值默认取总内存的 8%（2G 约 160 MB，8G 约 640 MB，
+# 最多按 1G 算），所以配置高的机器基本碰不到；填正数则按设定值（MB）算，0 即默认。
+# 内存偏低只是让请求晚一点开始，并不会丢；只有可用内存不足 64 MB 时才会真的拦下
+min_free_mb: 0
+generate_timeout: 60          # 单个表情的生成超时（秒，含取图）
+
+# 每页菜单图片显示多少条指令；一张图容纳不下时自动分页，以聊天记录形式发送
+menu_page_size: 100
+# 菜单顶部的用法提示，留空则不显示
+menu_hint: "发送关键词即可触发；带文字的表情在关键词后加空格再写文字，例如「入典 你好」。"
+
+# 菜单索引缓存文件名（记录 memes 目录的文件指纹，没变化时不重复解析、不重绘菜单）
+menu_index_name: "meme_menu_index.json"

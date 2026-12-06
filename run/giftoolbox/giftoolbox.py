@@ -36,6 +36,10 @@ CACHE_MAX_AGE = 30 * 60        # 缓存文件保留 30 分钟
 CLEANUP_INTERVAL = 10 * 60     # 至少间隔 10 分钟才做一次清理
 INDEX_FILE = os.path.join(CACHE_DIR, ".sent_index.json")
 
+# 本插件生成的缓存文件名：12 位随机串 + 扩展名（meme 输出带 meme_ 前缀）。
+# 清理时只认这个形状，目录里的索引文件（如 meme_menu_index.json）和用户自己放的文件不会被动到。
+_CACHE_FILE_RE = re.compile(r"^(meme_)?[0-9A-Za-z]{12}\.(gif|png|jpe?g|webp|apng|mp4)$")
+
 _last_cleanup = 0.0
 MAX_MEDIA_BYTES = 32 * 1024 * 1024
 MAX_MEDIA_ITEMS = 100
@@ -253,7 +257,7 @@ def _cleanup_cache() -> None:
         for name in os.listdir(CACHE_DIR):
             p = os.path.join(CACHE_DIR, name)
             try:
-                if os.path.isfile(p) and not name.startswith(".") \
+                if _CACHE_FILE_RE.match(name) and os.path.isfile(p) \
                         and now - os.path.getmtime(p) > CACHE_MAX_AGE:
                     os.remove(p)
             except OSError:

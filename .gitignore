@@ -27,3 +27,7 @@ run/live2d/desktop/runtime_config.json
 /run/anime_game_service/service/skland/core/resources/cache/
 /run/anime_game_service/service/skland/arksign.png
 /run/anime_game_service/service/skland/VALIDATION.md
+
+# giftoolbox meme 扩展字体与表情包素材（按需自动下载，不入主仓库）
+/data/pictures/giftoolbox/fonts/
+/data/pictures/giftoolbox/memes/
