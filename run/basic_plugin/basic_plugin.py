@@ -227,8 +227,6 @@ def main(bot, config):
             else:txt, img, tarots = tarotChoice(config.basic_plugin.config["tarot"]["mode"])
         elif event.pure_text == "抽象塔罗":
             txt, img, tarots = tarotChoice('AbstractImages')
-        elif event.pure_text == "ba塔罗":
-            txt, img, tarots = tarotChoice('blueArchive')
         elif event.pure_text == "bili塔罗" or event.pure_text == "2233塔罗":
             txt, img, tarots = tarotChoice('bilibili')
         else:return

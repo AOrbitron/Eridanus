@@ -18,7 +18,7 @@ setu:
     - '白丝'
 tarot:
   lock: false #是否开启卡片锁定功能，现在没写锁定，开了也没用
-  mode: "blueArchive" #牌面。可填 blueArchive,bilibili,AbstractImages
+  mode: "bilibili" #牌面。可填 bilibili,AbstractImages
   彩蛋牌:
     enable: true #是否开启彩蛋牌
     probability: 5 #彩蛋牌出现概率

@@ -6,7 +6,7 @@ from framework_common.ToolKits import Util
 from framework_common.framework_util.websocket_fix import ExtendBot
 from framework_common.framework_util.yamlLoader import YAMLManager
 from framework_common.utils.utils import get_img, download_img, util
-from run.meme_generate.service.arknights.main import composite_async
+from .service.arknights.main import composite_async
 
 util=Util().get_instance()
 

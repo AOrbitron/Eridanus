@@ -11,7 +11,7 @@ import argparse
 import asyncio
 import tempfile
 
-DEFAULT_FONT = "run/memes/service/方正艺黑体.15.9.12.ttf"
+DEFAULT_FONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "方正艺黑体.15.9.12.ttf")
 MAX_GIF_SIZE_MB = 20  # 最大GIF大小限制(MB)
 MAX_GIF_SIZE_BYTES = MAX_GIF_SIZE_MB * 1024 * 1024
 
