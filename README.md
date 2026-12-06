@@ -32,9 +32,13 @@ _🎊 基于 [OneBot](https://github.com/howmanybots/onebot/blob/master/README.m
 [文档 备用站1](https://eridanus.netlify.app)      
 [文档 备用站2](https://eridanus.apollodorus.xyz)   
  
+## 签名服务
+考虑到目前主要onebot实现已全部停止维护，Eridanus为项目用户提供闭源的**签名服务**，以确保项目正常使用。    
+[签名服务文档](https://eridanus-doc.vercel.app/docs/getting-started/qsign)    
+签名服务地址`https://qsign.apollodorus.xyz/`      
+需前往 [Eridanus项目群](https://qm.qq.com/q/4iD3sVJNZe) 获取注册邀请码。邀请码及相关服务不收取任何费用，每个签名网关账号可绑定`2个`qq以调用签名服务。   
+签名版本为`54395/55123`，均已通过多账号多日运行实测。     
 
-
-如使用快捷部署部署失败，请参照文档部署。
 # 交流
 QQ群：1050663831  [点击加入](https://qm.qq.com/q/4iD3sVJNZe)
 telegram群组：[点击加入](https://t.me/+BUcoYoUebgIzMWFl)
