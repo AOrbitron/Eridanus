@@ -57,7 +57,7 @@ async def lu_img_maker(user_info,content='枫与岚',day_info=None):
     first_day_of_week = datetime(datetime.now().year, datetime.now().month, 1).weekday() + 1
     if first_day_of_week == 7: first_day_of_week = 0
 
-    img_lu_path = 'run/group_fun/service/lu/core/data/background_LU.jpg'
+    img_lu_path = 'framework_common/manshuo_draw/data/img/games/lu/background_LU.jpg'
     background_make = Image.open(img_lu_path)
     img_width = (canvas.width - 2*20 + 15) // 7 - 15
     img_height = int(img_width * background_make.height / background_make.height *0.92)
