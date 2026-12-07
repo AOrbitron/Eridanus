@@ -43,17 +43,9 @@ _🎊 基于 [OneBot](https://github.com/howmanybots/onebot/blob/master/README.m
 QQ群：1050663831  [点击加入](https://qm.qq.com/q/4iD3sVJNZe)
 telegram群组：[点击加入](https://t.me/+BUcoYoUebgIzMWFl)
 
-**如果您对此项目的开发工作感兴趣，欢迎加入我们🎉。**
+**如果您对此项目的开发工作感兴趣，欢迎加入我们🎉。**    
 
-# 更新计划
-- [x] 接入telegram
-- [x] Android 悬浮窗助理 App (Eridanus-Android)
-
-
-# Architecture
-
-> 📐 完整通信架构图、虚拟路由规则、Live2D 联动流程与插件工作原理 说明，请参阅：[ARCHITECTURE.md](./ARCHITECTURE.md)
-
+[ARCHITECTURE.md](./ARCHITECTURE.md)
 
 # 派生项目
 - [vits api](https://github.com/avilliai/vits_api) 本地部署vits语音合成服务端，已打包。
