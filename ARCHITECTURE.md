@@ -1,6 +1,6 @@
 # Eridanus 架构说明
 
-本文档说明 Eridanus 当前的多平台接入、双 Bot 桥接、Live2D 双通道联动以及核心插件与记忆体系架构。
+本文档说明 Eridanus 项目架构
 
 ---
 
@@ -118,12 +118,4 @@ sequenceDiagram
 
 ---
 
-## 4. 核心引擎、记忆与 RAG 体系
 
-- **coreReply (`run/core_reply/`)**：支持 OpenAI / Gemini 等多模型流式对话、Function Calling、MCP stdio 工具接入、动态 Skills 加载、情绪与拟人化分句回复、主动关怀（Proactive）与多模态视觉理解。
-- **短期上下文与结构化记忆**：基于 Redis + SQLite（`context_store.db`、`impression_store.db`）维护多轮上下文、记忆槽与用户印象。
-- **RAG 长期记忆与知识库**：
-  - 共用 SQLite 数据库（`data/dataBase/mai_rag_memory.db`），向量经 L2 归一化后以 `float32` `BLOB` 存储。
-  - **长期记忆检索**（`rag_retrieval.py`）：按 `scope` 与 `namespace` 过滤后采用**精确暴力扫描**（`numpy.dot` 双查询 RRF）+ 纯 Python 现场 Okapi BM25 + 时间衰减与时间窗口加权。
-  - **多知识库检索**（`rag_knowledge.py`）：同样采用 `numpy.dot` 精确余弦相似度扫描与 shingle 去重，可选接入外部 HTTP Reranker（如 `BAAI/bge-reranker-v2-m3`）精排。
-- **插件生态 (`run/`)**：涵盖 `tts_v2` 多引擎语音合成、AI 绘图与音乐生成（SD / ComfyUI / NovelAI / Suno 等）、资源搜索与社媒解析、CLI 编程助手（`/codex`、`/claude`）、定时任务与游戏/ACG 工具。
