@@ -33,7 +33,7 @@ _🎊 基于 [OneBot](https://github.com/howmanybots/onebot/blob/master/README.m
 [文档 备用站2](https://eridanus.apollodorus.xyz)   
  
 ## 签名服务
-考虑到目前主要onebot实现已全部停止维护，Eridanus为项目用户提供闭源的**签名服务**，以确保项目正常使用。    
+考虑到目前主要onebot实现(协议端)已全部停止维护，为确保项目正常使用，Eridanus提供闭源的**签名服务**。    
 [签名服务文档](https://eridanus-doc.vercel.app/docs/getting-started/qsign)    
 签名服务地址`https://qsign.apollodorus.xyz/`      
 需前往 [Eridanus项目群](https://qm.qq.com/q/4iD3sVJNZe) 获取注册邀请码。邀请码及相关服务不收取任何费用，每个签名网关账号可绑定`2个`qq以调用签名服务。   
@@ -50,50 +50,9 @@ telegram群组：[点击加入](https://t.me/+BUcoYoUebgIzMWFl)
 - [x] Android 悬浮窗助理 App (Eridanus-Android)
 
 
-# Architecture & Multi-Platform Hub
+# Architecture
 
-### 通信架构示意图
-```text
- ┌───────────────────────┐          ┌────────────────────────┐
- │   QQ (OneBot v11)     │          │    Telegram Bot API    │
- │ (Snowluma /LLOneBot等) │          │ (长轮询 / sendDocument) │
- └───────────┬───────────┘          └───────────┬────────────┘
-             │                                  │
-     (正向/反向 WS)                      (双向事件与消息转换)
-             │                                  │
-             ▼                                  ▼
- ┌───────────────────────────────────────────────────────────┐
- │          Eridanus Multi-Platform WebSocket Hub            │
- │                    (web/server_new.py)                    │
- │                                                           │
- │  * 虚拟路由分发 (Virtual Group Router):                    │
- │    - 真实 QQ 群: 原样透传                                  │
- │    - WebUI 模拟群: 879886836                              │
- │    - Telegram 群/频道: 11111{chat_id}                     │
- │    - Android 悬浮端: 222222                               │
- │                                                           │
- │  * 来源标记字段 (adapter_source):                         │
- │    - qq / webui / telegram / android                      │
- │    - 支持针对非 QQ 平台关闭图片混淆/灰度与 PDF 加密等限制 │
- └─────────────────────────────┬─────────────────────────────┘
-                               │
-                       (OneBot v11 内部总线)
-                               ▼
- ┌───────────────────────────────────────────────────────────┐
- │               Eridanus Bot Core & Plugins                 │
- │                                                           │
- │  * 插件生态: Mai_Reply / 资源搜索 / 屏幕视觉建议 / 数据库 │
- │  * 记忆共享: 跨平台通过 /bind <qq_id> 共享相同用户上下文   │
- └───────────────────────────────────────────────────────────┘
-                               ▲
-                               │
-            ┌──────────────────┴──────────────────┐
-            │                                     │
- ┌──────────┴──────────┐               ┌──────────┴──────────┐
- │    WebUI 前端网页    │               │  Android 悬浮窗应用  │
- │  (Vue / WebSocket)  │               │ (屏幕识别/翻译/建议) │
- └─────────────────────┘               └─────────────────────┘
-```
+> 📐 完整通信架构图、虚拟路由规则、Live2D 联动流程与插件工作原理 说明，请参阅：[ARCHITECTURE.md](./ARCHITECTURE.md)
 
 
 # 派生项目
