@@ -49,13 +49,24 @@ async def image_edit(bot, event, config, img_url, prompt):
         except Exception as e:
             bot.logger.error(e)
 
+        downloaded_tmp = None
         try:
             from run.ai_generated_art.service.gptimage2_client import gptimage2_edit
-            res_path = await gptimage2_edit(img_url, prompt, config)
+            img_input = img_url
+            if isinstance(img_url, str) and img_url.strip().startswith(("http://", "https://")):
+                downloaded_tmp = await download_img(img_url.strip())
+                img_input = downloaded_tmp
+            res_path = await gptimage2_edit(img_input, prompt, config)
             await bot.send(event, [Image(file=res_path)], True)
         except Exception as e:
             bot.logger.error(f"GPTImage2 图片编辑失败: {e}\n{traceback.format_exc()}")
             await bot.send(event, f"图片编辑失败：{e}")
+        finally:
+            if downloaded_tmp and os.path.exists(downloaded_tmp):
+                try:
+                    os.remove(downloaded_tmp)
+                except Exception:
+                    pass
 
     asyncio.create_task(
         _image_edit_task(bot, event, config, img_url, prompt)

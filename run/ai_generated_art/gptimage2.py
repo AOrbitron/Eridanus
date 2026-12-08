@@ -64,10 +64,17 @@ def main(bot: ExtendBot, config: YAMLManager):
 
             try:
                 from run.ai_generated_art.service.gptimage2_client import gptimage2_draw, gptimage2_edit
+                wants_gif = any(k in full_prompt.lower() for k in ("gif", "动图", "动态图", "循环动画"))
+                fmt_override = "gif" if wants_gif else None
                 if img_paths:
-                    res_path = await gptimage2_edit(img_paths, full_prompt, config)
+                    res_path = await gptimage2_edit(img_paths, full_prompt, config, output_format=fmt_override)
                 else:
-                    res_path = await gptimage2_draw(full_prompt, config, is_about_bot=False)
+                    res_path = await gptimage2_draw(
+                        full_prompt,
+                        config,
+                        is_about_bot=False,
+                        args={"output_format": "gif"} if wants_gif else None,
+                    )
                 await bot.send(event, [Image(file=res_path)], True)
             except Exception as e:
                 traceback.print_exc()

@@ -311,7 +311,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                         raise first_err
                     msg_list = [Text(f"✅ 成功制作 {len(sticker_paths)} 张动态 GIF 表情包：")]
                     for p in sticker_paths:
-                        msg_list.append(Image(file=f"file:///{os.path.abspath(p)}"))
+                        msg_list.append(Image(file=os.path.abspath(p)))
                     await bot.send(event, msg_list)
                 else:
                     final_prompt = build_sticker_prompt(has_style_ref=has_style_ref, user_prompt=user_prompt)
@@ -337,7 +337,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                     else:
                         msg_list = [Text(f"✅ 成功制作 {len(sticker_paths)} 张表情包：")]
                         for p in sticker_paths:
-                            msg_list.append(Image(file=f"file:///{os.path.abspath(p)}"))
+                            msg_list.append(Image(file=os.path.abspath(p)))
                         await bot.send(event, msg_list)
 
             except Exception as e:

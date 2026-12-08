@@ -168,12 +168,39 @@ async def save_openai_image_response(
     raise RuntimeError(f"GPTImage2 响应中既无 b64_json 也无 url: {list(first.keys())}")
 
 
+def _normalize_upload_image(raw: bytes, filename_hint: str = "image.png") -> Tuple[str, bytes, str]:
+    """校验并规范化待上传图像字节，确保 filename/MIME 与实际编码一致（非 PNG/JPEG 自动转码为 PNG）。"""
+    if not raw:
+        raise ValueError("参考图片数据为空")
+    try:
+        with Image.open(io.BytesIO(raw)) as im:
+            fmt = (im.format or "").upper()
+            stem = os.path.splitext(os.path.basename(filename_hint or "image"))[0] or "image"
+            if fmt == "PNG":
+                return (f"{stem}.png", raw, "image/png")
+            if fmt in ("JPEG", "JPG"):
+                return (f"{stem}.jpg", raw, "image/jpeg")
+            # WebP / GIF / BMP / 其他格式统一转码为标准 PNG，避免网关返回 400 Unsupported image data
+            converted = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+            buf = io.BytesIO()
+            converted.save(buf, format="PNG")
+            return (f"{stem}.png", buf.getvalue(), "image/png")
+    except Exception as e:
+        raise ValueError(f"参考图片数据无效或无法解析为图像: {e}")
+
+
 async def _load_image_bytes(src: Union[str, bytes, Path]) -> Tuple[str, bytes, str]:
-    """将本地路径、HTTP URL、file:// 或 bytes 加载为 (filename, raw_bytes, mime_type)。"""
+    """将本地路径、HTTP URL、file://、base64 或 bytes 加载并规范化为 (filename, raw_bytes, mime_type)。"""
     if isinstance(src, (bytes, bytearray)):
-        return ("image.png", bytes(src), "image/png")
+        return _normalize_upload_image(bytes(src), "image.png")
 
     s = str(src).strip()
+    if s.startswith("data:") and "," in s:
+        b64_part = s.split(",", 1)[1]
+        return _normalize_upload_image(base64.b64decode(b64_part), "image.png")
+    if s.startswith("base64://"):
+        return _normalize_upload_image(base64.b64decode(s[9:]), "image.png")
+
     if s.startswith("file:///"):
         s = s[8:]
     elif s.startswith("file://"):
@@ -182,16 +209,13 @@ async def _load_image_bytes(src: Union[str, bytes, Path]) -> Tuple[str, bytes, s
     if os.path.exists(s):
         async with aiofiles.open(s, "rb") as f:
             raw = await f.read()
-        fn = os.path.basename(s) or "image.png"
-        ext = os.path.splitext(fn)[1].lower()
-        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
-        return (fn, raw, mime)
+        return _normalize_upload_image(raw, os.path.basename(s) or "image.png")
 
     if s.startswith(("http://", "https://")):
         local_p = await download_img(s)
         async with aiofiles.open(local_p, "rb") as f:
             raw = await f.read()
-        return (os.path.basename(local_p) or "image.png", raw, "image/png")
+        return _normalize_upload_image(raw, os.path.basename(local_p) or "image.png")
 
     raise ValueError(f"无法读取参考图片路径或 URL: {src}")
 
