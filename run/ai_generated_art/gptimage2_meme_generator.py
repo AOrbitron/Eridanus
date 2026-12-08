@@ -127,6 +127,46 @@ def split_grid_3x3(image_bytes: bytes, output_folder: str) -> list:
 split_stickers = split_grid_3x3
 
 
+DEFAULT_GIF_EXPRESSIONS = [
+    "狂喜欢呼：`> <` 闭眼张大嘴欢呼，双臂上下挥舞跳动，周围飘出红心与红色手写 `Suki!!` 闪光特效",
+    "委屈大哭：泪眼汪汪撇嘴委屈，大颗晶莹眼泪从眼角滚落、身子微微抽泣晃动",
+    "元气比耶：开心眨眼或张嘴大笑，双手比耶/比心轻轻晃动，头顶呆毛欢快摇摆，旁带闪光音符",
+    "晕头转向：两眼变成 `@ @` 螺旋蚊香眼，小脑袋左右晃动，头顶一圈小星星旋转",
+    "黑化阴沉：额头压下大块紫黑阴影，面无表情慢动作掏出亮晶晶小刀，旁边气泡 `...` 微微颤动",
+    "呆萌吃瓜：双手捧着一大块红西瓜，`w` 嘴圆眼开心左右晃着啃西瓜",
+    "羞耻喷蒸汽：脸颊爆红，双手捂脸或抱拳跺脚，头顶左右噗噗喷出漫画白气",
+    "死鱼眼无语：半睁冷漠死鱼眼放空，头顶呆毛无精打采垂下，旁带蓝色省略号气泡",
+    "暗中观察：从左侧竖直门框边缘探出半个脑袋和一只小手偷偷张望眨眼",
+]
+
+
+def build_gif_sticker_prompt(has_style_ref: bool, user_prompt: str = "", expression_hint: str = "") -> str:
+    """构建单张循环动态 GIF Q版贴纸表情包提示词（沿用去鱼鳞纹平涂规范）"""
+    if has_style_ref:
+        style_ref_clause = (
+            "【严格分图参考规则】：\n"
+            "- 图1是目标角色设定图：角色外貌、发型、发色、渐变、呆毛、发饰、瞳色与服装特征遵循图1（绝对不要把图2的猫耳、黑发夹或深色衣服套给图1角色！），同时请将图1服饰上的繁复绒毛质感、细碎褶皱与素描排线**大幅简化为干净平滑的纯色块**。\n"
+            "- 图2仅作为画风与漫画表现力参考：请学习图2那种**清秀灵动、漫画感极强、极其干净平滑的日系 Q 版表情包画风**。\n\n"
+        )
+    else:
+        style_ref_clause = (
+            "将图1中的角色绘制为**单张居中、无缝循环的动态 GIF 日系 Q 版贴纸表情包**（外貌特征严格遵循图1，服饰细节大幅简化为干净平涂）：\n"
+        )
+
+    action_desc = expression_hint.strip() or (user_prompt.strip() if user_prompt and user_prompt.strip() else DEFAULT_GIF_EXPRESSIONS[0])
+    extra_clause = f"\n附加要求：{user_prompt.strip()}" if (user_prompt and user_prompt.strip() and expression_hint) else ""
+
+    return (
+        f"{style_ref_clause}"
+        "【动态 GIF 核心要求（极端重要）】：\n"
+        "1. **单张居中循环动图**：只绘制**1 个**居中的 Q 版角色贴纸（**绝对不要**画 3×3 多格或分格拼接！），输出流畅自然的短循环动画 GIF，动作幅度鲜明可爱、首尾衔接顺滑。\n"
+        "2. **体型与脸型**：采用**纤细灵动的日系 Q 版比例**——保留清秀小巧的瓜子/鹅蛋下巴与瘦削脸颊，**严禁把脸画得圆鼓鼓或把身材画得臃肿肥胖**！\n"
+        "3. **线条与上色（极端重要·去鱼鳞纹）**：采用**清晰有力、极度光滑均匀的深紫灰/深蓝黑动漫描线**，搭配**极其平滑纯净的矢量平涂赛璐璐色块**（ultra-smooth flat cel-shading，颜色过渡干净利落）。**严禁保留图1的素描/毛绒笔触，严禁任何鱼鳞纹、噪点、颗粒、网点、水彩晕染或高光杂色**！\n"
+        f"4. **表情与动态动作**：{action_desc}。{extra_clause}\n"
+        "5. **纯白底与贴纸白边**：整张画布背景必须是**100% 均匀纯白色（#FFFFFF，无任何灰黑渐变或阴影！）**，角色贴纸外围带有粗细均匀的白色剪纸轮廓与极细浅灰外框，四周留出适当纯白边距。"
+    )
+
+
 def build_sticker_prompt(has_style_ref: bool, user_prompt: str = "") -> str:
     """构建对齐 sticker_style_ref_16 灵动瘦脸漫画风的极净平涂 3x3 贴纸表情包提示词"""
     user_extra = f"\n附加需求与偏好：{user_prompt.strip()}" if user_prompt and user_prompt.strip() else ""
@@ -195,7 +235,12 @@ def main(bot: ExtendBot, config: YAMLManager):
                 await bot.send(event, "❌ 你还没有发送参考图片呢。")
                 return
 
-            await bot.send(event, "🚀 正在为您生成 3x3（共9张）萌系表情包矩阵并切分，请稍候...")
+            await bot.send(
+                event,
+                "🚀 正在为您制作萌系动态 GIF 表情包，请稍候..."
+                if config.ai_generated_art.config.get("gptimage2", {}).get("sticker_gif_mode", False)
+                else "🚀 正在为您生成 3x3（共9张）萌系表情包矩阵并切分，请稍候...",
+            )
 
             # 配置获取
             api_config = config.ai_generated_art.config.get("gptimage2", {})
@@ -205,6 +250,8 @@ def main(bot: ExtendBot, config: YAMLManager):
             resolution = api_config.get("sticker_resolution") or "1K"
             style_ref_path = api_config.get("sticker_style_ref") or "data/system/sticker_style_ref_16.png"
             max_retry = api_config.get("max_retry", 5)
+            gif_mode = bool(api_config.get("sticker_gif_mode", False))
+            gif_count = max(1, min(9, int(api_config.get("sticker_gif_count", 4) or 4)))
 
             # 兼容不同相对路径解析风格参考图（优先使用 sticker_style_ref_16.png 作为软萌团子风参考）
             if not style_ref_path or not os.path.exists(style_ref_path):
@@ -232,37 +279,66 @@ def main(bot: ExtendBot, config: YAMLManager):
                     src_images.append(style_ref_path)
                     has_style_ref = True
 
-                final_prompt = build_sticker_prompt(has_style_ref=has_style_ref, user_prompt=user_prompt)
-
                 # 提交后清理当前用户状态
                 saved_images = list(sticker_user_dict[uid]["image"])
                 sticker_user_dict.pop(uid, None)
 
                 from run.ai_generated_art.service.gptimage2_client import gptimage2_edit
-                grid_img_path = await gptimage2_edit(
-                    src_images,
-                    final_prompt,
-                    config,
-                    aspect_ratio="1:1",
-                    resolution=resolution,
-                    max_retries=max_retry,
-                )
-                async with aiofiles.open(grid_img_path, "rb") as f_grid:
-                    grid_img_bytes = await f_grid.read()
-
-                # 在线程池中执行 OpenCV 切分，避免阻塞事件循环
-                loop = asyncio.get_event_loop()
-                sticker_paths = await loop.run_in_executor(
-                    None, split_grid_3x3, grid_img_bytes, CACHE_DIR
-                )
-
-                if not sticker_paths:
-                    await bot.send(event, "❌ 切分失败，未能识别到表情区域。")
-                else:
-                    msg_list = [Text(f"✅ 成功制作 {len(sticker_paths)} 张表情包：")]
+                if gif_mode:
+                    if user_prompt:
+                        prompts_to_run = [build_gif_sticker_prompt(has_style_ref=has_style_ref, user_prompt=user_prompt)]
+                    else:
+                        prompts_to_run = [
+                            build_gif_sticker_prompt(has_style_ref=has_style_ref, expression_hint=expr)
+                            for expr in DEFAULT_GIF_EXPRESSIONS[:gif_count]
+                        ]
+                    gif_tasks = [
+                        gptimage2_edit(
+                            src_images,
+                            p_txt,
+                            config,
+                            aspect_ratio="1:1",
+                            resolution="1K",
+                            max_retries=max_retry,
+                            output_format="gif",
+                        )
+                        for p_txt in prompts_to_run
+                    ]
+                    results = await asyncio.gather(*gif_tasks, return_exceptions=True)
+                    sticker_paths = [r for r in results if isinstance(r, str) and os.path.exists(r)]
+                    if not sticker_paths:
+                        first_err = next((r for r in results if isinstance(r, Exception)), RuntimeError("GIF 表情包生成失败"))
+                        raise first_err
+                    msg_list = [Text(f"✅ 成功制作 {len(sticker_paths)} 张动态 GIF 表情包：")]
                     for p in sticker_paths:
                         msg_list.append(Image(file=f"file:///{os.path.abspath(p)}"))
                     await bot.send(event, msg_list)
+                else:
+                    final_prompt = build_sticker_prompt(has_style_ref=has_style_ref, user_prompt=user_prompt)
+                    grid_img_path = await gptimage2_edit(
+                        src_images,
+                        final_prompt,
+                        config,
+                        aspect_ratio="1:1",
+                        resolution=resolution,
+                        max_retries=max_retry,
+                    )
+                    async with aiofiles.open(grid_img_path, "rb") as f_grid:
+                        grid_img_bytes = await f_grid.read()
+
+                    # 在线程池中执行 OpenCV 切分，避免阻塞事件循环
+                    loop = asyncio.get_event_loop()
+                    sticker_paths = await loop.run_in_executor(
+                        None, split_grid_3x3, grid_img_bytes, CACHE_DIR
+                    )
+
+                    if not sticker_paths:
+                        await bot.send(event, "❌ 切分失败，未能识别到表情区域。")
+                    else:
+                        msg_list = [Text(f"✅ 成功制作 {len(sticker_paths)} 张表情包：")]
+                        for p in sticker_paths:
+                            msg_list.append(Image(file=f"file:///{os.path.abspath(p)}"))
+                        await bot.send(event, msg_list)
 
             except Exception as e:
                 bot.logger.error(traceback.format_exc())

@@ -58,6 +58,7 @@ def resolve_openai_image_params(
     aspect_ratio: Optional[str] = None,
     resolution: Optional[str] = None,
     explicit_size: Optional[str] = None,
+    output_format: Optional[str] = None,
 ) -> Dict[str, Any]:
     """将配置中的 aspect_ratio/resolution/quality 统一映射为 OpenAI 标准生图参数"""
     ar = (aspect_ratio or cfg.get("aspect_ratio") or "1:1").strip()
@@ -74,20 +75,47 @@ def resolve_openai_image_params(
     else:
         quality = "high" if res in ("2K", "4K") else "medium"
 
-    output_format = str(cfg.get("output_format") or "png").strip().lower()
-    if output_format == "jpg":
-        output_format = "jpeg"
-    if output_format not in ("png", "jpeg", "webp"):
-        output_format = "png"
+    resolved_fmt = str(output_format or cfg.get("output_format") or "png").strip().lower()
+    if resolved_fmt == "jpg":
+        resolved_fmt = "jpeg"
+    if resolved_fmt not in ("png", "jpeg", "webp", "gif"):
+        resolved_fmt = "png"
 
     return {
         "model": str(cfg.get("model") or "gpt-image-2.5-flare").strip(),
         "size": size,
         "quality": quality,
-        "output_format": output_format,
+        "output_format": resolved_fmt,
         "aspect_ratio": ar,
         "resolution": res,
     }
+
+
+def _detect_image_ext(raw_bytes: bytes, mime_hint: str = "", fallback_ext: str = "png") -> str:
+    """根据二进制魔数与 MIME 类型精确识别图像扩展名（兼容 GIF 动图响应）。"""
+    if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+        return "webp"
+
+    mime = str(mime_hint or "").lower()
+    if "gif" in mime:
+        return "gif"
+    if "jpeg" in mime or "jpg" in mime:
+        return "jpg"
+    if "webp" in mime:
+        return "webp"
+    if "png" in mime:
+        return "png"
+
+    fb = str(fallback_ext or "png").lower()
+    if fb == "jpeg":
+        fb = "jpg"
+    return fb if fb in ("png", "jpg", "webp", "gif") else "png"
 
 
 async def save_openai_image_response(
@@ -96,7 +124,7 @@ async def save_openai_image_response(
     timeout: float = 60.0,
 ) -> str:
     """
-    统一解析 OpenAI `/v1/images/*` 响应（优先 b64_json，兼容 url），
+    统一解析 OpenAI `/v1/images/*` 响应（优先 b64_json，兼容 url 与 GIF 动图魔数识别），
     返回本地保存的图像文件路径。
     """
     data_list = res_json.get("data") or []
@@ -107,16 +135,20 @@ async def save_openai_image_response(
     cache_dir = Path("data/pictures/cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
     resp_fmt = str(res_json.get("output_format") or output_format or "png").lower()
-    ext = "jpg" if resp_fmt == "jpeg" else resp_fmt
-    if ext not in ("png", "jpg", "webp"):
-        ext = "png"
-    save_path = cache_dir / f"gptimg_{uuid.uuid4().hex[:10]}.{ext}"
+    fallback_ext = "jpg" if resp_fmt == "jpeg" else resp_fmt
+    if fallback_ext not in ("png", "jpg", "webp", "gif"):
+        fallback_ext = "png"
 
     b64_val = first.get("b64_json")
+    mime_hint = str(first.get("mime_type") or "")
     if b64_val:
         if isinstance(b64_val, str) and b64_val.startswith("data:") and "," in b64_val:
-            b64_val = b64_val.split(",", 1)[1]
+            header, b64_val = b64_val.split(",", 1)
+            if not mime_hint:
+                mime_hint = header
         img_bytes = base64.b64decode(b64_val)
+        ext = _detect_image_ext(img_bytes, mime_hint=mime_hint, fallback_ext=fallback_ext)
+        save_path = cache_dir / f"gptimg_{uuid.uuid4().hex[:10]}.{ext}"
         async with aiofiles.open(save_path, "wb") as f:
             await f.write(img_bytes)
         return str(save_path)
@@ -126,6 +158,9 @@ async def save_openai_image_response(
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             r = await client.get(str(url_val))
             r.raise_for_status()
+            ct = r.headers.get("content-type", "")
+            ext = _detect_image_ext(r.content, mime_hint=ct or mime_hint, fallback_ext=fallback_ext)
+            save_path = cache_dir / f"gptimg_{uuid.uuid4().hex[:10]}.{ext}"
             async with aiofiles.open(save_path, "wb") as f:
                 await f.write(r.content)
         return str(save_path)
@@ -205,6 +240,7 @@ async def gptimage2_edit(
     resolution: Optional[str] = None,
     max_retries: Optional[int] = None,
     background: Optional[str] = None,
+    output_format: Optional[str] = None,
 ) -> str:
     """
     调用遵循 OpenAI `/v1/images/edits` 标准的 gptimage2 图像编辑接口，
@@ -215,7 +251,12 @@ async def gptimage2_edit(
     apikey = str(cfg.get("apikey") or "").strip()
     timeout = float(cfg.get("timeout", 180))
     retries = int(max_retries if max_retries is not None else (cfg.get("max_retry") or 5))
-    params = resolve_openai_image_params(cfg, aspect_ratio=aspect_ratio, resolution=resolution)
+    params = resolve_openai_image_params(
+        cfg,
+        aspect_ratio=aspect_ratio,
+        resolution=resolution,
+        output_format=output_format,
+    )
 
     if isinstance(image_sources, (str, bytes, bytearray, Path)):
         src_list = [image_sources]
@@ -293,6 +334,7 @@ async def gptimage2_draw(
     explicit_size = args.get("size") if isinstance(args, dict) else None
     ar = (args.get("aspect_ratio") or args.get("ar")) if isinstance(args, dict) else aspect_ratio
     res_override = args.get("resolution") if isinstance(args, dict) else None
+    fmt_override = args.get("output_format") if isinstance(args, dict) else None
 
     bot_oc = resolve_bot_oc_path(cfg) if is_about_bot else None
     has_oc = bool(bot_oc and os.path.exists(bot_oc))
@@ -313,6 +355,7 @@ async def gptimage2_draw(
         aspect_ratio=effective_ar,
         resolution=res_override,
         explicit_size=explicit_size,
+        output_format=fmt_override,
     )
 
     if is_about_bot and has_oc and bot_oc:
@@ -323,6 +366,7 @@ async def gptimage2_draw(
             aspect_ratio=params["aspect_ratio"],
             resolution=params["resolution"],
             max_retries=retries,
+            output_format=params["output_format"],
         )
 
     headers = {
