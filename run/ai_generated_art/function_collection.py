@@ -136,7 +136,10 @@ async def _call_sd(bot, event, config, prompt, is_about_bot=False, **kwargs):
     ai_cfg = config.ai_generated_art.config.get("ai绘画", {})
     ar = kwargs.get("aspect_ratio") or kwargs.get("ar")
 
-    if ai_cfg.get("sd提示词优化", False):
+    has_chinese = bool(re.search(r"[\u4e00-\u9fff]", re.sub(r"<wd[^>]*>", "", prompt or "")))
+    if ai_cfg.get("sd提示词优化", False) or has_chinese:
+        if has_chinese and not ai_cfg.get("sd提示词优化", False):
+            bot.logger.warning(f"[SD] 检测到 prompt 包含中文，自动转为英文 Danbooru tags: {prompt[:80]}")
         optimized = await optimize_prompt_for_sd(
             user_prompt=prompt,
             config=config,

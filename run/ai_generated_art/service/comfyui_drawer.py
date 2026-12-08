@@ -36,6 +36,7 @@ from run.ai_generated_art.service.prompt_optimizer import (
     get_llm_config,
     map_aspect_ratio_to_resolution,
     normalize_resolution_bounds,
+    optimize_prompt_for_sd,
 )
 
 # 预设已知 Illustrious LoRA 映射列表（供 LLM 智能选取、提取与触发词自动注入）
@@ -353,6 +354,12 @@ async def optimize_prompt_with_llm(
                         min_dim=min_dim,
                         max_dim=max_dim,
                     )
+
+                if isinstance(parsed.get("positive_prompt"), str):
+                    pos_cleaned = re.sub(r"[\u4e00-\u9fff]+", "", parsed["positive_prompt"])
+                    pos_cleaned = re.sub(r",\s*,+", ",", pos_cleaned).strip(" ,")
+                    if pos_cleaned:
+                        parsed["positive_prompt"] = pos_cleaned
 
                 return parsed
     except Exception as e:
@@ -1483,6 +1490,26 @@ async def comfyui_draw(
                     active_loras.append({"name": opt_l_name, "strength": opt_l_str})
         except Exception as e:
             print(f"[ComfyUI] 主模型控制生图执行异常，使用原提示词: {e}")
+    elif re.search(r"[\u4e00-\u9fff]", positive_prompt or ""):
+        # 防御兜底：未开启主模型控制但仍混入中文时，自动转换为纯英文 Danbooru tags，避免直接送入 CLIP
+        try:
+            logger.warning(f"[ComfyUI] 检测到 prompt 包含中文，自动转为英文 Danbooru tags: {positive_prompt[:80]}")
+            translated = await optimize_prompt_for_sd(
+                user_prompt=positive_prompt,
+                config=config,
+                is_about_bot=is_about_bot,
+                aspect_ratio=ar,
+            )
+            trans_pos = (translated.get("positive_prompt") or "").strip()
+            if trans_pos:
+                if wm and ensure_art_anchor and (is_about_bot or comfy_cfg.get("always_apply_art_anchor", True)):
+                    art_anchor = wm.get_art_anchor()
+                    if art_anchor:
+                        trans_pos = ensure_art_anchor(trans_pos, art_anchor)
+                trans_pos, _ = extract_and_strip_loras(trans_pos)
+                positive_prompt = trans_pos
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 中文提示词自动转换异常，使用原提示词: {e}")
 
     # 3.4 若用户通过 args 指定了 loras
     if args and isinstance(args, dict) and args.get("loras"):

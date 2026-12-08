@@ -394,6 +394,19 @@ class WardrobeManager:
             clothing_tags = cur.get("clothing_tags", "")
             clothing_header = f"3. 当前服装设定（衣橱当前穿着: {cur_name}）："
 
+        use_danbooru_tags = False
+        try:
+            from run.ai_generated_art import is_danbooru_tag_backend
+            use_danbooru_tags = is_danbooru_tag_backend()
+        except Exception:
+            pass
+
+        danbooru_rule = (
+            "\n- 调用 text2img 时，prompt 必须全部使用纯英文逗号分隔的 Danbooru tags（含情绪、动作、场景与视角），严禁混入中文或自然语言句子。"
+            if use_danbooru_tags
+            else ""
+        )
+
         section = f"""# ️ 视觉与绘图触发规则
 当你觉得在聊天中合适时，你会时不时发送一张自拍或当前状态的照片给对方。
 照片的 Prompt 组合方式：【基础特征】+【画风模型】+【当前的情绪表情】+【当前的服装/场景】+【自拍视角/日常视角】。
@@ -415,7 +428,7 @@ Prompt 公式：
 ⚠️ 绘图原则与换装规则：
 - 构图要有变化（不要全是正面大头照，可以尝试不同视角）。
 - 穿搭以当前完整套装为准；睡衣不混入外出毛衣、围巾或靴子；裙装不叠加无关长裤。
-- 调用绘图必须严格遵守函数调用规则，不要直接把提示词丢到正文。
+- 调用绘图必须严格遵守函数调用规则，不要直接把提示词丢到正文。{danbooru_rule}
 - 【重点·换装联动】：当用户明确要求换装、换衣服、穿上特定服饰，或者在请求自拍/合照时指定了新服装，你在调用绘图工具（text2img）生成图片的同时，必须同时调用 call_change_outfit 工具更新衣橱穿着！这样你之后的日常状态和后续照片就会一直保持这套新穿搭。"""
         return section
 
