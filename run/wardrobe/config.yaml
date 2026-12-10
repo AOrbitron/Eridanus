@@ -651,5 +651,13 @@ outfits_v7:  # 衣橱服饰库：涵盖四季日常私服、特色礼服、汉�
     occasion: bedroom, night, lounge
     clothing_tags: (black sheer mesh halter-neck mini negligee:1.25), crisscross neck straps, draped off-shoulder sheer sleeves, front clasp opening with short mid-thigh translucent black chiffon skirt, short dress, open back crisscross straps, matching black panties, sensual sleepwear
     full_prompt: 1girl, teenager, solo, grey hair, gradient hair, multicolored hair, blue hair, light purple-light blue mixed eyes, (Side swept hair:1.6), ahoge, bangs, middle long hair, (round face:1.2), (black sheer mesh halter-neck mini negligee:1.25), crisscross neck straps, draped off-shoulder sheer sleeves, front clasp opening with short mid-thigh translucent black chiffon skirt, short dress, open back crisscross straps, matching black panties, sensual sleepwear, (Rella:1.2), (chen bin:1.3), virtual youtuber, (starshadowmagician:1.2), masterpiece, extremely detailed, lineart, (hand-drawn:1.3), (sketch:1.2), Picasso style, Van Gogh's almond blossoms, <lora:DeniaV1-Nuclear1811-IL:0.3>
+  黑白波莱罗挂脖短裙:
+    name: 黑白波莱罗挂脖短裙
+    description: 黑色贝雷帽搭白色挂脖上衣与露肩黑色波莱罗短外套，配黑色缎带领结、黑白多层荷叶边短裙、半透吊带袜与玛丽珍鞋，甜酷少女风
+    category: daily
+    season: all
+    occasion: casual, date, street, indoor
+    clothing_tags: black beret, white halter shirt, off shoulder black bolero jacket, black ribbon necktie, black and white layered frilled skirt, thighhighs, sheer thighhighs, garter straps, mary janes
+    full_prompt: "1girl, teenager, solo, grey hair, gradient hair, multicolored hair, blue hair, light purple-light blue mixed eyes, (Side swept hair:1.6), ahoge, bangs, middle long hair, (round face:1.2), small breasts, black beret, white halter shirt, off shoulder black bolero jacket, black ribbon necktie, black and white layered frilled skirt, thighhighs, sheer thighhighs, garter straps, mary janes, standing, slight blush, shy smile, cute pose, looking at viewer, indoor room, soft lighting, (Rella: 1.2), (chen bin: 1.3), virtual youtuber, (starshadowmagician: 1.2), masterpiece, extremely detailed, lineart, (hand-drawn:1.3), (sketch:1.2), <lora:DeniaV1-Nuclear1811-IL:0.3>"
 current_outfit_no_hat: false
 today_default_no_hat: false
