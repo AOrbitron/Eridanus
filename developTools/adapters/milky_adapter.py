@@ -1,6 +1,7 @@
 # developTools/adapters/milky_adapter.py
 # Milky Protocol 1.3 Adapter for Eridanus
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -8,6 +9,7 @@ import time
 import uuid
 import sqlite3
 import hashlib
+import urllib.parse
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Type, Union, Dict, Optional, List, Any
@@ -134,8 +136,9 @@ class MilkyAdapter:
         if self.access_token:
             headers["Authorization"] = f"Bearer {self.access_token}"
         # 显式关闭环境变量代理，直连本机 localhost/127.0.0.1
+        self._api_timeout = float(api_timeout)
         self._http_client = httpx.AsyncClient(
-            headers=headers, timeout=httpx.Timeout(float(api_timeout), connect=10.0), trust_env=False
+            headers=headers, timeout=httpx.Timeout(self._api_timeout, connect=10.0), trust_env=False
         )
 
     @property
@@ -145,7 +148,7 @@ class MilkyAdapter:
     def on(self, event: Type[EventBase]):
         return self.event_bus.on(event)
 
-    async def _call_api(self, action: str, params: Optional[dict] = None) -> dict:
+    async def _call_api(self, action: str, params: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
         params = dict(params or {})
         endpoint = action
         if action == "send_group_msg":
@@ -173,7 +176,10 @@ class MilkyAdapter:
             headers["Authorization"] = f"Bearer {self.access_token}"
 
         try:
-            resp = await self._http_client.post(url, json=params, headers=headers)
+            post_kwargs: Dict[str, Any] = {"json": params, "headers": headers}
+            if timeout is not None:
+                post_kwargs["timeout"] = httpx.Timeout(float(timeout), connect=10.0)
+            resp = await self._http_client.post(url, **post_kwargs)
             if resp.status_code == 200:
                 data = resp.json()
                 if data.get("retcode", 0) != 0 or data.get("status") == "failed":
@@ -189,12 +195,187 @@ class MilkyAdapter:
             # Never retry sends automatically: the server may already have sent it.
             return {"status": "failed", "retcode": -1, "data": None, "msg": detail}
 
+    _FILE_BASE64_FALLBACK_MAX_BYTES = 50 * 1024 * 1024
+
     @staticmethod
-    def _media_uri(value):
-        value = str(value or "")
-        if not value or value.startswith(("http://", "https://", "base64://", "file://")):
+    def _strip_win_leading_slash(path_str: str) -> str:
+        if len(path_str) >= 3 and path_str[0] in ("/", "\\") and path_str[2] == ":" and path_str[1].isalpha():
+            return path_str[1:]
+        return path_str
+
+    @classmethod
+    def _extract_file_uri_raw_path(cls, value: str) -> str:
+        """从 file:// URI 中提取本地路径，兼容 file://D:/、file:///D:/、file://localhost/... 及字面量 % 文件名。"""
+        raw_literal = value[7:]
+        if raw_literal.lower().startswith("localhost/"):
+            raw_literal = raw_literal[9:]
+        raw_literal = cls._strip_win_leading_slash(raw_literal)
+        raw_unquoted = cls._strip_win_leading_slash(urllib.parse.unquote(raw_literal))
+        # 若字面路径在磁盘上真实存在（例如 File.__init__ 未编码且文件名自带 %20 / %），优先按字面路径读取
+        if raw_literal and os.path.exists(raw_literal):
+            return raw_literal
+        return raw_unquoted
+
+    @classmethod
+    def _resolve_local_file_path(cls, value) -> Optional[Path]:
+        value = str(value or "").strip()
+        if not value or value.startswith(("http://", "https://", "base64://")):
+            return None
+        raw = cls._extract_file_uri_raw_path(value) if value.startswith("file://") else value
+        if not raw:
+            return None
+        try:
+            p = Path(raw).resolve()
+            if p.is_file():
+                return p
+        except OSError:
+            return None
+        return None
+
+    @classmethod
+    def _media_uri(cls, value):
+        value = str(value or "").strip()
+        if not value or value.startswith(("http://", "https://", "base64://")):
             return value
+        if value.startswith("file://"):
+            raw = cls._extract_file_uri_raw_path(value)
+            # Windows 盘符路径：兼容 file://D:/... 与 file:///D:/...，统一输出 RFC 8089 的 file:///D:/...
+            if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+                if os.name == "nt":
+                    return Path(raw).resolve().as_uri()
+                return "file:///" + urllib.parse.quote(raw.replace("\\", "/"), safe="/:")
+            if raw.startswith("/"):
+                if os.name != "nt":
+                    return Path(raw).resolve().as_uri()
+                return "file://" + urllib.parse.quote(raw, safe="/:")
+            return Path(raw).resolve().as_uri()
         return Path(value).resolve().as_uri()
+
+    def _is_local_api_host(self) -> bool:
+        try:
+            host = (urllib.parse.urlparse(self.api_url).hostname or "").lower()
+            return host in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+        except Exception:
+            return True
+
+    @classmethod
+    def _encode_local_file_base64_uri(cls, local_path: Path) -> Optional[str]:
+        try:
+            size = local_path.stat().st_size
+            if size <= 0 or size > cls._FILE_BASE64_FALLBACK_MAX_BYTES:
+                return None
+            return "base64://" + base64.b64encode(local_path.read_bytes()).decode("ascii")
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_file_uri_read_error(result: Any) -> bool:
+        """判断服务端错误是否发生在读取 file:// 本地路径阶段（尚未上传 QQ），以便安全降级到 base64://。"""
+        if not isinstance(result, dict):
+            return False
+        if result.get("status") == "ok" and result.get("retcode", 0) == 0:
+            return False
+        if result.get("retcode") == -1:
+            return False
+        msg = str(result.get("message") or result.get("msg") or "").lower()
+        if not msg:
+            return False
+        indicators = (
+            "no such file",
+            "not found",
+            "file not exist",
+            "does not exist",
+            "cannot find",
+            "cannot open",
+            "failed to open",
+            "failed to read",
+            "invalid uri",
+            "invalid file",
+            "unsupported uri",
+            "uri",
+            "enoent",
+            "filenotfound",
+            "permission denied",
+            "不存在",
+            "找不到",
+            "无法读取",
+            "无法打开",
+            "路径",
+            "非法",
+        )
+        return any(k in msg for k in indicators)
+
+    @classmethod
+    def _file_name_from_ref(cls, file_ref: str) -> str:
+        ref = str(file_ref or "").strip()
+        if not ref or ref.startswith("base64://"):
+            return "file"
+        if ref.startswith(("http://", "https://")):
+            path = urllib.parse.unquote(urllib.parse.urlparse(ref).path)
+            return os.path.basename(path.rstrip("/")) or "file"
+        if ref.startswith("file://"):
+            raw = cls._extract_file_uri_raw_path(ref)
+            return os.path.basename(raw.replace("\\", "/").rstrip("/")) or "file"
+        return os.path.basename(ref.replace("\\", "/").rstrip("/")) or "file"
+
+    @staticmethod
+    def _is_file_component(comp) -> bool:
+        return isinstance(comp, File) or (isinstance(comp, dict) and comp.get("type") == "file")
+
+    @classmethod
+    def _extract_file_info(cls, comp) -> tuple[str, str]:
+        if isinstance(comp, File):
+            file_ref = comp.file
+            inferred = cls._file_name_from_ref(file_ref)
+            raw_name = (comp.name or "").strip()
+            # 若 comp.name 只是未解码/带 query 的 basename，则用规范化后的 inferred
+            if not raw_name or (file_ref.startswith(("http://", "https://")) and ("?" in raw_name or "#" in raw_name)):
+                file_name = inferred
+            elif file_ref.startswith("file://") and raw_name == os.path.basename(file_ref.replace("\\", "/").rstrip("/")):
+                file_name = inferred
+            else:
+                file_name = raw_name
+            return file_ref, file_name or "file"
+        data = comp.get("data", {}) if isinstance(comp, dict) else {}
+        file_ref = str(data.get("file_uri") or data.get("file") or data.get("url") or "")
+        file_name = str(data.get("file_name") or data.get("name") or "").strip() or cls._file_name_from_ref(file_ref)
+        return file_ref, file_name or "file"
+
+    @classmethod
+    def _normalize_components(cls, components: Union[str, list, tuple, MessageChain, MessageComponent, dict]) -> list:
+        if isinstance(components, str):
+            return [Text(components)]
+        if isinstance(components, (list, tuple)):
+            return list(components)
+        return [components]
+
+    @classmethod
+    def _extract_files_from_forward_components(cls, components: list) -> tuple[list, list]:
+        """Milky OutgoingForwardedMessage 不支持 file 消息段：将 Node 内嵌的 File 拆出单独上传，节点内保留文本占位。"""
+        cleaned = []
+        extracted_files = []
+        for comp in components:
+            if isinstance(comp, Node):
+                content = comp.content if isinstance(comp.content, list) else [comp.content]
+                new_content, nested_files = cls._extract_files_from_forward_components(content)
+                extracted_files.extend(nested_files)
+                cleaned.append(Node(user_id=comp.user_id, nickname=comp.nickname, content=new_content))
+            elif isinstance(comp, dict) and comp.get("type") == "node":
+                data = dict(comp.get("data", {}))
+                content = data.get("content", [])
+                if not isinstance(content, list):
+                    content = [content]
+                new_content, nested_files = cls._extract_files_from_forward_components(content)
+                extracted_files.extend(nested_files)
+                data["content"] = new_content
+                cleaned.append({"type": "node", "data": data})
+            elif cls._is_file_component(comp):
+                _, fname = cls._extract_file_info(comp)
+                extracted_files.append(comp)
+                cleaned.append(Text(f"[文件: {fname}]"))
+            else:
+                cleaned.append(comp)
+        return cleaned, extracted_files
 
     @staticmethod
     def onebot_to_milky_segments(onebot_segments: list) -> list:
@@ -247,6 +428,12 @@ class MilkyAdapter:
             elif stype == "reply":
                 seq = sdata.get("message_seq", sdata.get("id", 0))
                 milky_segs.append({"type": "reply", "data": {"message_seq": int(seq)}})
+            elif stype == "file":
+                # Milky 1.3 OutgoingSegment 不支持 file 段，文件必须通过 upload_group_file / upload_private_file 上传
+                fname = str(sdata.get("file_name") or sdata.get("name") or "").strip() or MilkyAdapter._file_name_from_ref(
+                    str(sdata.get("file_uri") or sdata.get("file") or sdata.get("url") or "")
+                )
+                milky_segs.append({"type": "text", "data": {"text": f"[文件: {fname}]"}})
             else:
                 milky_segs.append({"type": stype, "data": sdata})
         return milky_segs
@@ -677,10 +864,7 @@ class MilkyAdapter:
                 self.websocket = None
 
     async def send(self, event: EventBase, components: Union[str, list], Quote: bool = False):
-        if isinstance(components, str):
-            components = [Text(components)]
-        elif not isinstance(components, list):
-            components = [components]
+        components = self._normalize_components(components)
 
         if Quote and hasattr(event, "message_id"):
             components = [Reply(id=str(event.message_id)), *components]
@@ -693,13 +877,25 @@ class MilkyAdapter:
             self.logger.error(f"无法推断目标发送目标: {event}")
 
     async def send_group_message(self, group_id: int, components: Union[str, list]):
-        if isinstance(components, str):
-            components = [Text(components)]
-        elif not isinstance(components, list):
-            components = [components]
+        components = self._normalize_components(components)
 
         if components and isinstance(components[0], Node):
             return await self.send_group_forward_msg(group_id, components)
+
+        file_items = [c for c in components if self._is_file_component(c)]
+        if file_items:
+            other_items = [c for c in components if not self._is_file_component(c)]
+            non_reply_others = [
+                c for c in other_items
+                if not isinstance(c, Reply) and not (isinstance(c, dict) and c.get("type") == "reply")
+            ]
+            res = None
+            if non_reply_others:
+                res = await self.send_group_message(group_id, other_items)
+            for item in file_items:
+                file_ref, file_name = self._extract_file_info(item)
+                res = await self.upload_group_file(group_id, file_ref, name=file_name)
+            return res
 
         milky_segs = self.onebot_to_milky_segments(components)
         self._restore_native_reply_ids(milky_segs, "group", group_id)
@@ -716,13 +912,25 @@ class MilkyAdapter:
         return res
 
     async def send_friend_message(self, user_id: int, components: Union[str, list]):
-        if isinstance(components, str):
-            components = [Text(components)]
-        elif not isinstance(components, list):
-            components = [components]
+        components = self._normalize_components(components)
 
         if components and isinstance(components[0], Node):
             return await self.send_private_forward_msg(user_id, components)
+
+        file_items = [c for c in components if self._is_file_component(c)]
+        if file_items:
+            other_items = [c for c in components if not self._is_file_component(c)]
+            non_reply_others = [
+                c for c in other_items
+                if not isinstance(c, Reply) and not (isinstance(c, dict) and c.get("type") == "reply")
+            ]
+            res = None
+            if non_reply_others:
+                res = await self.send_friend_message(user_id, other_items)
+            for item in file_items:
+                file_ref, file_name = self._extract_file_info(item)
+                res = await self.upload_private_file(user_id, file_ref, name=file_name)
+            return res
 
         milky_segs = self.onebot_to_milky_segments(components)
         self._restore_native_reply_ids(milky_segs, "friend", user_id)
@@ -968,12 +1176,24 @@ class MilkyAdapter:
         return await self._call_api("send_friend_nudge", {"user_id": int(user_id)})
 
     async def send_group_forward_msg(self, group_id: int, components: Union[str, list]):
-        segments = self.onebot_to_milky_segments(components if isinstance(components, list) else [components])
-        return await self._send_forward("group", group_id, segments)
+        comps = self._normalize_components(components)
+        cleaned_comps, extracted_files = self._extract_files_from_forward_components(comps)
+        segments = self.onebot_to_milky_segments(cleaned_comps)
+        result = await self._send_forward("group", group_id, segments)
+        for file_comp in extracted_files:
+            file_ref, file_name = self._extract_file_info(file_comp)
+            await self.upload_group_file(group_id, file_ref, name=file_name)
+        return result
 
     async def send_private_forward_msg(self, user_id: int, components: Union[str, list]):
-        segments = self.onebot_to_milky_segments(components if isinstance(components, list) else [components])
-        return await self._send_forward("friend", user_id, segments)
+        comps = self._normalize_components(components)
+        cleaned_comps, extracted_files = self._extract_files_from_forward_components(comps)
+        segments = self.onebot_to_milky_segments(cleaned_comps)
+        result = await self._send_forward("friend", user_id, segments)
+        for file_comp in extracted_files:
+            file_ref, file_name = self._extract_file_info(file_comp)
+            await self.upload_private_file(user_id, file_ref, name=file_name)
+        return result
 
     async def _send_forward(self, scene, peer_id, segments):
         result = await self._call_api("send_group_message" if scene == "group" else "send_private_message",
@@ -1070,14 +1290,57 @@ class MilkyAdapter:
     async def set_group_special_title(self, group_id, user_id, special_title):
         return await self._call_api("set_group_member_special_title", {"group_id": int(group_id), "user_id": int(user_id), "special_title": special_title})
 
+    async def _upload_file(self, endpoint: str, base_params: dict, file, name=None):
+        file_name = (str(name).strip() if name else "") or self._file_name_from_ref(file)
+        local_path = self._resolve_local_file_path(file)
+        file_uri = self._media_uri(file)
+
+        # 若 Milky 服务端在远端主机，对方无法读取本机 file:// 路径，优先转 base64://
+        if file_uri.startswith("file://") and local_path is not None and not self._is_local_api_host():
+            b64_uri = self._encode_local_file_base64_uri(local_path)
+            if b64_uri:
+                file_uri = b64_uri
+
+        upload_timeout = max(self._api_timeout, 300.0)
+        params = {**base_params, "file_uri": file_uri, "file_name": file_name}
+        uri_scheme = file_uri.split("://", 1)[0] if "://" in file_uri else "raw"
+        self.logger.info(f"Milky 上传文件 [{endpoint}] file_name={file_name} scheme={uri_scheme}")
+        res = await self._call_api(endpoint, params, timeout=upload_timeout)
+
+        # 若本机/Docker 隔离导致服务端读取 file:// 路径失败（尚未开始上传 QQ），安全降级为 base64:// 重试一次
+        if (
+            file_uri.startswith("file://")
+            and local_path is not None
+            and self._is_file_uri_read_error(res)
+        ):
+            b64_uri = self._encode_local_file_base64_uri(local_path)
+            if b64_uri:
+                self.logger.warning(
+                    f"Milky [{endpoint}] 无法读取本地 file:// 路径（可能跨容器/路径解析差异），降级使用 base64:// 重试: {file_name}"
+                )
+                params["file_uri"] = b64_uri
+                res = await self._call_api(endpoint, params, timeout=upload_timeout)
+        return res
+
     async def upload_private_file(self, user_id, file, name=None):
-        return await self._call_api("upload_private_file", {"user_id": int(user_id), "file_uri": self._media_uri(file), "file_name": name or os.path.basename(file)})
+        return await self._upload_file(
+            "upload_private_file",
+            {"user_id": int(user_id)},
+            file,
+            name=name,
+        )
 
-    async def upload_group_file(self, group_id, file, name=None):
-        return await self._call_api("upload_group_file", {"group_id": int(group_id), "file_uri": self._media_uri(file), "file_name": name or os.path.basename(file)})
+    async def upload_group_file(self, group_id, file, name=None, parent_folder_id: str = "/", folder: Optional[str] = None):
+        target_folder = folder or parent_folder_id or "/"
+        return await self._upload_file(
+            "upload_group_file",
+            {"group_id": int(group_id), "parent_folder_id": target_folder},
+            file,
+            name=name,
+        )
 
-    async def get_group_root_files(self, group_id):
-        return await self._call_api("get_group_files", {"group_id": int(group_id)})
+    async def get_group_root_files(self, group_id, parent_folder_id: str = "/"):
+        return await self._call_api("get_group_files", {"group_id": int(group_id), "parent_folder_id": parent_folder_id or "/"})
 
     async def delete_group_file(self, group_id, file_id):
         return await self._call_api("delete_group_file", {"group_id": int(group_id), "file_id": file_id})
@@ -1144,7 +1407,10 @@ class MilkyAdapter:
     async def get_group_file_url(self, file_id, group_id=None):
         if group_id is None:
             return self._unsupported("Milky 下载群文件需要额外提供 group_id")
-        return await self._call_api("get_group_file_download_url", {"group_id": int(group_id), "file_id": file_id})
+        res = await self._call_api("get_group_file_download_url", {"group_id": int(group_id), "file_id": file_id})
+        if isinstance(res, dict) and res.get("status") == "ok" and isinstance(res.get("data"), dict):
+            res["data"].setdefault("url", res["data"].get("download_url", ""))
+        return res
 
     async def get_group_ignore_add_request(self, group_id):
         result = await self._call_api("get_group_notifications", {"is_filtered": True})

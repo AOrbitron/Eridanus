@@ -47,14 +47,22 @@ class File(MessageComponent):
     def __init__(self, **data):
         super().__init__(**data)
         if self.file and not (
-                self.file.startswith("file://")
+                self.file.startswith("http://")
+                or self.file.startswith("https://")
+                or self.file.startswith("file://")
                 or self.file.startswith("base64://")
         ):
             # 将相对路径转换为绝对路径并添加 file:// 前缀
             abs_path = os.path.abspath(self.file).replace("\\", "/")
             self.file = f"file://{abs_path}"
-        file_name = os.path.basename(self.file)
-        self.name = file_name
+        if not self.name:
+            if self.file.startswith("base64://"):
+                self.name = "file"
+            elif self.file.startswith(("http://", "https://")):
+                from urllib.parse import urlparse, unquote
+                self.name = os.path.basename(unquote(urlparse(self.file).path)) or "file"
+            else:
+                self.name = os.path.basename(self.file.replace("\\", "/").rstrip("/")) or "file"
 class Text(MessageComponent):
     comp_type: str = "text"
     text: str = Field(description="纯文本")
