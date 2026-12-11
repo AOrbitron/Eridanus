@@ -9,6 +9,8 @@ bili_dynamic:     #B站解析与推送相关设置
   is_QQ_chek: false #当有qq小程序视频链接时，是否发送卡片，设定为False后只会发送文字，避免刷屏
   linking_prising_video_text: '可“下载视频”喵' #链接解析后随图片一起发送的文字
   linking_prising_picture_text: '可“下载图片”喵' #链接解析后随图片一起发送的文字
+  x_send_gif_as_file: true #下载GIF时，是否在发送Image预览后附加以File格式上传原GIF文件
+  x_send_img_as_file: false #下载X(Twitter)图片时，是否在发送Image预览后附加以File格式上传原图
   is_download_high_quality: True   #B站视频下载是否下载高清视频,最高1080P，打开后需‘/bili login’登录你的b站账户，否则只能获取到480P
 
   manshuo_api: 

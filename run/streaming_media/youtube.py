@@ -97,6 +97,8 @@ async def download_video(bot, event, config, url, type="audio", platform="youtub
                             await bot.send(event, File(file=video_json['video_path']))
                         elif video_json['video_path'].endswith('.gif'):
                             await bot.send(event, Image(file=video_json['video_path']))
+                            if config.streaming_media.config.get("bili_dynamic", {}).get("x_send_gif_as_file", True):
+                                await bot.send(event, File(file=video_json['video_path']))
                         else:
                             await bot.send(event, Video(file=video_json['video_path']))
                     return {"status": True, "reason": "下载成功，媒体已发送。"}
