@@ -326,7 +326,11 @@ def main(bot: ExtendBot, config: YAMLManager):
             if not is_master(event.user_id):
                 return True
             if not engine.rag_memory.enable:
-                await bot.send(event, "RAG 当前未启用。")
+                err_msg = getattr(engine.rag_memory, "last_init_error", None)
+                if err_msg:
+                    await bot.send(event, f"RAG 当前未启用（初始化失败：{err_msg}）")
+                else:
+                    await bot.send(event, "RAG 当前未启用。")
                 return True
             st = await asyncio.to_thread(engine.rag_memory.get_namespace_status)
             other_lines = "\n".join(

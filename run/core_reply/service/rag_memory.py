@@ -82,6 +82,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
         self._embedding_batch_limit = 0
         self._generation = 0
         self._bot_self_ids = set()
+        self.last_init_error: Optional[str] = None
 
         self._init_retrieval()
         self._init_archive(config)
@@ -106,7 +107,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
 
         if self.enable:
             try:
-                self._db_path = Path(self.cfg.get("db_path", "data/dataBase/mai_rag_memory.db"))
+                self._db_path = Path(self.cfg.get("db_path") or "data/dataBase/mai_rag_memory.db")
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
                 self._db = sqlite3.connect(
                     str(self._db_path),
@@ -114,14 +115,18 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                     timeout=30.0,
                     isolation_level=None
                 )
-                self._db.execute("PRAGMA journal_mode=WAL")
-                self._db.execute("PRAGMA synchronous=NORMAL")
+                self._db.execute("PRAGMA busy_timeout=30000")
+                try:
+                    self._db.execute("PRAGMA journal_mode=WAL")
+                    self._db.execute("PRAGMA synchronous=NORMAL")
+                except sqlite3.OperationalError as wal_exc:
+                    logger.warning("[MaiReply RAG] 启用 WAL 模式失败，将回退默认日志模式继续启动: %s", wal_exc)
                 
                 # 初始化或迁移表结构
                 self._init_db_schema()
 
                 # 切换向量模型/服务商后的自动命名空间平滑迁移（仅当前命名空间为空且存在旧数据时触发一次）
-                if self.cfg.get("index", {}).get("auto_migrate_namespace", True):
+                if (self.cfg.get("index") or {}).get("auto_migrate_namespace", True):
                     try:
                         status = self.get_namespace_status()
                         if status["current_total"] == 0 and status["other_active_total"] > 0:
@@ -150,7 +155,8 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                 self.start()
             except Exception as exc:
                 self.enable = False
-                logger.error("[MaiReply RAG] 数据库初始化失败 (%s)，已禁用 RAG", type(exc).__name__, exc_info=True)
+                self.last_init_error = f"{type(exc).__name__}: {exc}"
+                logger.error("[MaiReply RAG] 数据库初始化失败 (%s: %s)，已禁用 RAG", type(exc).__name__, exc, exc_info=True)
 
         knowledge_cfg = self.cfg.get("knowledge_base")
         if self.enable and isinstance(knowledge_cfg, Mapping) and knowledge_cfg.get("enable") is True:
@@ -363,39 +369,46 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                 seen_keys.add(key)
                 to_migrate.append(r)
 
-            if not dry_run and to_migrate:
-                if mode == "copy":
-                    db.executemany(
-                        """
-                        INSERT INTO memories (
-                            scope, text, vector, created, ended, user_id, message_id,
-                            namespace, fact_type, category, target_id, target_name,
-                            updated_at, participants
-                        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        [
-                            (
-                                r[1], r[2], r[3], r[4], r[5], r[6],
-                                self._namespace, r[7], r[8], r[9], r[10], r[11], r[12],
+            if not dry_run and (to_migrate or (mode == "move" and redundant_ids)):
+                db.execute("BEGIN IMMEDIATE")
+                try:
+                    if to_migrate:
+                        if mode == "copy":
+                            db.executemany(
+                                """
+                                INSERT INTO memories (
+                                    scope, text, vector, created, ended, user_id, message_id,
+                                    namespace, fact_type, category, target_id, target_name,
+                                    updated_at, participants
+                                ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                [
+                                    (
+                                        r[1], r[2], r[3], r[4], r[5], r[6],
+                                        self._namespace, r[7], r[8], r[9], r[10], r[11], r[12],
+                                    )
+                                    for r in to_migrate
+                                ],
                             )
-                            for r in to_migrate
-                        ],
-                    )
-                else:  # move
-                    db.executemany(
-                        "UPDATE memories SET namespace=?, vector=NULL WHERE id=?",
-                        [(self._namespace, r[0]) for r in to_migrate],
-                    )
-                    if redundant_ids:
+                        else:  # move
+                            db.executemany(
+                                "UPDATE memories SET namespace=?, vector=NULL WHERE id=?",
+                                [(self._namespace, r[0]) for r in to_migrate],
+                            )
+                            if redundant_ids:
+                                db.executemany(
+                                    "DELETE FROM memories WHERE id=?",
+                                    [(rid,) for rid in redundant_ids],
+                                )
+                    elif mode == "move" and redundant_ids:
                         db.executemany(
                             "DELETE FROM memories WHERE id=?",
                             [(rid,) for rid in redundant_ids],
                         )
-            elif not dry_run and mode == "move" and redundant_ids:
-                db.executemany(
-                    "DELETE FROM memories WHERE id=?",
-                    [(rid,) for rid in redundant_ids],
-                )
+                    db.execute("COMMIT")
+                except Exception:
+                    db.execute("ROLLBACK")
+                    raise
 
             pending = db.execute(
                 "SELECT COUNT(*) FROM memories WHERE namespace=? AND vector IS NULL",
@@ -702,8 +715,9 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
 
     def _index_worker(self):
         """后台守护线程：消费未向量化的记忆并批量调用 Embedding API"""
-        batch_size = max(1, int(self.cfg.get("index", {}).get("batch_size", 16)))
-        retry_seconds = max(5.0, float(self.cfg.get("index", {}).get("retry_seconds", 60.0)))
+        index_cfg = self.cfg.get("index") or {}
+        batch_size = max(1, int(index_cfg.get("batch_size", 16)))
+        retry_seconds = max(5.0, float(index_cfg.get("retry_seconds", 60.0)))
         in_flight_ids, in_flight_lock = _get_process_in_flight()
         while not self._closed:
             claimed_ids = set()
