@@ -2256,7 +2256,7 @@ def main(bot: ExtendBot, config: YAMLManager):
             task_info["_force_test"] = True
             await task_executor("晚安", task_info)
         elif event.pure_text in ["测试日常", "发送日常"] and is_master:
-            await bot.send(event, [Text("正在测试生成并发送Vtuber风格日常互动说说...")])
+            await bot.send(event, [Text("正在测试生成并发送日常互动说说...")])
             await vtuber_daily_task()
         elif event.pure_text == "测试空间互动" and is_master:
             await bot.send(event, [Text("正在立即检查空间评论并回复...")])
