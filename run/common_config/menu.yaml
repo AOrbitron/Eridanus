@@ -50,7 +50,7 @@ help_menu: # 修改本文件或使用 WebUI 菜单编辑器保存后，发送 /r
       序号11:
         类型: 文字
         内容文本:
-          - "[title]系统运维[/title]\n  /git check         [des]检查远端 Git 更新（别名 检查更新）[/des]\n  /git status        [des]查看 Git 仓库与更新状态[/des]\n  /reload all        [des]热重载全部插件[/des]\n  /status            [des]查看运行状态（别名 /info、bot状态）[/des]\n  /gc                [des]手动触发内存垃圾回收[/des]\n  /remenu            [des]按 menu.yaml 重新生成菜单图片[/des]\n  [des]更新检查、垃圾回收与菜单调用支持函数调用[/des]"
+          - "[title]系统运维[/title]\n  /git check         [des]检查远端 Git 更新（别名 检查更新）[/des]\n  /git status        [des]查看 Git 仓库与更新状态[/des]\n  /reload all        [des]热重载全部插件（主人）[/des]\n  /status            [des]查看运行状态（别名 /info、bot状态）[/des]\n  /gc                [des]手动触发内存垃圾回收[/des]\n  /remenu            [des]按 menu.yaml 重新生成菜单图片[/des]\n  /rag status        [des]查看 RAG 命名空间与索引进度（主人）[/des]\n  /rag migrate       [des]跨模型迁移 RAG 记忆（清理 /rag clean）[/des]\n  [des]更新检查、垃圾回收与菜单调用支持函数调用[/des]"
     page2:
       序号1:
         类型: 文字
@@ -101,7 +101,7 @@ help_menu: # 修改本文件或使用 WebUI 菜单编辑器保存后，发送 /r
       序号5:
         类型: 文字
         内容文本:
-          - "[title]GPTImage2 / Qwen / Nano / Suno[/title]\n  /gpt {描述}       [des]GPTImage2 文生图（支持衣橱与自拍）[/des]\n  /生图 {描述}      [des]GPTImage2 别名指令[/des]\n  /图像编辑         [des]多轮修图，发图与要求后发 /end 生成[/des]\n  /制作表情包       [des]传角色图后发 /end 生成 3x3 贴纸[/des]\n  #qwen {中文描述}  [des]通义万相生图[/des]\n  #nano             [des]Nano-Banana 改图[/des]\n  #suno             [des]Suno 音乐创作[/des]\n  #ok               [des]提交 Nano / Suno 生成任务[/des]\n  #view             [des]查看 Nano 当前暂存队列[/des]\n  #clear            [des]清空 Nano 缓存（Suno 用 #clear suno）[/des]\n  [des]GPTImage2 与图像编辑支持函数调用[/des]"
+          - "[title]GPTImage2 / Qwen / Nano / Suno[/title]\n  /gpt {描述}       [des]GPTImage2 文生图（支持衣橱与自拍）[/des]\n  /生图 {描述}      [des]GPTImage2 别名指令[/des]\n  /图像编辑         [des]多轮修图，发图与要求后发 /end 生成[/des]\n  /制作表情包       [des]传角色图后发 /end 生成 3x3 贴纸或 GIF 动图[/des]\n  #qwen {中文描述}  [des]通义万相生图[/des]\n  #nano             [des]Nano-Banana 改图[/des]\n  #suno             [des]Suno 音乐创作[/des]\n  #ok               [des]提交 Nano / Suno 生成任务[/des]\n  #view             [des]查看 Nano 当前暂存队列[/des]\n  #clear            [des]清空 Nano 缓存（Suno 用 #clear suno）[/des]\n  [des]GPTImage2 与图像编辑支持函数调用[/des]"
       序号6:
         类型: 文字
         内容文本: '   '
