@@ -320,6 +320,68 @@ def main(bot: ExtendBot, config: YAMLManager):
         group_id = getattr(event, "group_id", None) if is_group else None
         has_target_at = has_at_target(event)
 
+        # 0. RAG 命名空间状态与跨模型迁移（仅主人可用）
+        lowered_cmd = text.lower()
+        if lowered_cmd in ("/rag status", "/rag migrate status", "/rag状态"):
+            if not is_master(event.user_id):
+                return True
+            if not engine.rag_memory.enable:
+                await bot.send(event, "RAG 当前未启用。")
+                return True
+            st = await asyncio.to_thread(engine.rag_memory.get_namespace_status)
+            other_lines = "\n".join(
+                f"  - {item['namespace'][:12]}: 共 {item['total']} 条（有效 {item['active']} 条）"
+                for item in st["other_namespaces"]
+            ) or "  （无其他历史命名空间）"
+            await bot.send(
+                event,
+                f"📊 RAG 命名空间状态\n"
+                f"当前模型: {st['provider']}/{st['model']}\n"
+                f"当前命名空间: {st['namespace'][:12]}\n"
+                f"已索引: {st['current_indexed']} 条 | 待索引: {st['current_pending']} 条 | 总计: {st['current_total']} 条\n"
+                f"其他历史命名空间（共 {len(st['other_namespaces'])} 个，有效 {st['other_active_total']} 条）:\n{other_lines}"
+            )
+            return True
+
+        if lowered_cmd in ("/rag migrate", "/rag migrate copy", "/rag migrate move", "/迁移rag", "/rag迁移"):
+            if not is_master(event.user_id):
+                return True
+            if not engine.rag_memory.enable:
+                await bot.send(event, "RAG 当前未启用。")
+                return True
+            mig_mode = "move" if lowered_cmd.endswith(" move") else "copy"
+            res = await asyncio.to_thread(engine.rag_memory.migrate_from_other_namespaces, mig_mode, False)
+            if res["migrated"] == 0 and res["source_namespaces"] == 0:
+                await bot.send(event, "未发现其他历史命名空间，无需迁移。")
+            elif res["migrated"] == 0:
+                await bot.send(
+                    event,
+                    f"检查了 {res['source_namespaces']} 个历史命名空间，全部 {res['skipped_duplicates']} 条有效记忆均已存在于当前命名空间（去重跳过），当前待索引 {res['pending']} 条。"
+                )
+            else:
+                mode_label = "原地迁移(move)" if mig_mode == "move" else "无损复制(copy，保留旧数据)"
+                await bot.send(
+                    event,
+                    f"✅ RAG 跨模型迁移已提交（{mode_label}）\n"
+                    f"来源命名空间: {res['source_namespaces']} 个\n"
+                    f"新增迁入: {res['migrated']} 条 | 去重跳过: {res['skipped_duplicates']} 条\n"
+                    f"当前待重建向量队列: {res['pending']} 条，后台正在自动使用当前模型重新向量化（可用 /rag status 查看进度）。"
+                )
+            return True
+
+        if lowered_cmd in ("/rag migrate clean", "/rag clean"):
+            if not is_master(event.user_id):
+                return True
+            if not engine.rag_memory.enable:
+                await bot.send(event, "RAG 当前未启用。")
+                return True
+            res = await asyncio.to_thread(engine.rag_memory.cleanup_other_namespaces, False)
+            if not res["ok"]:
+                await bot.send(event, f"⚠️ 已拦截清理：{res['reason']}")
+            else:
+                await bot.send(event, f"🧹 已清理其他历史命名空间的旧记忆共 {res['deleted']} 条，当前命名空间保留已索引 {res['current_indexed']} 条。")
+            return True
+
         # 1. RAG 清理：/clear rag / /clearrag / 清除RAG记忆（优先于 /clear 匹配）
         for command in ("/clear rag", "/clearrag", "清除RAG记忆"):
             if command_matches(text, command, has_target_at):

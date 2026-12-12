@@ -19,10 +19,10 @@ embedding:  # 记忆入库和查询使用的向量接口设置
   query_instruction: Given a conversation query, retrieve relevant past conversations and memories  # 仅查询向量添加的文本前缀；入库向量不添加
   cloudflare:  # provider 为 cloudflare 时使用的向量服务设置
     account_id: ''  # Cloudflare 账户 ID，用于请求地址和向量命名空间
-    model: '@cf/baai/bge-m3'
+    model: '@cf/qwen/qwen3-embedding-0.6b'   #@cf/qwen/qwen3-embedding-0.6b 或@cf/baai/bge-m3
     api_token: ''  # Cloudflare API Token；此值非空时优先使用
     timeout_seconds: 30
-    query_instruction: ''  # BGE-M3: no instruction needed; optional query prefix, Cloudflare only
+    query_instruction: 'Instruct: Given a conversation query, retrieve relevant past conversations and memories\nQuery'  # BGE-M3: no instruction needed; optional query prefix, Cloudflare only
 fact_extraction:  # 从归档对话提取事实的聊天模型设置；空项逐项继承 trigger_llm
   base_url: ''
   api_key: ''
@@ -41,6 +41,7 @@ index:  # 后台向量化索引设置
   batch_size: 16  # 每批最多处理的待向量化记忆条数，至少为 1
   retry_seconds: 60  # 向量化失败后的冷却秒数，最少为 5 秒
   max_pending: 10000
+  auto_migrate_namespace: true  # 切换向量模型/服务商后，当前命名空间为空时自动无损复制旧记忆并在后台重建向量
 logging:  # RAG 详细信息日志设置
   enable: true  # 是否输出 RAG 详细 INFO 日志；警告和启动日志仍会输出
 retention:

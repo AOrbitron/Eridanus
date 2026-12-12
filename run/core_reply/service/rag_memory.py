@@ -120,6 +120,25 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                 # 初始化或迁移表结构
                 self._init_db_schema()
 
+                # 切换向量模型/服务商后的自动命名空间平滑迁移（仅当前命名空间为空且存在旧数据时触发一次）
+                if self.cfg.get("index", {}).get("auto_migrate_namespace", True):
+                    try:
+                        status = self.get_namespace_status()
+                        if status["current_total"] == 0 and status["other_active_total"] > 0:
+                            mig = self.migrate_from_other_namespaces(mode="copy", dry_run=False, auto_start=False)
+                            if mig["migrated"] > 0:
+                                logger.info(
+                                    "[MaiReply RAG] 检测到向量模型/命名空间切换（发现 %d 个旧命名空间共 %d 条有效记忆），"
+                                    "已自动无损迁移 %d 条至当前命名空间 %s（去重跳过 %d 条），后台队列将自动重建向量。",
+                                    mig["source_namespaces"],
+                                    status["other_active_total"],
+                                    mig["migrated"],
+                                    self._namespace[:12],
+                                    mig["skipped_duplicates"],
+                                )
+                    except Exception as mig_exc:
+                        logger.warning("[MaiReply RAG] 自动命名空间迁移失败（不影响启动）: %s", mig_exc)
+
                 pending_count = self._db.execute(
                     "SELECT COUNT(*) FROM memories WHERE vector IS NULL AND namespace=?",
                     (self._namespace,)
@@ -213,6 +232,217 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
             self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope_ns ON memories (scope, namespace)")
             self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_ns_time ON memories (namespace, COALESCE(ended, created))")
             self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_target ON memories (target_id, fact_type)")
+
+    def get_namespace_status(self) -> Dict[str, Any]:
+        """统计当前命名空间与库中其他历史命名空间的记忆与索引状态"""
+        model_name = (
+            self._cloudflare_cfg if self._provider == "cloudflare" else self._embedding_cfg
+        ).get("model", "默认")
+        if self._db is None:
+            return {
+                "provider": self._provider,
+                "model": model_name,
+                "namespace": self._namespace,
+                "current_total": 0,
+                "current_indexed": 0,
+                "current_pending": 0,
+                "other_namespaces": [],
+                "other_total": 0,
+                "other_active_total": 0,
+            }
+
+        def _query(db):
+            cur_total = db.execute(
+                "SELECT COUNT(*) FROM memories WHERE namespace=?",
+                (self._namespace,),
+            ).fetchone()[0]
+            cur_indexed = db.execute(
+                "SELECT COUNT(*) FROM memories WHERE namespace=? AND vector IS NOT NULL",
+                (self._namespace,),
+            ).fetchone()[0]
+            cur_pending = db.execute(
+                "SELECT COUNT(*) FROM memories WHERE namespace=? AND vector IS NULL",
+                (self._namespace,),
+            ).fetchone()[0]
+            other_rows = db.execute(
+                """
+                SELECT namespace,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN fact_type != 'fact' OR ended IS NULL THEN 1 ELSE 0 END) AS active_cnt
+                FROM memories
+                WHERE namespace != ?
+                GROUP BY namespace
+                ORDER BY total DESC
+                """,
+                (self._namespace,),
+            ).fetchall()
+            others = [
+                {"namespace": r[0], "total": int(r[1] or 0), "active": int(r[2] or 0)}
+                for r in other_rows
+            ]
+            return {
+                "provider": self._provider,
+                "model": model_name,
+                "namespace": self._namespace,
+                "current_total": int(cur_total or 0),
+                "current_indexed": int(cur_indexed or 0),
+                "current_pending": int(cur_pending or 0),
+                "other_namespaces": others,
+                "other_total": sum(x["total"] for x in others),
+                "other_active_total": sum(x["active"] for x in others),
+            }
+
+        return self._run_db(_query)
+
+    def migrate_from_other_namespaces(
+        self,
+        mode: str = "copy",
+        dry_run: bool = False,
+        auto_start: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        通用向量模型命名空间迁移：将库中所有其他命名空间的有效记忆（episode 与未失效 fact）
+        按 (scope, fact_type, target_id, text) 去重后迁入当前命名空间并置 vector=NULL，
+        交由后台 _index_worker 用新模型自动重建向量。
+        支持任意切换路径（如 openai -> cloudflare/bge-m3 -> cloudflare/qwen3 -> openai）。
+        mode="copy"（默认）：无损复制，保留旧命名空间以便随时回滚。
+        mode="move"：原地迁移并清理其他命名空间的重复副本。
+        """
+        mode = (mode or "copy").strip().lower()
+        if mode not in ("copy", "move"):
+            raise ValueError(f"Unsupported migrate mode: {mode}")
+        if self._db is None:
+            return {
+                "migrated": 0,
+                "skipped_duplicates": 0,
+                "source_namespaces": 0,
+                "pending": 0,
+                "mode": mode,
+                "dry_run": dry_run,
+            }
+
+        def _migrate(db):
+            # 1. 收集当前命名空间已有有效记录的逻辑去重键
+            existing_keys = set()
+            for row in db.execute(
+                """
+                SELECT scope, COALESCE(fact_type, 'episode'), COALESCE(target_id, ''), text
+                FROM memories
+                WHERE namespace=? AND (fact_type != 'fact' OR ended IS NULL)
+                """,
+                (self._namespace,),
+            ).fetchall():
+                existing_keys.add((row[0], row[1], row[2], row[3]))
+
+            # 2. 按最新时间优先读取所有其他命名空间的有效记忆，跨多跳命名空间自动去重
+            rows = db.execute(
+                """
+                SELECT id, scope, text, created, ended, user_id, message_id,
+                       COALESCE(fact_type, 'episode'), COALESCE(category, 'conversation'),
+                       target_id, target_name, updated_at, participants, namespace
+                FROM memories
+                WHERE namespace != ? AND (fact_type != 'fact' OR ended IS NULL)
+                ORDER BY COALESCE(updated_at, ended, created) DESC, id DESC
+                """,
+                (self._namespace,),
+            ).fetchall()
+
+            source_ns = set()
+            to_migrate = []
+            redundant_ids = []
+            seen_keys = set(existing_keys)
+            skipped = 0
+
+            for r in rows:
+                source_ns.add(r[13])
+                key = (r[1], r[7], r[9] or "", r[2])
+                if key in seen_keys:
+                    skipped += 1
+                    redundant_ids.append(r[0])
+                    continue
+                seen_keys.add(key)
+                to_migrate.append(r)
+
+            if not dry_run and to_migrate:
+                if mode == "copy":
+                    db.executemany(
+                        """
+                        INSERT INTO memories (
+                            scope, text, vector, created, ended, user_id, message_id,
+                            namespace, fact_type, category, target_id, target_name,
+                            updated_at, participants
+                        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        [
+                            (
+                                r[1], r[2], r[3], r[4], r[5], r[6],
+                                self._namespace, r[7], r[8], r[9], r[10], r[11], r[12],
+                            )
+                            for r in to_migrate
+                        ],
+                    )
+                else:  # move
+                    db.executemany(
+                        "UPDATE memories SET namespace=?, vector=NULL WHERE id=?",
+                        [(self._namespace, r[0]) for r in to_migrate],
+                    )
+                    if redundant_ids:
+                        db.executemany(
+                            "DELETE FROM memories WHERE id=?",
+                            [(rid,) for rid in redundant_ids],
+                        )
+            elif not dry_run and mode == "move" and redundant_ids:
+                db.executemany(
+                    "DELETE FROM memories WHERE id=?",
+                    [(rid,) for rid in redundant_ids],
+                )
+
+            pending = db.execute(
+                "SELECT COUNT(*) FROM memories WHERE namespace=? AND vector IS NULL",
+                (self._namespace,),
+            ).fetchone()[0]
+            return {
+                "migrated": len(to_migrate),
+                "skipped_duplicates": skipped,
+                "source_namespaces": len(source_ns),
+                "pending": int(pending or 0),
+                "mode": mode,
+                "dry_run": dry_run,
+            }
+
+        result = self._run_db(_migrate)
+        if auto_start and not dry_run and result["migrated"] > 0 and self.enable:
+            self.start()
+        return result
+
+    def cleanup_other_namespaces(self, force: bool = False) -> Dict[str, Any]:
+        """清理其他历史命名空间的旧记录（默认要求当前命名空间已索引且无待索引队列）"""
+        if self._db is None:
+            return {"ok": False, "reason": "RAG 数据库未初始化", "deleted": 0}
+        status = self.get_namespace_status()
+        if not force:
+            if status["current_pending"] > 0:
+                return {
+                    "ok": False,
+                    "reason": f"当前命名空间仍有 {status['current_pending']} 条待向量化，请等索引完成后再清理（或使用强制清理）",
+                    "deleted": 0,
+                }
+            if status["current_indexed"] == 0 and status["other_active_total"] > 0:
+                return {
+                    "ok": False,
+                    "reason": "当前命名空间尚未建立任何向量索引，为防止误删已拦截；请先执行 /rag migrate",
+                    "deleted": 0,
+                }
+
+        def _delete(db):
+            cur = db.execute(
+                "DELETE FROM memories WHERE namespace != ?",
+                (self._namespace,),
+            )
+            return int(cur.rowcount or 0)
+
+        deleted = self._run_db(_delete)
+        return {"ok": True, "deleted": deleted, "current_indexed": status["current_indexed"]}
 
     def _log(self, msg: str, *args):
         if self._log_enabled:
