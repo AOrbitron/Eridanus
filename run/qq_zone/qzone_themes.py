@@ -16818,11 +16818,11 @@ OUTFIT_STYLE_SEEDS = [
 
     {"template": "{p} silk slip camisole nightdress, {s} sheer lightweight robe", "category": "sleepwear"},
 
-    {"template": "{p} oversized drawstring hoodie, {s} loose sweatpants, cozy indoor vibes", "category": "loungewear"},
+    {"template": "{p} oversized drawstring hoodie dress, {s} fluffy knee-high socks, cozy indoor vibes", "category": "loungewear"},
 
-    {"template": "{p} soft cotton pajama top, matching {s} cotton pajama pants", "category": "sleepwear"},
+    {"template": "{p} soft cotton babydoll nightdress with {s} ribbon trim and lace hem", "category": "sleepwear"},
 
-    {"template": "{p} waffle-knit long sleeve henley top, {s} lounge pants", "category": "loungewear"},
+    {"template": "{p} waffle-knit oversized cardigan over {s} ruffled camisole dress, cozy loungewear", "category": "loungewear"},
 
 
 
@@ -16830,19 +16830,19 @@ OUTFIT_STYLE_SEEDS = [
 
     {"template": "{p} oversized drop-shoulder hoodie, {s} pleated tennis skirt, white sneakers", "category": "casual"},
 
-    {"template": "{p} washed denim jacket, {s} basic crewneck tee, black relaxed trousers", "category": "casual"},
+    {"template": "{p} cropped denim jacket over {s} tiered ruffled floral mini dress, cute casual", "category": "casual"},
 
-    {"template": "{p} striped long-sleeve tee, {s} baggy denim dungarees overalls", "category": "casual"},
+    {"template": "{p} puff-sleeve blouse, {s} high-waisted suspender pleated mini skirt with ribbon bow", "category": "casual"},
 
-    {"template": "{p} utility zip-up windbreaker jacket, {s} loose cargo pants with side pockets", "category": "streetwear"},
+    {"template": "{p} cropped ribbon-trimmed windbreaker jacket, {s} layered ruffled mini skirt, cute streetwear", "category": "streetwear"},
 
     {"template": "{p} vintage varsity bomber jacket, {s} plain tee, denim mini skirt", "category": "casual"},
 
     {"template": "{p} zip-up track jacket, {s} pleated sports skirt, retro high-top sneakers", "category": "sporty"},
 
-    {"template": "{p} cropped boxy t-shirt, {s} high-waisted wide-leg cargo jeans", "category": "streetwear"},
+    {"template": "{p} fitted ribbon-tie cropped top, {s} tiered cake-ruffle mini skirt, knee-high socks", "category": "streetwear"},
 
-    {"template": "{p} relaxed flannel plaid button-down shirt, {s} white undershirt, denim shorts", "category": "casual"},
+    {"template": "{p} relaxed flannel plaid button-down shirt, {s} white undershirt, pleated mini skirt", "category": "casual"},
 
 
 
@@ -16850,11 +16850,11 @@ OUTFIT_STYLE_SEEDS = [
 
     {"template": "{p} cable-knit v-neck sweater over {s} crisp collared shirt, pleated skirt", "category": "preppy"},
 
-    {"template": "{p} tailored blazer, {s} fitted turtleneck knit top, high-waisted tailored trousers", "category": "preppy"},
+    {"template": "{p} tailored preppy blazer, {s} fitted turtleneck knit top, plaid pleated mini skirt", "category": "preppy"},
 
     {"template": "{p} vintage knitted sweater vest over {s} puff-sleeve blouse, a-line skirt", "category": "preppy"},
 
-    {"template": "{p} classic double-breasted trench coat, {s} crewneck knit, cropped straight trousers", "category": "preppy"},
+    {"template": "{p} classic double-breasted trench coat, {s} ruffled blouse, plaid pleated mini skirt", "category": "preppy"},
 
     {"template": "{p} sailor collar knit cardigan, {s} navy pleated skirt, knee-high socks", "category": "preppy"},
 
@@ -16971,3 +16971,35 @@ OUTFIT_OUTDOOR_HEADWEAR_DETAILS = [
 # 综合通用配件池
 
 OUTFIT_MUTATION_DETAILS = OUTFIT_GENERAL_DETAILS + OUTFIT_INDOOR_DETAILS
+
+
+def _load_extra_themes() -> None:
+    """加载扩展主题库 qzone_themes_extra.json，将早安/日常/晚安/卧室四大主题池扩充至 3000 条。"""
+    import json
+    from pathlib import Path
+
+    extra_path = Path(__file__).resolve().with_name("qzone_themes_extra.json")
+    if not extra_path.is_file():
+        return
+    try:
+        data = json.loads(extra_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    mapping = (
+        ("morning", MORNING_THEME_POOL),
+        ("daily", DAILY_VTUBER_THEMES),
+        ("night", NIGHT_THEME_POOL),
+        ("bedroom", NIGHT_BEDROOM_THEMES),
+    )
+    for key, target_pool in mapping:
+        items = data.get(key)
+        if not isinstance(items, list):
+            continue
+        existing_ids = {t.get("id") for t in target_pool if isinstance(t, dict)}
+        for item in items:
+            if isinstance(item, dict) and item.get("id") and item["id"] not in existing_ids:
+                target_pool.append(item)
+                existing_ids.add(item["id"])
+
+
+_load_extra_themes()

@@ -45,9 +45,7 @@ trigger_llm:   #各种低级任务，留空默认回退上面配置的主回复�
   whitelist_enabled: true  # 是否启用白名单模式，启用后只有在白名单中的群聊才会触发ai回复
   whitelist:
     - 1050663831
-  ignore_prefixes:  # 以这些字符串开头的消息将跳过 trigger_llm 判断，不触发AI回复流程
-    - "/"
-    - "#"
+  # 纯指令过滤名单已拆分至独立配置文件: run/core_reply/trigger_filter.yaml（支持热重载）
   reply_max_chars: 1500 #插嘴最多回复字数
   reply_max_segments: 4 #插嘴最多回几句
 

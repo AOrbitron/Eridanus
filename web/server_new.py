@@ -199,6 +199,7 @@ priority_keys = [
     "tts_v2.config",
     "core_reply 新版ai对话.rag",
     "core_reply 新版ai对话.proactive",
+    "core_reply 新版ai对话.trigger_filter",
     "ai绘画.config",
     "qq空间.config",
     "live2d",

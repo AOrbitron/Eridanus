@@ -1,295 +1,255 @@
-help_menu: #如果打开菜单编辑器发现内容为空，请先运行一遍/remenu！！！
+help_menu: # 修改本文件或使用 WebUI 菜单编辑器保存后，发送 /remenu 即可重新生成菜单图片
   send_as_node: true
-  send_text: "项目文档：https://eridanus.netlify.app/\n项目地址：https://github.com/AOrbitron/Eridanus"      #跟随菜单附带的文字
-
+  send_text: "项目文档：https://eridanus.netlify.app/\n项目地址：https://github.com/AOrbitron/Eridanus"
+  菜单版本号: '1.0.0'
+  is_convert: false
   content:
-    page1: #https://q1.qlogo.cn/g?b=qq&nk=3552663628&s=640这里面可以换成你自己botqq
-      - { 'type': 'basic_set', 'img_width': 1000,'img_name_save': 'help_menu_page1.png','img_height': 1500,'max_num_of_columns': 3 ,'font_common_size': 34,'font_des_size': 25, 'font_title_size': 46,'spacing': 3,'padding_up': 30}
-      - { 'type': 'avatar', 'img': ["https://q1.qlogo.cn/g?b=qq&nk=3552663628&s=640"],'content': ["[name]Eridanus[/name]\n[des]很高兴认识你～[/des]"],'padding_up_font': 5,'upshift_extra':20 }
-      - '你好，我是一个基于 [title]Eridanus[/title] 的qq机器人，请多关照!\n请修改run/common_config/menu.yaml文件来自定义菜单内容哦！,修改后使用/remenu命令即可重新生成菜单'
-      #- {'type': 'text','content': ['  现在（敲黑板）！枫与岚也有属于自己的人物形象啦，大家请看！'],'layer':2}
-      #- { 'type': 'img', 'subtype': 'common_with_des','layer':2, 'img': ['https://gal.manshuo.ink/usr/uploads/2025/07/977611811.png','https://gal.manshuo.ink/usr/uploads/2025/07/2873643637.png','https://gal.manshuo.ink/usr/uploads/2025/07/4007464159.png'],'content': ["感谢’邪恶饼干‘的绘制","感谢’欢乐阳光‘的绘制","感谢’枫糖松饼’的绘制‘"] }
-      #- {'type': 'text','content': ['好耶，这下枫与岚也是变得越来越可爱了呢（嗯！\n那么接下来，就让我们介绍枫与岚的奇妙能力吧！'],'layer':2}
-      - { 'type': 'img', 'subtype': 'common_with_des_right','img': [ "https://q1.qlogo.cn/g?b=qq&nk=1270858640&s=640" ],'label': [ 'B站' ],'content': [ ' \n绘图框架作者\n                 ---漫朔\n \n[des]关注漫朔谢谢喵喵[/des]' ] }
-      - '   '
-      - {'type': 'text','content': ['[title]AI对话[/title]
-      \n  @触发/前缀触发/智能判断
-      \n  /clear
-      \n  /clear@某人   [des]管理员神权(bushi[/des]
-      \n  /clearall
-      \n  /clear group  [des]清除指定群聊的聊天记录[/des]
-      \n  /群总结  [des]发送当前群内消息总结，可通过/clear group清空[/des]
-      \n  /群总结 刷新  [des]调用ai立刻对群消息进行总结(llm相关配置中有多少条消息总结一次的配置)[/des]
-      \n  /查人设    [des]返回所有可用人设[/des]
-      \n  /切人设 {角色文件名} [des]/切人设 派蒙.txt[/des]
-      \n  /全切人设 {角色文件名}  [des]/全切人设 派蒙.txt  管理员命令[/des]
-      \n  可通过llm函数调用的方式使用bot的绝大多数功能，需bot管理员自行配置支持函数调用的模型。'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]语音合成[/title]
-      \n  /xx说xxxx [des]/派蒙说该死的旅行者[/des]
-      \n  可用角色  [des]列出所有可用的角色[/des]
-      \n  [des]语音合成自动同ai对话功能联动，请自行选择默认模型[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]用户和群管理[/title]
-      \n  我的信息  [des]check your personal information[/des]
-      \n  签到
-      \n  修改城市{城市名}  [des]修改城市南阳[/des]
-      \n  授权#{qq号}#{权限级别}  [des]授权#2319804644#10[/des]
-      \n  notice          [des]向所有群发送公告[/des]
-      \n  /quit < 10      [des]退出所有人数小于10的群[/des]
-      \n  /quit > 10      [des]退出所有人数大于10的群[/des]
-      \n  退群{群号}      [des]退群674822468[/des]
-      \n  [des]功能支持函数调用[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]黑名单与白名单[/title]
-      \n  [des]bot有黑名单模式和白名单模式，请管理员自行选择[/des]
-      \n  /bl add qq号       [des]把用户加进黑名单[/des]
-      \n  /bl remove qq号
-      \n  /wl add qq号      [des]把用户加进白名单[/des]
-      \n  /wl remove qq号
-      \n  /blgroup add 群号   [des]把群加进黑名单[/des]
-      \n  /blgroup remove 群号
-      \n  /wlgroup add 群号   [des]把群加进白名单[/des]
-      \n  /wlgroup remove 群号
-      \n  [des]功能支持函数调用[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]链接解析[/title]
-      \n  多平台链接解析，bilibili/小红书/抖音/微博/youtube(需参照文档登录)等平台解析，可下载视频，自动检测链接并触发。
-      \n  [des]功能支持函数调用，可通过ai对话触发[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]b站动态订阅[/title]
-      \n  /bili add {uid}  [des]不用带{}[/des]  
-      \n  /bili remove {uid}  [des]不用带{}[/des]
-      \n  今日热门
-      \n  [des]功能支持函数调用，可通过ai对话触发[/des]'],'layer':2}
-      - '   '
+    page1:
+      序号1:
+        类型: 头像
+        图片链接:
+          - https://q1.qlogo.cn/g?b=qq&nk=3552663628&s=640
+        内容文本:
+          - "[name]Eridanus[/name]\n[des]很高兴认识你～[/des]"
+      序号2:
+        类型: 文字
+        内容文本: "你好，我是基于 [title]Eridanus[/title] 的QQ机器人，请多关照!\n修改 run/common_config/menu.yaml 或 WebUI 菜单编辑器后，发送 /remenu 即可重新生成菜单。"
+      序号3:
+        类型: 图片右侧带文字
+        图片链接:
+          - https://q1.qlogo.cn/g?b=qq&nk=1270858640&s=640
+        内容文本:
+          - " \n绘图框架作者\n                 ---漫朔\n \n[des]关注漫朔谢谢喵喵[/des]"
+      序号4:
+        类型: 文字
+        内容文本: '   '
+      序号5:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]CLI 终端[/title]\n  /codex {需求}      [des]调用 Codex CLI 多轮图文编程[/des]\n  /claude {需求}     [des]调用 Claude CLI 执行任务[/des]\n  /codex new         [des]重置会话上下文（同 reset）[/des]\n  /codex stop        [des]强行中止当前后台任务[/des]\n  /codex status      [des]查看运行状态（/codex help 看帮助）[/des]\n  [des]支持函数调用与引用图片，超长输出自动合并转发[/des]"
+      序号6:
+        类型: 文字
+        内容文本:
+          - "[title]AI对话[/title]\n  @触发 / 前缀触发 / 智能插话\n  /clear             [des]清除当前会话（支持 @某人/QQ）[/des]\n  /clearall          [des]清除全部会话记录（主人）[/des]\n  /init              [des]重置当前用户跨群会话[/des]\n  /initall           [des]初始化全部会话记录（主人）[/des]\n  /clear rag         [des]清空本群/私聊/指定用户 RAG 记忆[/des]\n  /clear slots       [des]清空个人槽位（可跟 global 或 group）[/des]\n  /clear impression  [des]清空个人主观印象（可跟 group）[/des]\n  /showmemory        [des]查看个人记忆槽位[/des]\n  /showglobalmemory  [des]查看 Bot 全局记忆槽位[/des]\n  /showgroupmemory   [des]查看群生态记忆槽位[/des]\n  [des]绝大多数功能支持 LLM 函数调用，直接 @bot 即可触发[/des]"
+      序号7:
+        类型: 文字
+        内容文本: '   '
+      序号8:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]Live2D[/title]\n  /live2d on         [des]开启 Live2D 桌宠[/des]\n  /live2d off        [des]关闭 Live2D 桌宠[/des]\n  /live2d status     [des]查看当前桌宠与模型状态[/des]\n  /live2d 模型 {名}  [des]切换指定桌宠模型[/des]\n  /live2d 导入 {路径} [des]导入 .wpk / .lpk 模型包[/des]"
+      序号9:
+        类型: 文字
+        内容文本:
+          - "[title]语音合成[/title]\n  /{角色名}说{文本}     [des]如 /natuki说你好[/des]\n  /{角色} {情绪} 说 {文本} [des]带情感指令语音合成[/des]\n  /breeze {文本}        [des]Breeze-TTS 表现力语音合成[/des]\n  /breeze标签           [des]查看表现力音频标签面板[/des]\n  可用角色              [des]列出所有可用音色（别名 语音角色）[/des]\n  /克隆语音 {名} {台词} [des]引用语音 1 小时临时克隆专属声线[/des]\n  /克隆列表             [des]查看已克隆的临时音色[/des]\n  [des]支持函数调用，自动与 AI 对话语音回复联动[/des]"
+      序号10:
+        类型: 文字
+        内容文本: '   '
+      序号11:
+        类型: 文字
+        内容文本:
+          - "[title]系统运维[/title]\n  /git check         [des]检查远端 Git 更新（别名 检查更新）[/des]\n  /git status        [des]查看 Git 仓库与更新状态[/des]\n  /reload all        [des]热重载全部插件[/des]\n  /status            [des]查看运行状态（别名 /info、bot状态）[/des]\n  /gc                [des]手动触发内存垃圾回收[/des]\n  /remenu            [des]按 menu.yaml 重新生成菜单图片[/des]\n  [des]更新检查、垃圾回收与菜单调用支持函数调用[/des]"
     page2:
-      - { 'type': 'basic_set', 'img_width': 1000,'img_name_save': 'help_menu_page2.png','img_height': 1500,'max_num_of_columns': 3 ,'font_common_size': 34,'font_des_size': 25, 'font_title_size': 46,'spacing': 3,'padding_up': 30}
-      #- { 'type': 'img', 'subtype': 'common_with_des','layer':2, 'img': ['data/pictures/doc/e915959c1be7cec95c106aae81d9ef0e_720.png','https://gal.manshuo.ink/usr/uploads/2025/07/2873643637.png','https://gal.manshuo.ink/usr/uploads/2025/07/4007464159.png'],'content': ["感谢’邪恶饼干‘的绘制","感谢’欢乐阳光‘的绘制","感谢’枫糖松饼’的绘制‘"] }
-      - {'type': 'text','content': ['[title]ai绘画[/title]
-      \n  [des]矛与盾[/des]
-      \n  画 xxxxx       [des]画 an anime girl。 你可以在prompt中任意位置添加“方”/“横”/“竖”等参数来调整画布。[/des]
-      \n  n4 xxxx
-      \n  n3 xxx         [des]novel ai绘画[/des]
-      \n  tag xxxx       [des]随后发送图片，反推出标签。[/des]
-      \n  dan {你要查的tag，可以是各种语言} [des]查询danbooru标签[/des]
-      \n  重绘 xxxxx      [des]随后发送图片[/des]
-      \n  n3re xxxxxx/n4re xxxxxx    [des]novel ai重绘[/des]
-      \n  局部重绘 xxxxx   [des]局部重绘[/des]
-      \n  imginfo        [des]查看图片信息[/des]
-      \n  setsd xxxx   [des]设置sd参数(比如setsd --w 1024 --h 1600就会把宽设为1024，高设为1600)（注意空格和"--"）[/des]
-      \n  setre xxxx   [des]设置重绘参数:--w(宽，值要求为整数) --h(高，值要求为整数) --d(重绘幅度，0到1之间的小数) --p(正向提示词) --n(负面提示词)[/des]
-      \n  setsd 0或setre 0可以回到默认设置
-      \n  /clearre      [des]中断重绘[/des]
-      \n  interrupt     [des]中断当前任务[/des]
-      \n  /skip         [des]把当前任务的结果直接发出来[/des]
-      \n  lora/ckpt/scheduler/sampler  [des]查看模型信息，单独发送命令[/des]
-      \n  ckpt2 {modelname}  [des]切换模型[/des]
-      \n  [des]功能支持函数调用。其他功能，如r18审核等，请自行查阅文档[/des]
-      \n  文档中有如何长期免费云部署sd服务端的教程，如有需要请自行查阅。'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]ai图片检测[/title]
-      \n  ai图检测  [des]然后发送图片[/des]
-      \n  ai图检测[图片] [des]在发送时带上图片[/des]
-      \n  [des]功能支持函数调用，可在对话中要求bot检查聊天记录中的图片[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]zlibrary[/title]
-      \n  搜书{书名/作者名}    [des]搜书唐士其[/des]
-      \n  下载书{book_id} {hash}     [des]上一步查询会返回书籍id和hash。比如下载书11964391 06f948[/des]
-      \n  [des]功能支持函数调用，可通过ai对话触发[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]asmr.100[/title]
-      \n  随机奥术
-      \n  随机asmr
-      \n  最新asmr
-      \n  热门asmr
-      \n  下载指定asmr [des]@bot 帮我下载https://asmr.one/work/RJ01275524[/des]
-      \n  [des]功能支持函数调用，可通过ai对话触发[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]JMComic[/title]
-      \n  验车350234
-      \n  JM下载350234
-      \n  随机本子
-      \n  jm搜{关键字}
-      \n  [des]功能支持函数调用，可通过ai对话触发[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]iwara[/title]
-      \n  iwara搜{关键字}   #比如 iwara搜菲比
-      \n  iwara下载{视频id}  #比如 iwara下载ciGDn8TIwYvfgR
-      \n  iwara最新
-      \n  iwara热门
-      \n  iwara趋势
-      \n  [des]功能支持函数调用，可通过ai对话触发。bot管理员可选以压缩包(是否加密)的形式输出，降低被封几率。[/des]'],'layer':2}
-      - '   '
-      #- {'type': 'text','content': ['· 多平台链接解析\n（BiliBili、抖音、小红书、微博、推特等）\n· BiliBili动态实时推送\n· PetPet绘图（咕咕咕）\n· 奶龙/doro检测\n· arcaea online\n（暂不维护（强制要求拥有arcaea online）\n· 黑/白名单、权限系统\n(目前有身份：管理员、信任者、贡献者、用户)\n（授权指令：授权 + 身份）\n· 敬请期待（欢迎催更，咕咕咕！'],'layer':2}
-      #- {'type': 'text','content': ['[title]限制级の功能菜单[/title]\n[des]注意：本功能模块均为限制级，请群友谨慎使用，部分功能未获得对应授权不予开放，请进入bot群（674822468）请求 MASTER 授权[/des]'],'layer':2}
-      #- {'type': 'text','content': ['随机asmr（R18）\n· JMComic 系列（验车 + id、JM下载 + id、随机本子等）\n· iwara热门（包括搜索特定视频与下载功能）'],'layer':2}
-      #- '   '
-      #- {'type': 'text','content': ['[title]小功能の菜单[/title]\n· 今日老婆/群主/群友/塔罗/老公/萝莉等\n· 🦌（这是一种生活、一种签到方式）\n· /透/娶群友系列\n· 点歌功能 （点歌 周杰伦 屋顶）\n· z_lib搜书/下载\n· 搜图 + 图片\n· 内置ai绘图（暂不开放）'],'layer':2}
+      序号1:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]用户和群管理[/title]\n  我的信息              [des]查看个人资产与权限等级[/des]\n  签到                  [des]每日签到领金币[/des]\n  修改城市{城市名}      [des]如 修改城市北京，联动天气与时区[/des]\n  授权#{QQ}#{级别}      [des]调整指定用户权限等级[/des]\n  授权群#{群号}#{级别}  [des]调整指定群聊权限等级[/des]\n  设精                  [des]引用消息设为群精华[/des]\n  取消精华              [des]引用消息取消群精华[/des]\n  撤回                  [des]引用消息撤回（英文别名 recall）[/des]\n  加群审核设置 {规则}   [des]配置本群 AI 入群审核规则[/des]\n  加群审核设置 清除     [des]关闭本群 AI 入群审核[/des]\n  赞我                  [des]给 QQ 名片点赞[/des]\n  我要头衔{词}          [des]设置本群专属头衔[/des]\n  禁言我                [des]随机禁言自己[/des]\n  戳我                  [des]让 Bot 戳一戳你（另有 罐头笑声）[/des]"
+      序号2:
+        类型: 文字
+        内容文本:
+          - "[title]主人群管[/title]\n  notice                [des]向所有群发送公告[/des]\n  退群{群号}            [des]退出指定群聊[/des]\n  /quit < 10            [des]退出所有人数小于 10 的群[/des]\n  /quit > 10            [des]退出所有人数大于 10 的群[/des]\n  改群名{新名称}        [des]修改当前群名称[/des]\n  换头像                [des]引用图片更换 Bot 头像[/des]\n  给我管理              [des]设置主人为群管理（取消用 取消管理）[/des]\n  [des]支持函数调用，可直接 @bot 执行群禁言[/des]"
+      序号3:
+        类型: 文字
+        内容文本: '   '
+      序号4:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]黑白名单[/title]\n  /bl add {QQ}          [des]将用户加入黑名单[/des]\n  /bl remove {QQ}       [des]将用户移出黑名单[/des]\n  /wl add {QQ}          [des]将用户加入白名单[/des]\n  /wl remove {QQ}       [des]将用户移出白名单[/des]\n  /blgroup add {群号}   [des]将群聊加入黑名单[/des]\n  /blgroup remove {群号} [des]将群聊移出黑名单[/des]\n  /wlgroup add {群号}   [des]将群聊加入白名单[/des]\n  /wlgroup remove {群号} [des]将群聊移出白名单[/des]\n  [des]支持函数调用，可通过 @bot 对话管理[/des]"
+      序号5:
+        类型: 文字
+        内容文本:
+          - "[title]表情包检测[/title]\n  /开启奶龙审核 {群号}      [des]开启群内奶龙表情包拦截[/des]\n  /关闭奶龙审核 {群号}      [des]关闭奶龙审核[/des]\n  /开启doro审核 {群号}      [des]开启群内 doro 表情包拦截[/des]\n  /关闭doro审核 {群号}      [des]关闭 doro 审核[/des]\n  /开启男娘审核 {群号}      [des]开启男娘表情包检测[/des]\n  /关闭男娘审核 {群号}      [des]关闭男娘审核[/des]\n  /开启deepseek审核 {群号}  [des]开启 DeepSeek 表情包检测[/des]\n  /关闭deepseek审核 {群号}  [des]关闭 DeepSeek 审核[/des]\n  [des]支持函数调用，如 @bot 开启{群号}的奶龙审核[/des]"
+      序号6:
+        类型: 文字
+        内容文本: '   '
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]定时任务[/title]\n  @bot 提醒我...        [des]自然语言创建/查询/取消定时任务[/des]\n  [des]结合个人绑定城市自动换算时区，支持单次与周期循环[/des]\n  /cron add {任务名}    [des]开启群定时推送（all 开启全部）[/des]\n  /cron remove {任务名} [des]关闭群定时推送（all 关闭全部）[/des]\n  [des]预设任务：每日天文、bing每日图像、单向历、bangumi、nightASMR、摸鱼人日历、新闻、免费游戏喜加一、epic喜加一、早安、午安、晚安、忍术大学习、每日壁画王、jm每日推送[/des]"
     page3:
-      - { 'type': 'basic_set', 'img_width': 1000,'img_name_save': 'help_menu_page3.png','img_height': 1500,'max_num_of_columns': 3 ,'font_common_size': 34,'font_des_size': 25, 'font_title_size': 46,'spacing': 3,'padding_up': 30}
-      #- { 'type': 'img', 'subtype': 'common_with_des','layer':2, 'img': ['data/pictures/doc/e915959c1be7cec95c106aae81d9ef0e_720.png','https://gal.manshuo.ink/usr/uploads/2025/07/2873643637.png','https://gal.manshuo.ink/usr/uploads/2025/07/4007464159.png'],'content': ["感谢’邪恶饼干‘的绘制","感谢’欢乐阳光‘的绘制","感谢’枫糖松饼’的绘制‘"] }
-      - {'type': 'text','content': ['[title]bangumi查询[/title]
-      \n  [des]四斋这一块[/des]
-      \n  新番排行/新番top/本月新番/番剧排行/动画排行 [des]可根据指定年月查询，如：2024年3月番剧排行[/des]
-      \n  /bangumi查询{目标}    [des]用的时候不用带{}[/des]
-      \n  /查询动画{目标}
-      \n  /查询书籍{目标}
-      \n  /查询游戏{目标}
-      \n  /查询音乐{目标}
-      \n  /查询三次元{目标}
-      \n  [des]功能支持函数调用。@bot 搜游戏无限暖暖。@bot 查一查漫画再见绘梨 [/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]steam查询[/title]
-      \n  steam查询 星际拓荒
-      \n  [des]其他功能后续完善[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]雀魂助手[/title]
-      \n  雀魂注册 用户名 [des]雀魂注册 445[/des]
-      \n  雀魂个人信息
-      \n  雀魂记录
-      \n  雀魂信息
-      \n  雀魂四麻查询
-      \n  雀魂三麻查询
-      \n  雀魂四麻记录
-      \n  雀魂三麻记录
-      \n  [des]其他功能后续完善[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]碧蓝档案助手[/title]
-      \n  /arona
-      \n  /攻略    [des]列出所有可查询目标[/des]
-      \n  /攻略 目标名
-      \n  /订阅日服
-      \n  /订阅国际服
-      \n  /订阅国服'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]角色检测[/title]
-      \n 奶龙、doro、男娘表情包检测。bot管理员需要使用更新脚本 额外安装所需环境
-      \n  /开启奶龙审核 群号
-      \n  /关闭奶龙审核 群号
-      \n  /开启doro审核 群号
-      \n  /关闭doro审核 群号
-      \n  功能支持函数调用。@bot 开启{群号}的奶龙审核'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]基础群管[/title]
-      \n 基于原版qq的群管，能做的东西很多，但主要是懒得做。
-      \n  设精
-      \n  加群/退群自动提醒
-      \n  [des]功能后续完善 [/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]定时任务[/title]
-      \n  向指定群/用户定时发送消息。如每天早上播报天气等。
-      \n  可用任务名 每日天文, bing每日图像, 单向历, bangumi, nightASMR, 摸鱼人日历, 新闻, 免费游戏喜加一, 早安, 晚安, 午安, 忍术大学习, 每日壁画王
-      \n  /cron add 任务名
-      \n  /cron remove 任务名
-      \n  [des]时间等相关配置，请参考配置文件。 [/des]'],'layer':2}
-      - '   '
+      序号1:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]AI绘画[/title]\n  画 {描述}         [des]词中加 方/横/竖 可调画布[/des]\n  cf重绘 {描述}     [des]ComfyUI 图生图（同 cf以图生图 / 垫图）[/des]\n  重绘 {描述}       [des]随后发图或图文同发[/des]\n  局部重绘 {描述}   [des]局部重绘[/des]\n  n3 {描述}         [des]NovelAI v3 绘图[/des]\n  n4 {描述}         [des]NovelAI v4 绘图[/des]\n  n3re {描述}       [des]NovelAI v3 重绘[/des]\n  n4re {描述}       [des]NovelAI v4 重绘[/des]\n  tag               [des]随后发图反推出标签[/des]\n  dan {关键词}      [des]查询 Danbooru 标签[/des]\n  imginfo           [des]查看图片生成参数[/des]\n  setsd {参数}      [des]如 setsd --w 1024 --h 1600，setsd 0 重置[/des]\n  setre {参数}      [des]--w --h --d --p --n，setre 0 重置[/des]\n  [des]核心绘图支持函数调用，支持引用图片重绘[/des]"
+      序号2:
+        类型: 文字
+        内容文本:
+          - "[title]模型切换[/title]\n  lora              [des]查看可用 LoRA 列表[/des]\n  ckpt              [des]查看可用大模型列表[/des]\n  ckpt2 {模型名}    [des]切换当前绘图大模型[/des]\n  sampler           [des]查看可用采样器列表[/des]\n  scheduler         [des]查看可用调度器列表[/des]\n  interrupt         [des]中断当前绘图任务[/des]\n  skip              [des]直接输出当前进度图片[/des]\n  /clearre          [des]清除重绘等待状态[/des]"
+      序号3:
+        类型: 文字
+        内容文本: '   '
+      序号4:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]ComfyUI 工作流[/title]\n  neta {描述}       [des]Neta Lumina 工作流[/des]\n  wan {描述}        [des]Wan2.2 工作流[/des]\n  #cui {描述}       [des]ComfyUI 文生图工作流[/des]\n  view {任务}       [des]查看 ComfyUI 队列状态[/des]\n  interrupt {任务}  [des]中断指定 ComfyUI 任务[/des]\n  delete {任务}     [des]删除指定队列任务[/des]"
+      序号5:
+        类型: 文字
+        内容文本:
+          - "[title]GPTImage2 / Qwen / Nano / Suno[/title]\n  /gpt {描述}       [des]GPTImage2 文生图（支持衣橱与自拍）[/des]\n  /生图 {描述}      [des]GPTImage2 别名指令[/des]\n  /图像编辑         [des]多轮修图，发图与要求后发 /end 生成[/des]\n  /制作表情包       [des]传角色图后发 /end 生成 3x3 贴纸[/des]\n  #qwen {中文描述}  [des]通义万相生图[/des]\n  #nano             [des]Nano-Banana 改图[/des]\n  #suno             [des]Suno 音乐创作[/des]\n  #ok               [des]提交 Nano / Suno 生成任务[/des]\n  #view             [des]查看 Nano 当前暂存队列[/des]\n  #clear            [des]清空 Nano 缓存（Suno 用 #clear suno）[/des]\n  [des]GPTImage2 与图像编辑支持函数调用[/des]"
+      序号6:
+        类型: 文字
+        内容文本: '   '
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]AI图片检测[/title]\n  ai图检测          [des]先发指令再发图[/des]\n  ai图检测[图片]    [des]发指令时直接带上图片[/des]\n  [des]支持函数调用，可让 bot 甄别聊天记录里的 AI 图[/des]"
     page4:
-      - { 'type': 'basic_set', 'img_width': 1000,'img_name_save': 'help_menu_page4.png','img_height': 1500,'max_num_of_columns': 3 ,'font_common_size': 34,'font_des_size': 25, 'font_title_size': 46,'spacing': 3,'padding_up': 30}
-      #- { 'type': 'img', 'subtype': 'common_with_des','layer':2, 'img': ['data/pictures/doc/e915959c1be7cec95c106aae81d9ef0e_720.png','https://gal.manshuo.ink/usr/uploads/2025/07/2873643637.png','https://gal.manshuo.ink/usr/uploads/2025/07/4007464159.png'],'content': ["感谢’邪恶饼干‘的绘制","感谢’欢乐阳光‘的绘制","感谢’枫糖松饼’的绘制‘"] }
-      - {'type': 'text','content': ['[title]蕾忍宗[/title]
-      \n  随机忍术   [des]功能支持函数调用,可通过ai对话触发。[/des]
-      \n  查询忍术{忍术名} [des]如 查询忍术握握手[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]emoji合成[/title]
-      \n  合成两个emoji'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]五子棋[/title]
-      \n  创建棋局 7x8 5 3 [des]创建一个7行8列的棋盘，5连子获胜，3人[/des]
-      \n  加入棋局 1 [des]代表加入指定的棋局[/des]
-      \n  棋局信息  [des]查看所有棋局[/des]
-      \n  删除棋局  [des]创建者删除自己创建的棋局[/des]
-      \n  落子 3,4  [des]代表在3行4列处落子[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]决斗[/title]
-      \n  决斗规则  [des]bot会发送给你二级目录[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]轮盘赌[/title]
-      \n  轮盘赌   [des]bot会发送给你二级目录[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]发言排行[/title]
-      \n  今日/昨日/每日发言排行/发言次数/bb次数/bb排行
-      \n  本月/上月发言排行/发言次数/bb次数/bb排行  [des]壁画王[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]乱七八糟的小功能[/title]
-      \n  查天气郑州 [des]查询郑州的天气。@bot 看看郑州的天气 也可以[/des]
-      \n  /setu {数量} {tag1} {tag2} #比如 /setu 3 白丝 萝莉
-      \n  识别 [des]角色识别。先发识别然后发送图片，一起发也行[/des]
-      \n  今日腿子/白丝/黑丝
-      \n  点歌 周杰伦 屋顶 [des]点歌功能[/des]
-      \n  搜图
-      \n  今日塔罗
-      \n  运势
-      '],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]娶群u[/title]
-      \n  今日老婆
-      \n  今日老公
-      \n  /透群主
-      \n  /透管理
-      \n  /透群友
-      \n  /娶群友
-      \n  /离婚
-      \n  今日/本周/本月/年度色色记录'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]🦌[/title]
-      \n  🦌
-      \n  戒🦌
-      \n  开启/关闭贞操锁 [des]以免有的人被打扰[/des]
-      \n  🦌+艾特    
-      \n  补🦌    [des]每3天可以补🦌一次[/des]
-      \n  🦌排行    [des]每月,本月,当月/年度/全部[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]steam状态[/title]
-      \n 视奸群友玩游戏
-      \n steamhelp    [des]将发送二级菜单。视奸群友玩游戏[/des]
-      '],'layer':2}
-      - '   '
-      - { 'type': 'text','content': [ '[title]森空岛功能[/title]
-      \n 森空岛帮助    [des]将发送二级菜单。[/des]
-      ' ],'layer': 2 }
+      序号1:
+        类型: 文字
+        内容文本:
+          - "[title]链接解析[/title]\n  自动检测链接       [des]B站/X/抖音/小红书/微博/YouTube/网易云[/des]\n  下载视频           [des]解析后直发，或引用任意链接发送[/des]\n  下载图片           [des]X 动图自动附带原 GIF 文件[/des]\n  下载音频           [des]提取音频并发送[/des]\n  开始链接解析       [des]开启批量收图模式[/des]\n  end                [des]结束批量链接解析[/des]\n  /yt视频 {链接}     [des]YouTube 视频直下[/des]\n  /yt音频 {链接}     [des]YouTube 音频直下[/des]\n  网易云解析 {链接}  [des]解析网易云歌曲信息[/des]\n  网易云下载 {链接}  [des]下载网易云歌曲文件；支持函数调用[/des]"
+      序号2:
+        类型: 文字
+        内容文本: '   '
+      序号3:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]B站动态订阅[/title]\n  /bili add {uid}    [des]订阅指定 UP 主动态（不用带{}）[/des]\n  /bili remove {uid} [des]取消订阅指定 UP 主[/des]\n  /bili list         [des]查看本群已订阅 UP 列表[/des]\n  /bili search {词}  [des]按昵称或 UID 搜索 UP 主[/des]\n  /bili login        [des]扫码登录（手动 /bili login manual）[/des]\n  /bili status       [des]检查 B 站登录态与监测状态[/des]\n  /bili help         [des]发送 B 站订阅详细帮助菜单[/des]\n  今日热门           [des]B 站每日热门视频榜单；支持函数调用[/des]"
+      序号4:
+        类型: 文字
+        内容文本:
+          - "[title]JMComic[/title]\n  验车{id}           [des]预览本子封面与标签（别名 jm验车）[/des]\n  JM下载{id}         [des]下载本子并打包 PDF 上传[/des]\n  jm搜{关键字}       [des]按关键字搜索本子[/des]\n  随机本子           [des]随机抽取一本本子[/des]\n  今日jm             [des]查看今日 JM 热门榜[/des]\n  本周jm             [des]查看本周 JM 热门榜[/des]\n  [des]支持函数调用，可通过对话搜索预览下载[/des]"
+      序号5:
+        类型: 文字
+        内容文本: '   '
+      序号6:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]asmr.100[/title]\n  随机asmr           [des]别名 随机奥术 / 随机奥数[/des]\n  最新asmr           [des]别名 最新奥术 / 最新奥数[/des]\n  热门asmr           [des]别名 最热asmr / 最热奥术[/des]\n  下载指定asmr       [des]@bot 帮我下载 https://asmr.one/work/RJ...[/des]\n  [des]支持函数调用，可通过 AI 对话触发[/des]"
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]iwara[/title]\n  iwara搜{关键字}    [des]如 iwara搜菲比[/des]\n  iwara下载{视频id}  [des]如 iwara下载ciGDn8TIwYvfgR[/des]\n  iwara最新          [des]查看 Iwara 最新视频[/des]\n  iwara热门          [des]查看 Iwara 热门视频[/des]\n  iwara趋势          [des]查看 Iwara 流行趋势[/des]\n  [des]支持函数调用，可选加密压缩包输出[/des]"
+      序号8:
+        类型: 文字
+        内容文本: '   '
+      序号9:
+        类型: 文字
+        内容文本:
+          - "[title]Z-Library / Hitomi / 搜索[/title]\n  搜书{书名/作者}    [des]Z-Library 搜书（如 搜书三体）[/des]\n  下载书{id} {hash}  [des]下载上一步返回的电子书[/des]\n  /hitomi            [des]获取 Hitomi 默认热门列表[/des]\n  /hitomi 最新 {行} {列} [des]查看 Hitomi 最新上新[/des]\n  /hitomi 热门 {行} {列} [des]查看 Hitomi 热门榜单[/des]\n  #搜索 {关键词}     [des]主动搜索（也支持 @bot 联网查）[/des]\n  下载tg贴纸 {链接}  [des]Telegram 贴纸包转存；均支持函数调用[/des]"
     page5:
-      - { 'type': 'basic_set', 'img_width': 1000,'img_name_save': 'help_menu_page5.png','img_height': 1500,'max_num_of_columns': 3 ,'font_common_size': 34,'font_des_size': 25, 'font_title_size': 46,'spacing': 3,'padding_up': 30}
-      - {'type': 'text','content': ['[title]ai写插件[/title]
-      \n  /写插件{具体需求}  [des]实验性功能，不保证稳定性和可用性[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]图片风格化[/title]
-      \n  将图片转化为指定风格，默认像素风
-      \n  style  [des]可引用图片[/des]
-      \n  style {风格}   [des]可选"像素风格","抽象风格","韩系淡彩风格","清新日漫风格","纯真动漫风格"[/des]
-      \n  示例：style 像素风格    [des]随后发送图片[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]词库功能[/title]
-      \n  半成品，不保证可用性
-      \n  开始添加   [des]默认只在本群生效[/des]
-      \n  *开始添加   [des]在所有群生效[/des]
-      \n  删除关键词 关键字    [des]删除关键字所有回复[/des]
-      \n  *删除关键词 关键字    [des]全局词库删除关键字所有回复[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]神表情包[/title]
-      \n  神@某人
-      \n  神 {QQ号}'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]火影奥义图[/title]
-      \n  /aoyi 文本 【图片】 [des]引用一张图片[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]伪造聊天记录[/title]
-      \n  伪造消息 QQ号 内容
-      \n  伪造帮助  [des]查看帮助信息[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]消息记录[/title]
-      \n  消息记录  [des]记录某一群u的怪话[/des]
-      \n  今日语录  [des]查看今日语录，可艾特指定用户[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]防自言自语插件[/title]
-      \n  被动技能，自动触发    [des]在配置文件中编辑[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]qq空间[/title]
-      \n  [des]此功能尚在开发中[/des]
-      \n  /qzone login  [des]登录[/des]
-      \n  /发空间      [des]然后发送图文混合消息[/des]
-      \n  早晚自动发空间，可接入sd
-      \n  [des]此功能尚在开发中，回复空间动态、cookie保活等均未完成。[/des]'],'layer':2}
-      - '   '
-      - {'type': 'text','content': ['[title]绝区零插件[/title]
-      \n  绝区零功能尚在开发中，敬请期待。'],'layer':2}
+      序号1:
+        类型: 文字
+        内容文本:
+          - "[title]bangumi查询[/title]\n  /bangumi查询{目标} [des]全分类条目检索[/des]\n  /查询动画{目标}    [des]查询番剧动画[/des]\n  /查询书籍{目标}    [des]查询漫画与轻小说[/des]\n  /查询游戏{目标}    [des]查询 ACG 游戏条目[/des]\n  /查询音乐{目标}    [des]查询 OST 与专辑[/des]\n  /查询三次元{目标}  [des]查询日剧与三次元条目[/des]\n  新番排行           [des]可指定年月，如 2026年1月番剧排行[/des]\n  本月新番           [des]查看本月新番[/des]\n  本季新番           [des]查看本季新番[/des]\n  今日新番           [des]每日放送表（明日新番、昨日新番）[/des]\n  [des]支持函数调用，可直接 @bot 查番查漫画[/des]"
+      序号2:
+        类型: 文字
+        内容文本: '   '
+      序号3:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]碧蓝档案助手[/title]\n  /arona             [des]Arona 系统帮助[/des]\n  /攻略              [des]列出所有可查攻略目标[/des]\n  /攻略 {目标名}     [des]获取角色或关卡攻略图[/des]\n  /订阅日服          [des]订阅日服官推动态[/des]\n  /订阅国际服        [des]订阅国际服官推动态[/des]\n  /订阅国服          [des]订阅国服官推动态；支持函数调用[/des]"
+      序号4:
+        类型: 文字
+        内容文本:
+          - "[title]Galgame[/title]\n  gal推荐            [des]YMGalgame 佳作推荐[/des]\n  随机gal            [des]随机抽取一部 Galgame[/des]\n  今日新作           [des]查看本日 Galgame 新作[/des]\n  昨日新作           [des]查看昨日新作（本月用 本月新作）[/des]\n  gal查询 {名称}     [des]模糊搜索作品[/des]\n  gal精确查询 {名称} [des]精确匹配作品[/des]\n  gal查询游戏 {名}   [des]按游戏检索[/des]\n  gal查询角色 {名}   [des]按角色检索[/des]\n  gal查询机构 {名}   [des]按制作会社检索[/des]"
+      序号5:
+        类型: 文字
+        内容文本: '   '
+      序号6:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]雀魂助手[/title]\n  雀魂注册 {用户名}  [des]绑定雀魂账号（如 雀魂注册 445）[/des]\n  雀魂个人信息       [des]查看个人账号概览[/des]\n  雀魂信息           [des]查看段位战绩卡片[/des]\n  雀魂记录           [des]查看近期综合对局记录[/des]\n  雀魂四麻查询       [des]四麻详细战绩[/des]\n  雀魂四麻记录       [des]四麻历史对局记录[/des]\n  雀魂三麻查询       [des]三麻详细战绩[/des]\n  雀魂三麻记录       [des]三麻历史对局记录[/des]"
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]Steam / Epic[/title]\n  steam查询 {游戏名} [des]查资料、在线人数与史低价（函数调用）[/des]\n  steamhelp          [des]发送 Steam 好友视奸完整二级菜单[/des]\n  steambind {ID}     [des]绑定 Steam ID（解绑 steamunbind）[/des]\n  steaminfo          [des]查看已绑定账号状态[/des]\n  steamadd {QQ}      [des]加入群视奸监控（移出 steamremove）[/des]\n  steamcheck         [des]查看本群监控名单[/des]\n  epic喜加一         [des]本周 Epic 限免与预告（别名 epicfree）[/des]\n  epic帮助           [des]查看 Epic 插件帮助[/des]"
+      序号8:
+        类型: 文字
+        内容文本: '   '
+      序号9:
+        类型: 文字
+        内容文本:
+          - "[title]森空岛 / 米游社[/title]\n  森空岛帮助         [des]发送完整二级菜单（图鉴/攻略/抽卡/肉鸽）[/des]\n  森空岛绑定         [des]扫码绑定森空岛账号[/des]\n  森空岛签到         [des]明日方舟与终末地双游戏签到[/des]\n  我的方舟           [des]明日方舟便签（终末地用 终末地信息）[/des]\n  米游社帮助         [des]发送完整二级菜单（攻略/抽卡/便签）[/des]\n  米游社绑定         [des]绑定米游社（绝区零抽卡用 zzz绑定）[/des]\n  米游社签到         [des]全游戏签到（米游币用 米游币签到）[/des]\n  原神便签           [des]崩铁/绝区零/崩坏三 签到与便签同理[/des]"
+    page6:
+      序号1:
+        类型: 文字
+        内容文本:
+          - "[title]实用小工具[/title]\n  查天气{城市名}     [des]未填城市自动读取已绑定城市[/des]\n  点歌 {歌名/歌手}   [des]网易云搜歌并发送音乐卡片[/des]\n  搜图               [des]二次元插画搜源[/des]\n  搜番号             [des]以图识番 / AVScan 识别[/des]\n  识别               [des]二次元角色识别[/des]\n  /setu {数量} {标签} [des]如 /setu 3 白丝 萝莉[/des]\n  今日腿子           [des]白丝/黑丝/头像/cos、随机龙图同理[/des]\n  今日塔罗           [des]另有 抽象塔罗、bili塔罗[/des]\n  运势               [des]每日运势签[/des]\n  今日天文           [des]NASA 每日天文（另有 单向历）[/des]\n  [des]天气/点歌/搜图/色图/塔罗/运势支持函数调用[/des]"
+      序号2:
+        类型: 文字
+        内容文本: '   '
+      序号3:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]头像 / Emoji[/title]\n  /aoyi {文本} [图片] [des]生成火影奥义图[/des]\n  /卫戍头像          [des]生成卫戍协议头像[/des]\n  连发两个 Emoji     [des]Emojimix 表情合成[/des]"
+      序号4:
+        类型: 文字
+        内容文本:
+          - "[title]表情包工具箱[/title]\n  表情包帮助         [des]完整参数（支持引用图片或图文同发）[/des]\n  变速 2x            [des]按倍数或帧率调速（如 变速 30fps）[/des]\n  加速 2             [des]动图加速[/des]\n  减速 0.5           [des]动图减速[/des]\n  倒放               [des]动图倒着播[/des]\n  分解               [des]把动图逐帧拆成图片[/des]\n  裁剪 3x4           [des]网格切图（可加 边距10）[/des]\n  做旧 5             [des]电子包浆做旧效果[/des]\n  线稿               [des]图片转素描线稿[/des]\n  表情合成 0.5       [des]多张图片/动图接成一条 GIF[/des]\n  视频转gif 0s-5s    [des]截取视频片段转 GIF[/des]"
+      序号5:
+        类型: 文字
+        内容文本: '   '
+      序号6:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]Meme 表情包[/title]\n  meme列表           [des]查看数百种动静表情模板[/des]\n  meme搜索 {词}      [des]按关键词检索表情模板[/des]\n  meme刷新           [des]刷新本地模板索引[/des]\n  {表情名} @某人     [des]直接生成对应动静表情（如 摸 @某人）[/des]"
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]发言排行 / 语录[/title]\n  今日发言排行       [des]别名 今日壁画王 / bb排行[/des]\n  昨日发言排行       [des]查看昨日发言榜[/des]\n  本月发言排行       [des]上月发言排行、今年发言排行同理[/des]\n  入典               [des]引用收录群友怪话（别名 记录消息）[/des]\n  今日语录           [des]查看语录（可 @ 指定群友）[/des]\n  语录排行           [des]查看本群入典次数排行榜[/des]"
+      序号8:
+        类型: 文字
+        内容文本: '   '
+      序号9:
+        类型: 文字
+        内容文本:
+          - "[title]小猪 / 每日文案[/title]\n  随机小猪           [des]PigHub 随机猪猪盲盒[/des]\n  今日小猪           [des]测测今天是什么猪[/des]\n  今日一言           [des]别名 答案之书 / 每日一言[/des]\n  emo时刻            [des]别名 emo了 / 网抑云[/des]\n  网易云评论         [des]别名 wyy评论[/des]\n  舔狗日记           [des]生成今日舔狗日记[/des]"
+    page7:
+      序号1:
+        类型: 文字
+        内容文本:
+          - "[title]娶群友 / 透群友[/title]\n  今日老婆           [des]抽取今日二次元老婆（支持数量）[/des]\n  今日群主           [des]抽取今日群主[/des]\n  今日管理           [des]抽取今日群管理[/des]\n  今日群友           [des]抽取今日群友[/des]\n  /娶群友            [des]和随机或指定群友结婚[/des]\n  /离婚              [des]解除当前群婚姻关系[/des]\n  /透群主            [des]涩涩互动（群主）[/des]\n  /透管理            [des]涩涩互动（管理）[/des]\n  /透群友            [des]涩涩互动（群友）[/des]\n  /今日色色记录      [des]另支持 本周/本月/年度色色记录[/des]"
+      序号2:
+        类型: 文字
+        内容文本: '   '
+      序号3:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]轮盘赌 / 决斗[/title]\n  轮盘赌             [des]经典轮盘赌二级菜单[/des]\n  决斗规则           [des]进阶决斗规则说明[/des]\n  决斗开始           [des]开启对局（可加 --hp --b --tool）[/des]\n  加入决斗           [des]加入当前对局[/des]\n  决斗状态           [des]查看当前对局状态[/des]\n  决斗结束           [des]手动结束对局[/des]"
+      序号4:
+        类型: 文字
+        内容文本:
+          - "[title]🦌[/title]\n  🦌                 [des]今日打卡（也支持发送 鹿）[/des]\n  补🦌               [des]每 3 天可补签一次[/des]\n  戒🦌               [des]开始或查看戒断记录[/des]\n  查🦌               [des]查询个人打卡统计[/des]\n  开启贞操锁         [des]防止被群友艾特打扰[/des]\n  关闭贞操锁         [des]解除贞操锁[/des]\n  本月🦌排行         [des]查看本月打卡榜单[/des]\n  年度🦌排行         [des]查看年度榜单（全部用 全部🦌排行）[/des]\n  🦌菜单             [des]查看全部打卡玩法说明[/des]"
+      序号5:
+        类型: 文字
+        内容文本: '   '
+      序号6:
+        类型: 文字
+        是否跳转至下一页: true
+        内容文本:
+          - "[title]五子棋[/title]\n  创建棋局 7x8 5 3   [des]创建棋局（行列 胜子数 玩家数）[/des]\n  加入棋局 {编号}    [des]加入指定编号棋局[/des]\n  落子 {行},{列}     [des]在指定坐标落子（如 落子 3,4）[/des]\n  棋局信息           [des]查看当前所有棋局[/des]\n  退出棋局           [des]退出当前所在棋局[/des]\n  删除棋局           [des]创建者删除自己创建的棋局[/des]"
+      序号7:
+        类型: 文字
+        内容文本:
+          - "[title]词库 / 伪造消息[/title]\n  伪造消息 {QQ} {内容} [des]多段用 | 分隔，支持图文混排[/des]\n  伪造帮助           [des]查看伪造转发详细格式[/des]\n  开始添加           [des]添加本群词库（发 结束添加 退出）[/des]\n  *开始添加          [des]添加全局词库[/des]\n  删除关键词 {词}    [des]删本群词条（全局用 *删除关键词）[/des]\n  关键词语音回复     [des]放入 data/voice/audio/<触发词>.mp3[/des]"
+      序号8:
+        类型: 文字
+        内容文本: '   '
+      序号9:
+        类型: 文字
+        内容文本:
+          - "[title]QQ空间[/title]\n  /qzone login       [des]扫码登录 QQ 空间[/des]\n  /发说说            [des]手动发送图文说说[/des]\n  测试早安           [des]立即触发早安配图说说[/des]\n  测试晚安           [des]立即触发晚安配图说说[/des]\n  测试日常           [des]立即触发日常动态[/des]\n  测试空间互动       [des]手动巡检并回复空间评论[/des]"

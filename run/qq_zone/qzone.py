@@ -6,7 +6,14 @@ import datetime
 import json
 import random
 import re
-from run.wardrobe.qzone_outfits import select_post_outfit, render_post_outfit, select_post_theme, commit_post_outfit, post_scene_instruction
+from run.wardrobe.qzone_outfits import (
+    select_post_outfit,
+    render_post_outfit,
+    select_post_theme,
+    sample_theme_candidates,
+    commit_post_outfit,
+    post_scene_instruction,
+)
 import traceback
 import uuid
 from asyncio import sleep
@@ -928,7 +935,12 @@ def main(bot: ExtendBot, config: YAMLManager):
         prompt = ensure_art_anchor(prompt, art_anchor)
         if selection is not None:
             selection.update(chosen, clothing_tags=outfit)
-        logger.info(f"[Qzone SD] LLM最终穿搭: {chosen['name']}, style={chosen['design_seeds']['style']['id']}, palette={chosen['design_seeds']['palette']['id']} (no_hat={chosen['no_hat']})")
+        style_id = ((chosen.get("design_seeds") or {}).get("style") or {}).get("id", "preserve_original")
+        palette_id = ((chosen.get("design_seeds") or {}).get("palette") or {}).get("id", "preserve_original")
+        logger.info(
+            f"[Qzone SD] LLM最终穿搭: {chosen['name']}, preserve_original={chosen.get('preserve_original', False)}, "
+            f"style={style_id}, palette={palette_id} (no_hat={chosen['no_hat']})"
+        )
         return prompt
 
     # ---------------------------------------------------------
@@ -996,7 +1008,12 @@ def main(bot: ExtendBot, config: YAMLManager):
     theme_mutation_directives = getattr(qzone_themes, 'THEME_MUTATION_DIRECTIVES', [])
     post_archetypes = getattr(qzone_themes, 'POST_STRUCTURE_ARCHETYPES', [])
 
-    async def pick_next_theme(task_name: str) -> dict:
+    def get_recent_categories(task_type: str, limit: int = 3) -> list:
+        history = load_post_history()
+        recent = [h for h in history if h.get("type") == task_type][-limit:]
+        return [h.get("category", "") for h in recent if h.get("category")]
+
+    async def pick_next_theme(task_name: str, festival_name: str = "") -> dict:
         if task_name == "早安":
             pools = [morning_theme_pool]
         elif task_name == "晚安":
@@ -1008,14 +1025,22 @@ def main(bot: ExtendBot, config: YAMLManager):
             pools = [daily_theme_pool, morning_theme_pool,
                      night_theme_pool + getattr(qzone_themes, 'NIGHT_BEDROOM_THEMES', [])]
 
-        # 防重窗口扩大到最近 15 次，确保长期运营不出现近期重复主题
+        # 防重窗口：最近 15 次 theme_id + 最近 3 次 category 分类防重；叠加季节软加权与低频服装反向牵引
         used_ids, _, _ = get_recent_history_constraints(task_name, limit=15)
-        candidates = []
-        for pool in pools:
-            available = [t for t in pool if t.get("id") not in used_ids] or pool
-            count = min(4 if len(pools) > 1 else 12, len(available))
-            candidates.extend(random.sample(available, count))
-        candidates = list({item["id"]: item for item in candidates}.values())
+        recent_cats = get_recent_categories(task_name, limit=3)
+        season_name = get_current_season().get("season", "")
+        wm = get_wardrobe_manager() if get_wardrobe_manager else None
+        candidates = sample_theme_candidates(
+            pools,
+            task_name=task_name,
+            manager=wm,
+            season_name=season_name,
+            festival_name=festival_name,
+            used_ids=used_ids,
+            recent_categories=recent_cats,
+            total_count=12,
+            outfit_pull_slots=4,
+        )
         _, _, recent_posts = get_recent_history_constraints(task_name, limit=5)
         return await select_post_theme(mai_llm, candidates, task_name,
                                        get_current_time_context(), recent_posts)
@@ -1129,10 +1154,11 @@ def main(bot: ExtendBot, config: YAMLManager):
         current_global_mem = mai_context.get_global_memory() if mai_context else ""
 
         # 智能挑选基础主题种子（Seed）与去重约束
-        theme_obj = await pick_next_theme(task_name)
+        theme_obj = await pick_next_theme(task_name, festival_name=festival_or_term or "")
         base_theme = theme_obj["theme"]
         sd_theme_hint = theme_obj["sd_hint"]
         selected_theme_id = theme_obj["id"]
+        selected_category = theme_obj.get("category", "")
         selected_elements = theme_obj.get("elements", [])
 
         # 随机抽取一种行文句式骨架原型（彻底打破三段论/交代式固定句式，创造真实活人感）
@@ -1239,6 +1265,7 @@ def main(bot: ExtendBot, config: YAMLManager):
         record_post_history({
             "type": task_name,
             "theme_id": selected_theme_id,
+            "category": selected_category,
             "elements": selected_elements,
             "content": post_content,
             "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1341,8 +1368,9 @@ def main(bot: ExtendBot, config: YAMLManager):
                 logger.debug(f"[Qzone Vtuber日常] 提取群聊灵感异常: {e}")
 
         # 接入多样化日常灵感与少女心情日记库（避免近期重复），以种子(Seed)驱动发散
-        daily_theme_obj = await pick_next_theme("日常")
+        daily_theme_obj = await pick_next_theme("日常", festival_name=festival_or_term or "")
         chosen_cat = daily_theme_obj.get("id", "daily_mood")
+        chosen_category = daily_theme_obj.get("category", "")
         chosen_style = daily_theme_obj.get("theme", "分享少女日常生活中的真实可爱碎片")
         chosen_sd_hint = daily_theme_obj.get("sd_hint", "casual daily, relaxed posture, cute expression, high quality")
 
@@ -1431,6 +1459,7 @@ def main(bot: ExtendBot, config: YAMLManager):
         record_post_history({
             "type": "日常",
             "theme_id": chosen_cat,
+            "category": chosen_category,
             "elements": [chosen_cat],
             "content": daily_content,
             "time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")

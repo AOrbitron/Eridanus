@@ -577,8 +577,11 @@ def main(bot: ExtendBot, config: YAMLManager):
             if not config.core_reply.config["trigger_llm"]["enable"]:
                 await add_to_context()
                 return
-            ignore_prefixes = config.core_reply.config["trigger_llm"].get("ignore_prefixes", [])
-            if any(text.strip().startswith(p) for p in ignore_prefixes if p):
+            matched_ignore_rule = trigger.match_ignored_command(text)
+            if matched_ignore_rule:
+                bot.logger.debug(
+                    f"[MaiReply] 命中 trigger_llm 指令过滤 ({matched_ignore_rule})，跳过判定: {text.strip()}"
+                )
                 await add_to_context()
                 return
             if config.core_reply.config["trigger_llm"]["whitelist_enabled"]:

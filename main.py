@@ -148,9 +148,27 @@ async def load_plugins(bot, config, bot_name="main"):
         return None
 
 
+def _is_master_user(event) -> bool:
+    """判断事件发送者是否为配置中的 master"""
+    master_id = (config.common_config.basic_config.get("master") or {}).get("id")
+    if master_id is None or master_id == "":
+        return False
+    sender_id = getattr(event, "user_id", None)
+    if sender_id is None:
+        sender_id = getattr(getattr(event, "sender", None), "user_id", None)
+    if sender_id is None:
+        return False
+    if isinstance(master_id, (list, tuple, set)):
+        return str(sender_id) in {str(item) for item in master_id if item is not None}
+    return str(sender_id) == str(master_id)
+
+
 async def handler(bot, event: GroupMessageEvent | PrivateMessageEvent):
     """统一的事件处理器"""
     if event.pure_text == "/reload all":
+        if not _is_master_user(event):
+            bot.logger.warning(f"非 master 用户 {getattr(event, 'user_id', None)} 尝试触发 /reload all，已拦截")
+            return
         await reload_all_plugins()
         await bot.send(event, "插件重载完成")
     elif event.pure_text in ["/status",'/info']:

@@ -17,10 +17,16 @@ from framework_common.manshuo_draw.manshuo_draw import *
 供func call调用
 """
 async def call_menu(bot, event, config):
-    file_lists,reply_list = [],[]
-    for file in os.listdir('data/pictures/doc'):
-        if file.endswith('.png'):
-            file_lists.append(file)
+    doc_dir = 'data/pictures/doc'
+    file_lists, reply_list = [], []
+    if os.path.isdir(doc_dir):
+        for file in os.listdir(doc_dir):
+            if file.startswith('help_menu_page') and file.endswith('.png'):
+                file_lists.append(file)
+    def _page_sort_key(name: str):
+        tail = name.split('page')[-1].replace('.png', '')
+        return (0, int(tail)) if tail.isdigit() else (1, name)
+    file_lists.sort(key=_page_sort_key)
     send_text = config.common_config.menu["help_menu"]["send_text"].replace(r'\\n','\n').replace(r'\n','\n')
     if file_lists == []:
         await bot.send(event, f'图片菜单丢失，请联系管理员重新生成\n{send_text}')
@@ -30,11 +36,11 @@ async def call_menu(bot, event, config):
             content=[Text(send_text)])]
 
         for file_name in file_lists:
-            node_list.append(Node(content=[Image(file=os.path.join('data/pictures/doc', file_name))]))
+            node_list.append(Node(content=[Image(file=os.path.join(doc_dir, file_name))]))
         await bot.send(event, node_list)
     else:
-        file_lists.sort(key=lambda x: int(x.split('page')[-1].replace('.png','')))
-        for file_name in file_lists:reply_list.append(Image(file=os.path.join('data/pictures/doc', file_name)))
+        for file_name in file_lists:
+            reply_list.append(Image(file=os.path.join(doc_dir, file_name)))
         reply_list.append(send_text)
         await bot.send(event, reply_list)
 
@@ -195,24 +201,31 @@ def main(bot, config):
         if "/remenu"==event.pure_text and event.sender.user_id==config.common_config.basic_config["master"]["id"]:
             bot.logger.info(f"开始重新生成菜单")
             await bot.send(event, "开始重新生成菜单")
-            file_lists = ['help_menu_page1.png', 'help_menu_page2.png', 'help_menu_page3.png', 'help_menu_page4.png', 'help_menu_page5.png']
-            for file_name in file_lists:
-                if os.path.exists(os.path.join('data/pictures/cache', file_name)):
-                    os.remove(os.path.join('data/pictures/cache', file_name))
+            cache_dir = 'data/pictures/cache'
+            doc_dir = 'data/pictures/doc'
+            os.makedirs(cache_dir, exist_ok=True)
+            os.makedirs(doc_dir, exist_ok=True)
+            for name in os.listdir(cache_dir):
+                if name.startswith('help_menu_page') and name.endswith('.png'):
+                    os.remove(os.path.join(cache_dir, name))
 
-            help_menu_list, reply_list = {}, []
-            #pprint.pprint(config.common_config.menu)
+            reply_list = []
+            generated_files = []
             menu_context = await menu_maker()
             for page_number in menu_context:
                 bot.logger.info(f"开始生成 {page_number} 菜单")
-                reply_list.append(Node(content=[Image(file=await manshuo_draw(menu_context[page_number]))]))
+                img_path = await manshuo_draw(menu_context[page_number])
+                generated_files.append(img_path)
+                reply_list.append(Node(content=[Image(file=img_path)]))
             bot.logger.info(f"菜单生成完毕，开始推送")
             await bot.send(event, reply_list)
-            for file_name in file_lists:
-                if os.path.exists(os.path.join('data/pictures/cache', file_name)):
-                    shutil.copy(os.path.join('data/pictures/cache', file_name), 'data/pictures/doc')
-                    os.remove(os.path.join('data/pictures/cache', file_name))
-            #await bot.send(event, reply_list)
+            for name in os.listdir(doc_dir):
+                if name.startswith('help_menu_page') and name.endswith('.png'):
+                    os.remove(os.path.join(doc_dir, name))
+            for img_path in generated_files:
+                if img_path and os.path.exists(img_path):
+                    shutil.copy(img_path, os.path.join(doc_dir, os.path.basename(img_path)))
+                    os.remove(img_path)
 
 
     @bot.on(GroupMessageEvent)

@@ -6,10 +6,12 @@ trigger.py
 
 import asyncio
 import json
+import os
 import random
 import re
 import time
 import traceback
+from pathlib import Path
 
 import httpx
 from typing import Tuple, Dict, List, Optional, Any
@@ -69,6 +71,112 @@ class TriggerChecker:
         # }
         self._group_windows: Dict[int, dict] = {}
         self._window_meta_lock = asyncio.Lock()
+        self._compiled_ignore_patterns_key: Optional[tuple] = None
+        self._compiled_ignore_patterns: List[re.Pattern] = []
+        self._filter_file_path: Path = Path(__file__).resolve().parent.parent / "trigger_filter.yaml"
+        self._filter_file_mtime: Optional[float] = None
+        self._filter_file_cache: Dict[str, Any] = {}
+
+    def _load_trigger_filter_config(self) -> Dict[str, Any]:
+        """读取独立指令过滤配置 run/core_reply/trigger_filter.yaml（优先走 YAMLManager 热重载）"""
+        core_reply_ns = getattr(self.cfg, "core_reply", None)
+        managed = getattr(core_reply_ns, "trigger_filter", None) if core_reply_ns is not None else None
+        if isinstance(managed, dict):
+            return managed
+
+        # 兜底直接按 mtime 热读取同目录 trigger_filter.yaml（适配测试或未挂载该命名空间的场景）
+        try:
+            if self._filter_file_path.is_file():
+                mtime = os.path.getmtime(self._filter_file_path)
+                if mtime != self._filter_file_mtime:
+                    from ruamel.yaml import YAML
+                    loader = YAML(typ="safe")
+                    with open(self._filter_file_path, "r", encoding="utf-8") as f:
+                        loaded = loader.load(f)
+                    self._filter_file_cache = loaded if isinstance(loaded, dict) else {}
+                    self._filter_file_mtime = mtime
+                return self._filter_file_cache
+        except Exception as exc:
+            logger.warning(f"[TriggerChecker] 读取 {self._filter_file_path} 失败: {exc}")
+        return {}
+
+    @staticmethod
+    def _normalize_str_list(value: Any) -> List[str]:
+        if not value:
+            return []
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple, set)):
+            return [str(v) for v in value if v]
+        return []
+
+    def _get_compiled_ignore_patterns(self, raw_patterns: list) -> List[re.Pattern]:
+        key = tuple(str(p) for p in raw_patterns if p)
+        if key == self._compiled_ignore_patterns_key:
+            return self._compiled_ignore_patterns
+        compiled: List[re.Pattern] = []
+        for pat in key:
+            try:
+                compiled.append(re.compile(pat, re.IGNORECASE))
+            except re.error as exc:
+                logger.warning(f"[TriggerChecker] 忽略无效正则过滤规则 {pat!r}: {exc}")
+        self._compiled_ignore_patterns_key = key
+        self._compiled_ignore_patterns = compiled
+        return compiled
+
+    def match_ignored_command(self, text: str) -> Optional[str]:
+        """
+        判断文本是否命中 trigger_llm 的纯指令过滤规则（支持热重载配置）。
+        优先读取独立的 run/core_reply/trigger_filter.yaml，同时兼容旧版 config.yaml 中的 trigger_llm.ignore_* 字段。
+        命中时返回命中的规则描述，未命中返回 None。
+        """
+        raw = (text or "").strip()
+        if not raw:
+            return None
+
+        filter_cfg = self._load_trigger_filter_config()
+        llm_cfg = (getattr(getattr(self.cfg, "core_reply", None), "config", None) or {}).get("trigger_llm", {}) or {}
+
+        # 任一处显式关闭总开关即禁用过滤
+        if filter_cfg and not filter_cfg.get("enable", True):
+            return None
+        if "command_filter_enable" in llm_cfg and not llm_cfg.get("command_filter_enable", True):
+            return None
+
+        lowered = raw.casefold()
+
+        # 1. 精确匹配（ignore_exact）
+        ignore_exact = (
+            self._normalize_str_list(filter_cfg.get("ignore_exact"))
+            + self._normalize_str_list(llm_cfg.get("ignore_exact"))
+        )
+        for item in ignore_exact:
+            token = item.strip()
+            if token and lowered == token.casefold():
+                return f"exact:{token}"
+
+        # 2. 前缀匹配（ignore_prefixes，保留原有语义并忽略英文大小写）
+        ignore_prefixes = (
+            self._normalize_str_list(filter_cfg.get("ignore_prefixes"))
+            + self._normalize_str_list(llm_cfg.get("ignore_prefixes"))
+        )
+        for prefix in ignore_prefixes:
+            if prefix and lowered.startswith(prefix.casefold()):
+                return f"prefix:{prefix}"
+
+        # 3. 正则匹配（ignore_patterns）
+        ignore_patterns = (
+            self._normalize_str_list(filter_cfg.get("ignore_patterns"))
+            + self._normalize_str_list(llm_cfg.get("ignore_patterns"))
+        )
+        for compiled in self._get_compiled_ignore_patterns(ignore_patterns):
+            if compiled.search(raw):
+                return f"pattern:{compiled.pattern}"
+
+        return None
+
+    def is_ignored_command(self, text: str) -> bool:
+        return self.match_ignored_command(text) is not None
 
     async def check(
         self,
@@ -104,6 +212,12 @@ class TriggerChecker:
         # 私聊直接放行（如果配置允许）
         if is_private and self.private_trigger:
             return True, clean_text
+
+        # 群聊未 @bot 时，纯插件指令直接跳过 trigger_llm（避免重复触发）
+        matched_rule = self.match_ignored_command(text) or self.match_ignored_command(clean_text)
+        if matched_rule:
+            logger.debug(f"[TriggerChecker] 消息命中纯指令过滤规则 ({matched_rule})，跳过 trigger_llm: '{text}'")
+            return False, clean_text
 
         # 如果是群聊且启用了窗口聚合机制
         if group_id and self.window_enabled and self.window_duration > 0:
