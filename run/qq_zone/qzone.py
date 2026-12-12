@@ -610,8 +610,8 @@ def main(bot: ExtendBot, config: YAMLManager):
         else:
             sd_url_val = str(raw_sd_urls or "").strip()
 
-        # 1. 若配置 gptimage2 为主后端或开启了 接管sd / gptimage2画图，且具备 apikey，则作为同级后端调用 gptimage2_draw
-        if backend in ("gptimage2", "gptimage2_apollodorus", "gpt_official", "openai", "dalle") or gpt2_cfg.get("接管sd", False):
+        # 1. 若配置 gptimage2 为主后端或开启了 接管sd / gptimage2画图，则作为同级后端调用 gptimage2_draw
+        if backend in ("gptimage2", "gpt_official", "openai", "dalle") or gpt2_cfg.get("接管sd", False):
             try:
                 from run.ai_generated_art.service.gptimage2_client import gptimage2_draw
                 gpt_prompt = scene_hint or prompt

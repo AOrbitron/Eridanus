@@ -9,7 +9,6 @@ plugin_description = "ai绘画"
 
 _NATURAL_LANGUAGE_BACKENDS = {
     "gptimage2",
-    "gptimage2_apollodorus",
     "gpt_official",
     "openai",
     "dalle",

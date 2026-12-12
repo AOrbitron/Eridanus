@@ -251,7 +251,7 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
     自动根据配置文件中的 `文生图function_calling后端` 选择对应后端：
     - comfyui: 本地/远程 ComfyUI 节点绘图 (支持 Anima DiT 及主回复模型控制)
     - sd: Stable Diffusion WebUI API
-    - gptimage2 / gptimage2_apollodorus: apollodorus 版本的 gptimage2
+    - gptimage2: 标准 OpenAI Images API 图像生成后端
     - gpt_official: OpenAI 官方 DALL-E 接口
     - nano_banana / google官方nano_banana: Google 官方或第三方 Imagen/Gemini preview
     - novelai / novel_ai: NovelAI 绘图接口
@@ -274,7 +274,6 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
         "comfyui": "ComfyUI",
         "sd": "Stable Diffusion",
         "gptimage2": "GPT Image 2",
-        "gptimage2_apollodorus": "GPT Image 2 (Apollodorus)",
         "gpt_official": "OpenAI DALL-E",
         "nano_banana": "Google Nano Banana",
         "google官方nano_banana": "Google Nano Banana",
@@ -295,7 +294,7 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
                 await _call_comfyui(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
             elif backend == "sd":
                 await _call_sd(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
-            elif backend in ("gptimage2", "gptimage2_apollodorus", "gpt_official", "openai", "dalle"):
+            elif backend in ("gptimage2", "gpt_official", "openai", "dalle"):
                 await _call_gptimage2(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
             elif backend in ("nano_banana", "google官方nano_banana"):
                 await _call_nano_banana(bot, event, config, prompt)

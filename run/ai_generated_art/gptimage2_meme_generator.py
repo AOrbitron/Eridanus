@@ -244,10 +244,6 @@ def main(bot: ExtendBot, config: YAMLManager):
 
             # 配置获取
             api_config = config.ai_generated_art.config.get("gptimage2", {})
-            base_url = api_config.get("base_url", "http://api.apollodorus.xyz/v1")
-            apikey = api_config.get("apikey", "")
-            model = api_config.get("model", "gpt-image-2.5-flare")
-            resolution = api_config.get("sticker_resolution") or "1K"
             style_ref_path = api_config.get("sticker_style_ref") or "data/system/sticker_style_ref_16.png"
             max_retry = api_config.get("max_retry", 5)
             gif_mode = bool(api_config.get("sticker_gif_mode", False))
@@ -297,8 +293,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                             src_images,
                             p_txt,
                             config,
-                            aspect_ratio="1:1",
-                            resolution="1K",
+                            size="1024x1024",
                             max_retries=max_retry,
                             output_format="gif",
                         )
@@ -319,8 +314,7 @@ def main(bot: ExtendBot, config: YAMLManager):
                         src_images,
                         final_prompt,
                         config,
-                        aspect_ratio="1:1",
-                        resolution=resolution,
+                        size="1024x1024",
                         max_retries=max_retry,
                     )
                     async with aiofiles.open(grid_img_path, "rb") as f_grid:

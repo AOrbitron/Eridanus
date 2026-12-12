@@ -4,9 +4,9 @@
 
 功能：
 1. 全面遵循 OpenAI `/v1/images/generations` 与 `/v1/images/edits` 接口标准；
-2. 兼容响应体中的 `b64_json`（OpenAI / 翻译网关标准）与 `url`（历史中转兼容），
+2. 解析标准响应体中的 `b64_json` 与 `url`，
    统一落盘保存至 `data/pictures/cache/` 返回本地图片路径，方便聊天发送、QQ空间上传及表情包切分；
-3. 作为与 `comfyui` / `sd` 同级别的画图后端，支持 Bot 自拍与日常穿搭（融合 `bot_oc.png` 与衣橱 `WardrobeManager`）。
+3. 作为与 `comfyui` / `sd` 同级别的画图后端，支持 Bot 自拍与日常穿搭（融合 `oc.jpg`/`oc.png` 与衣橱 `WardrobeManager`）。
 """
 
 from __future__ import annotations
@@ -30,20 +30,14 @@ from run.ai_generated_art.service.gptimage2_prompt_optimizer import (
     resolve_bot_oc_path,
 )
 
-try:
-    from run.wardrobe.wardrobe_manager import get_wardrobe_manager
-except Exception:
-    get_wardrobe_manager = None
-
-
-_RATIO_TO_OPENAI_SIZE: Dict[str, Tuple[str, str]] = {
-    "1:1": ("1024x1024", "2048x2048"),
-    "3:4": ("1024x1365", "1536x2048"),
-    "4:3": ("1365x1024", "2048x1536"),
-    "2:3": ("1024x1536", "1365x2048"),
-    "3:2": ("1536x1024", "2048x1365"),
-    "9:16": ("1024x1792", "1152x2048"),
-    "16:9": ("1792x1024", "2048x1152"),
+_RATIO_TO_OPENAI_SIZE: Dict[str, str] = {
+    "1:1": "1024x1024",
+    "3:4": "1024x1365",
+    "4:3": "1365x1024",
+    "2:3": "1024x1536",
+    "3:2": "1536x1024",
+    "9:16": "1024x1792",
+    "16:9": "1792x1024",
 }
 
 
@@ -56,24 +50,18 @@ def get_gptimage2_config(config: Any) -> Dict[str, Any]:
 def resolve_openai_image_params(
     cfg: Dict[str, Any],
     aspect_ratio: Optional[str] = None,
-    resolution: Optional[str] = None,
     explicit_size: Optional[str] = None,
     output_format: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """将配置中的 aspect_ratio/resolution/quality 统一映射为 OpenAI 标准生图参数"""
-    ar = (aspect_ratio or cfg.get("aspect_ratio") or "1:1").strip()
-    res = str(resolution or cfg.get("resolution") or "1K").strip().upper()
-    raw_quality = str(cfg.get("quality") or "").strip().lower()
-
-    size = str(explicit_size or cfg.get("size") or "").strip()
+    """解析 OpenAI Images API 标准生图参数（size / quality / output_format / model）"""
+    size = str(explicit_size or "").strip()
+    if not size and aspect_ratio:
+        size = _RATIO_TO_OPENAI_SIZE.get(str(aspect_ratio).strip(), "")
     if not size:
-        pair = _RATIO_TO_OPENAI_SIZE.get(ar, ("1024x1024", "2048x2048"))
-        size = pair[1] if res in ("2K", "4K") else pair[0]
+        size = str(cfg.get("size") or "1024x1024").strip()
 
-    if raw_quality in ("low", "medium", "high", "standard", "hd", "auto"):
-        quality = raw_quality
-    else:
-        quality = "high" if res in ("2K", "4K") else "medium"
+    raw_quality = str(cfg.get("quality") or "").strip().lower()
+    quality = raw_quality if raw_quality in ("low", "medium", "high", "standard", "hd", "auto") else "medium"
 
     resolved_fmt = str(output_format or cfg.get("output_format") or "png").strip().lower()
     if resolved_fmt == "jpg":
@@ -82,12 +70,10 @@ def resolve_openai_image_params(
         resolved_fmt = "png"
 
     return {
-        "model": str(cfg.get("model") or "gpt-image-2.5-flare").strip(),
+        "model": str(cfg.get("model") or "gptfree-pool/gpt-image-2.6-sunburst").strip(),
         "size": size,
         "quality": quality,
         "output_format": resolved_fmt,
-        "aspect_ratio": ar,
-        "resolution": res,
     }
 
 
@@ -220,48 +206,12 @@ async def _load_image_bytes(src: Union[str, bytes, Path]) -> Tuple[str, bytes, s
     raise ValueError(f"无法读取参考图片路径或 URL: {src}")
 
 
-def _build_bot_prompt(prompt: str, config: Any, has_ref_image: bool = True) -> str:
-    """结合衣橱系统（WardrobeManager）当前穿搭与人设锚点组装自然语言绘画指令"""
-    bot_display_name = getattr(getattr(config, "common_config", None), "basic_config", {}).get("bot", "Bot")
-    cfg = get_gptimage2_config(config)
-    extra_prompt = cfg.get("extra_prompt", "")
-    character_anchor = cfg.get("character_anchor", "")
-
-    outfit_desc = ""
-    try:
-        wm = get_wardrobe_manager() if get_wardrobe_manager else None
-        if wm:
-            cur_outfit = wm.get_current_outfit() or {}
-            o_name = cur_outfit.get("name", "")
-            o_desc = cur_outfit.get("description") or cur_outfit.get("clothing_tags", "")
-            if o_name or o_desc:
-                outfit_desc = f"\n【当前着装参考（若描述未指定其他服饰则采用）】{o_name}：{o_desc}"
-    except Exception:
-        pass
-
-    ref_line = (
-        f"【角色参考】附图为{bot_display_name}的设定图，仅作为外貌参考（发色、瞳色、发型），请在保持角色辨识度的前提下进行完整重绘。\n"
-        if has_ref_image
-        else ""
-    )
-    return (
-        f"{ref_line}"
-        f"【角色特征锚点】{bot_display_name}{character_anchor}{outfit_desc}\n"
-        f"【绘制任务】根据以下描述绘制{bot_display_name}：{prompt}。\n"
-        f"必须为全新高分辨率绘制，而不是对原图进行模糊放大或机械拼贴。\n"
-        f"【细节要求】人物比例自然、表情生动，服装、手部与背景细节完整清晰。\n"
-        f"【画质要求】masterpiece, best quality, ultra detailed, sharp focus。\n"
-        f"【负面约束】no blur, no low resolution, no extra fingers, no distorted anatomy。\n"
-        f"【额外要求】{extra_prompt}"
-    )
-
-
 async def gptimage2_edit(
     image_sources: Union[str, bytes, Path, Sequence[Union[str, bytes, Path]]],
     prompt: str,
     config: Any,
+    size: Optional[str] = None,
     aspect_ratio: Optional[str] = None,
-    resolution: Optional[str] = None,
     max_retries: Optional[int] = None,
     background: Optional[str] = None,
     output_format: Optional[str] = None,
@@ -271,14 +221,16 @@ async def gptimage2_edit(
     返回本地保存的结果图片路径。
     """
     cfg = get_gptimage2_config(config)
-    base_url = (cfg.get("base_url") or "http://api.apollodorus.xyz/v1").rstrip("/")
+    base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise ValueError("未配置 gptimage2.base_url")
     apikey = str(cfg.get("apikey") or "").strip()
     timeout = float(cfg.get("timeout", 180))
     retries = int(max_retries if max_retries is not None else (cfg.get("max_retry") or 5))
     params = resolve_openai_image_params(
         cfg,
         aspect_ratio=aspect_ratio,
-        resolution=resolution,
+        explicit_size=size,
         output_format=output_format,
     )
 
@@ -350,14 +302,15 @@ async def gptimage2_draw(
     - 统一返回本地图片缓存路径。
     """
     cfg = get_gptimage2_config(config)
-    base_url = (cfg.get("base_url") or "http://api.apollodorus.xyz/v1").rstrip("/")
+    base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
+    if not base_url:
+        raise ValueError("未配置 gptimage2.base_url")
     apikey = str(cfg.get("apikey") or "").strip()
     timeout = float(cfg.get("timeout", 180))
     retries = int(cfg.get("max_retry") or 5)
 
     explicit_size = args.get("size") if isinstance(args, dict) else None
     ar = (args.get("aspect_ratio") or args.get("ar")) if isinstance(args, dict) else aspect_ratio
-    res_override = args.get("resolution") if isinstance(args, dict) else None
     fmt_override = args.get("output_format") if isinstance(args, dict) else None
 
     bot_oc = resolve_bot_oc_path(cfg) if is_about_bot else None
@@ -377,7 +330,6 @@ async def gptimage2_draw(
     params = resolve_openai_image_params(
         cfg,
         aspect_ratio=effective_ar,
-        resolution=res_override,
         explicit_size=explicit_size,
         output_format=fmt_override,
     )
@@ -387,8 +339,7 @@ async def gptimage2_draw(
             bot_oc,
             full_prompt,
             config,
-            aspect_ratio=params["aspect_ratio"],
-            resolution=params["resolution"],
+            size=params["size"],
             max_retries=retries,
             output_format=params["output_format"],
         )
