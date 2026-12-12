@@ -86,10 +86,14 @@ async def download_video(bot, event, config, url, type="audio", platform="youtub
                     if not video_options:
                         raise ValueError('视频下载地址为空')
                     for item in video_options:
+                        item_soft_type = item.get('soft_type') or link_prising_json.get('soft_type')
+                        dl_proxy = proxy if item_soft_type in {'x', 'youtube'} else None
                         video_json = await download_video_link_prising(
                             item['url'], item['type'], filepath='data/pictures/cache/',
-                            proxy=proxy, soft_type=item.get('soft_type') or link_prising_json.get('soft_type'),
+                            proxy=dl_proxy, soft_type=item_soft_type,
                             audio_url=item.get('audio_url', link_prising_json.get('audio_url')),
+                            video_backup_urls=item.get('backup_urls') or link_prising_json.get('video_backup_urls'),
+                            audio_backup_urls=item.get('audio_backup_urls') or link_prising_json.get('audio_backup_urls'),
                         )
                         if video_json['type'] == 'too_big':
                             return {"status": False, "reason": "文件过大"}

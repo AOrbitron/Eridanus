@@ -2,6 +2,7 @@ import os
 import asyncio
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -13,7 +14,7 @@ import aiofiles
 import httpx
 import requests
 from PIL import Image
-from .bili import bili_init
+from .bili import bili_init, download_b_file
 
 from .twitter_download import is_twitter_gif
 
@@ -114,14 +115,19 @@ async def download_video(url, proxy: str = None, ext_headers=None,filepath=None,
         headers = COMMON_HEADER.copy()  # 先复制 COMMON_HEADER
         headers.update(ext_headers)  # 然后更新 ext_headers
 
-    # 配置代理
+    # 配置代理：默认直连（trust_env=False），仅在显式传入 proxy 时使用代理
     client_config = {
         'headers': headers,
         'timeout': httpx.Timeout(60, connect=5.0),
-        'follow_redirects': True
+        'follow_redirects': True,
+        'trust_env': False,
     }
-    if proxy:
-        client_config['proxies'] = proxy
+    if isinstance(proxy, str) and proxy.strip():
+        sig_params = inspect.signature(httpx.AsyncClient.__init__).parameters
+        if 'proxy' in sig_params:
+            client_config['proxy'] = proxy.strip()
+        else:
+            client_config['proxies'] = proxy.strip()
 
     # 下载文件
     download_completed = False
@@ -240,22 +246,25 @@ async def download_img(url: str, path: str = '', proxy: str = None, session=None
 
 async def _convert_audio_to_mp3(audio_path):
     mp3_path = os.path.splitext(audio_path)[0] + '.mp3'
-    process = await asyncio.create_subprocess_exec(
+    cmd = [
         'ffmpeg', '-nostdin', '-y', '-i', audio_path,
         '-vn', '-codec:a', 'libmp3lame', '-q:a', '2', mp3_path,
-        stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.PIPE,
+    ]
+    result = await asyncio.to_thread(
+        subprocess.run,
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     )
-    _, stderr = await process.communicate()
-    if process.returncode != 0:
-        error = stderr.decode('utf-8', errors='replace').strip()
+    if result.returncode != 0:
+        error = (result.stderr or b'').decode('utf-8', errors='replace').strip()
         raise RuntimeError(f'ffmpeg 转换 MP3 失败: {error[-1000:]}')
     if not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) <= 0:
         raise FileNotFoundError(f'ffmpeg 未生成有效 MP3 文件: {mp3_path!r}')
     return mp3_path
 
 
-async def download_audio(url: str, path: str = '', proxy: str = None, headers=None, convert2mp3 = False, download_type = None) -> str:
+async def download_audio(url: str, path: str = '', proxy: str = None, headers=None, convert2mp3 = False, download_type = None, backup_urls = None) -> str:
     """流式下载音频文件并返回本地路径。
 
     音频链接通常是带查询参数的临时 CDN 地址，因此文件名只取 URL 路径部分。
@@ -263,13 +272,6 @@ async def download_audio(url: str, path: str = '', proxy: str = None, headers=No
     """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("音频下载地址不能为空")
-    if headers is None and download_type in ['bilibili']:
-        headers = {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
-                                  'AppleWebKit/537.36 (KHTML, like Gecko) '
-                                  'Chrome/100.0.4896.127 Safari/537.36',
-                    'referer': 'https://www.bilibili.com',
-                }
     parsed_url = urlparse(url)
     file_name = os.path.basename(parsed_url.path)
     if not file_name:
@@ -282,15 +284,26 @@ async def download_audio(url: str, path: str = '', proxy: str = None, headers=No
     path = path or os.getcwd()
     os.makedirs(path, exist_ok=True)
     full_path = os.path.join(path, file_name)
+
+    if download_type in ['bilibili']:
+        await download_b_file(url, full_path, proxy=proxy, backup_urls=backup_urls)
+        if convert2mp3 and not full_path.endswith('.mp3'):
+            full_path = await _convert_audio_to_mp3(full_path)
+        return full_path
+
     request_headers = headers or COMMON_HEADER
     client_config = {
         'headers': request_headers,
         'timeout': httpx.Timeout(60, connect=5.0),
         'follow_redirects': True,
+        'trust_env': False,
     }
-    if proxy:
-        # 项目依赖的 httpx 版本使用 ``proxies`` 参数（0.28 之前）。
-        client_config['proxies'] = proxy
+    if isinstance(proxy, str) and proxy.strip():
+        sig_params = inspect.signature(httpx.AsyncClient.__init__).parameters
+        if 'proxy' in sig_params:
+            client_config['proxy'] = proxy.strip()
+        else:
+            client_config['proxies'] = proxy.strip()
 
     download_completed = False
     try:

@@ -12,10 +12,121 @@ import asyncio
 from PIL import Image, ImageDraw, ImageFont
 import time
 from io import BytesIO
+import inspect
 import random
 import pprint
 import traceback
+from urllib.parse import urlparse, urlunparse
 #from run.streaming_media.service.bili_dynamic.data import *
+
+BILI_UPOS_FALLBACK_HOSTS = (
+    "upos-sz-mirrorcos.bilivideo.com",
+    "upos-sz-mirrorali.bilivideo.com",
+    "upos-sz-mirrorhw.bilivideo.com",
+    "upos-sz-mirror08c.bilivideo.com",
+)
+
+_BILI_FRAGILE_HOST_MARKERS = (
+    ".mcdn.bilivideo.cn",
+    ".szbdyd.com",
+    ".pcdn.",
+    "akamaized.net",
+    "mirrorcosov.bilivideo.com",
+    "mirroraliov.bilivideo.com",
+    "mirrorhwov.bilivideo.com",
+)
+
+
+def _is_fragile_bili_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return True
+        if parsed.port not in (None, 80, 443):
+            return True
+        if any(marker in host for marker in _BILI_FRAGILE_HOST_MARKERS):
+            return True
+        if host.startswith("xy") and host.endswith(".bilivideo.cn"):
+            return True
+        return False
+    except Exception:
+        return True
+
+
+def _is_swappable_upos_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if "/upgcxcode/" in path or "/v1/resource/" in path:
+            return True
+        return host.endswith((".bilivideo.com", ".bilivideo.cn", ".akamaized.net")) and "upos" in host
+    except Exception:
+        return False
+
+
+def build_bili_candidate_urls(url, backup_urls=None) -> list[str]:
+    """整理并排序 B 站媒体下载候选 URL：优先官方标准端口节点，追加备用节点与 UPOS 镜像回退。"""
+    raw_urls = []
+    if isinstance(url, (list, tuple)):
+        raw_urls.extend(url)
+    elif isinstance(url, str):
+        raw_urls.append(url)
+    if isinstance(backup_urls, (list, tuple)):
+        raw_urls.extend(backup_urls)
+    elif isinstance(backup_urls, str):
+        raw_urls.append(backup_urls)
+
+    deduped = []
+    seen = set()
+    for u in raw_urls:
+        if isinstance(u, str):
+            u = u.strip()
+            if u and u not in seen:
+                seen.add(u)
+                deduped.append(u)
+
+    preferred = [u for u in deduped if not _is_fragile_bili_url(u)]
+    fragile = [u for u in deduped if _is_fragile_bili_url(u)]
+
+    # 生成官方 UPOS 镜像兜底（解决 PCDN 连不上 / 海外节点 567 / Akamai 403）
+    mirror_fallbacks = []
+    # 优先选非 PCDN 的模板 URL（查询参数更兼容 UPOS 节点）
+    template_sources = [u for u in (preferred + fragile) if _is_swappable_upos_url(u)]
+    if template_sources:
+        template = template_sources[0]
+        parsed = urlparse(template)
+        for mirror_host in BILI_UPOS_FALLBACK_HOSTS:
+            swapped = urlunparse(parsed._replace(scheme="https", netloc=mirror_host))
+            if swapped not in seen:
+                seen.add(swapped)
+                mirror_fallbacks.append(swapped)
+
+    # 顺序：已有稳定官方节点 -> UPOS 镜像兜底 -> PCDN/海外/不稳定节点
+    if preferred:
+        return preferred + fragile + mirror_fallbacks
+    return mirror_fallbacks + fragile
+
+
+def _make_bili_client_kwargs(proxy=None, ipv4_only: bool = False) -> dict:
+    proxy_str = proxy.strip() if isinstance(proxy, str) else ""
+    kwargs = {
+        "follow_redirects": True,
+        "trust_env": False,
+        "timeout": httpx.Timeout(60.0, connect=12.0, read=60.0),
+    }
+    if proxy_str:
+        sig_params = inspect.signature(httpx.AsyncClient.__init__).parameters
+        if "proxy" in sig_params:
+            kwargs["proxy"] = proxy_str
+        else:
+            kwargs["proxies"] = proxy_str
+    elif ipv4_only:
+        kwargs["transport"] = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=1)
+    else:
+        kwargs["transport"] = httpx.AsyncHTTPTransport(retries=1)
+    return kwargs
 
 
 async def bili_init():
@@ -115,36 +226,83 @@ def draw_video_thumbnail():
     template.save(output_path)
     #template.show()
 
-async def download_b_file(url, full_file_name, progress_callback=None,proxy=None):
+async def download_b_file(url, full_file_name, progress_callback=None, proxy=None, backup_urls=None):
     """
-        下载视频文件和音频文件
-    :param url:
-    :param full_file_name:
-    :param progress_callback:
-    :return:
+        下载视频文件和音频文件（自动处理 B 站 PCDN/海外节点连接失败、IPv4/IPv6 与代理异常）
+    :param url: 主下载地址（字符串或候选 URL 列表）
+    :param full_file_name: 本地保存路径
+    :param progress_callback: 可选进度回调
+    :param proxy: 可选代理地址
+    :param backup_urls: 可选备用下载地址列表
+    :return: full_file_name
     """
     BILIBILI_HEADER = {
         'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.127 '
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 '
             'Safari/537.36',
-        'referer': 'https://www.bilibili.com',
+        'Referer': 'https://www.bilibili.com/',
     }
-    if not isinstance(url, str) or not url.strip():
+    candidates = build_bili_candidate_urls(url, backup_urls=backup_urls)
+    if not candidates:
         raise ValueError("B站视频或音频下载地址为空")
-    async with httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(local_address="0.0.0.0"),proxy=proxy) as client:
-        async with client.stream("GET", url, headers=BILIBILI_HEADER, timeout=60) as resp:
-            resp.raise_for_status()
-            current_len = 0
-            total_len = int(resp.headers.get('content-length', 0))
-            #print(total_len)
-            async with aiofiles.open(full_file_name, "wb") as f:
-                async for chunk in resp.aiter_bytes():
-                    current_len += len(chunk)
-                    await f.write(chunk)
-                    #print(f'{current_len} bytes downloaded')
-                    #print(f'下载进度：{round(current_len / total_len, 3)}')
-                    #progress_callback(f'下载进度：{round(current_len / total_len, 3)}')
-    return full_file_name
+
+    # 默认严格直连（trust_env=False，不读取系统/环境变量代理），仅在显式传入 proxy 时优先走代理
+    explicit_proxy = proxy.strip() if isinstance(proxy, str) and proxy.strip() else None
+    if explicit_proxy:
+        strategies = [
+            ("proxy", {"proxy": explicit_proxy, "ipv4_only": False}),
+            ("direct", {"proxy": None, "ipv4_only": False}),
+            ("direct_ipv4", {"proxy": None, "ipv4_only": True}),
+        ]
+    else:
+        strategies = [
+            ("direct", {"proxy": None, "ipv4_only": False}),
+            ("direct_ipv4", {"proxy": None, "ipv4_only": True}),
+        ]
+
+    parent_dir = os.path.dirname(full_file_name)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    last_error = None
+    saw_direct_connect_error = False
+    for strategy_name, strategy_cfg in strategies:
+        if strategy_name == "direct_ipv4" and not saw_direct_connect_error:
+            continue
+        client_kwargs = _make_bili_client_kwargs(**strategy_cfg)
+        async with httpx.AsyncClient(**client_kwargs) as client:
+            for candidate_url in candidates:
+                download_completed = False
+                try:
+                    async with client.stream("GET", candidate_url, headers=BILIBILI_HEADER) as resp:
+                        resp.raise_for_status()
+                        current_len = 0
+                        total_len = int(resp.headers.get('content-length') or 0)
+                        async with aiofiles.open(full_file_name, "wb") as f:
+                            async for chunk in resp.aiter_bytes():
+                                if chunk:
+                                    current_len += len(chunk)
+                                    await f.write(chunk)
+                        if current_len <= 0:
+                            raise IOError(f"B站媒体响应体为空: {urlparse(candidate_url).netloc}")
+                        if total_len > 0 and current_len < total_len:
+                            raise IOError(f"B站媒体下载不完整 ({current_len}/{total_len})")
+                        download_completed = True
+                    return full_file_name
+                except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+                    if strategy_name == "direct":
+                        saw_direct_connect_error = True
+                    last_error = e
+                except Exception as e:
+                    last_error = e
+                finally:
+                    if not download_completed and os.path.isfile(full_file_name):
+                        try:
+                            os.remove(full_file_name)
+                        except OSError:
+                            pass
+
+    raise last_error if last_error is not None else RuntimeError("B站媒体下载失败")
 
 def download_and_process_image(image_url, save_path):
     """
@@ -314,21 +472,22 @@ async def fetch_latest_dynamic_id_api(uid):
     return dy_id_1,dy_id_2
 
 
-async def download_b(video_url,audio_url,video_id,filepath=None,proxy=None):
-    if video_id is None or not video_id:video_id='default'
-    if not isinstance(video_url, str) or not video_url.strip():
+async def download_b(video_url, audio_url, video_id, filepath=None, proxy=None, video_backup_urls=None, audio_backup_urls=None):
+    if video_id is None or not video_id:
+        video_id = 'default'
+    if not build_bili_candidate_urls(video_url, backup_urls=video_backup_urls):
         raise ValueError("B站视频下载地址为空")
     if filepath is None:
         raise ValueError("视频保存路径不能为空")
     os.makedirs(filepath, exist_ok=True)
-    path = filepath  + str(video_id)
+    path = filepath + str(video_id)
     #print('start video downloading')
     download_tasks = [
-        download_b_file(video_url, f"{path}-video.m4s",proxy=proxy)
+        download_b_file(video_url, f"{path}-video.m4s", proxy=proxy, backup_urls=video_backup_urls)
     ]
-    if isinstance(audio_url, str) and audio_url.strip():
+    if build_bili_candidate_urls(audio_url, backup_urls=audio_backup_urls):
         download_tasks.append(
-            download_b_file(audio_url, f"{path}-audio.m4s",proxy=proxy)
+            download_b_file(audio_url, f"{path}-audio.m4s", proxy=proxy, backup_urls=audio_backup_urls)
         )
     await asyncio.gather(*download_tasks)
     await merge_file_to_mp4(f"{path}-video.m4s", f"{path}-audio.m4s", f"{path}-res.mp4")

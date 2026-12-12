@@ -107,6 +107,8 @@ async def call_bili_download_video(bot, event, config, type_download='video'):
                 return await download_video_link_prising(
                     item['url'], item['type'], filepath='data/pictures/cache/', proxy=proxy,
                     soft_type=soft_type, audio_url=item.get('audio_url', audio_url),
+                    video_backup_urls=item.get('backup_urls') or json_linking.get('video_backup_urls'),
+                    audio_backup_urls=item.get('audio_backup_urls') or json_linking.get('audio_backup_urls'),
                 )
 
             if len(video_options) == 1:
@@ -170,7 +172,8 @@ async def call_bili_download_video(bot, event, config, type_download='video'):
             else:
                 audio_path = await download_audio(
                     audio_url, path='data/pictures/cache/', proxy=proxy, convert2mp3=True,
-                    download_type=json_linking.get('soft_type'))
+                    download_type=json_linking.get('soft_type'),
+                    backup_urls=json_linking.get('audio_backup_urls'))
             if not audio_path or not os.path.isfile(audio_path) or os.path.getsize(audio_path) <= 0:
                 raise FileNotFoundError(f'音频下载未生成有效文件: {audio_path!r}')
             await bot.send(event, File(file=audio_path))

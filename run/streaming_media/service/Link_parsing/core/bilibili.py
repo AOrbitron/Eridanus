@@ -30,7 +30,7 @@ from bilibili_api import dynamic
 from bilibili_api import login_v2, sync, search, user
 from bilibili_api.opus import Opus
 from bilibili_api.video import VideoDownloadURLDataDetecter, VideoQuality
-from .bili import bili_init, av_to_bv, download_b, info_search_bili
+from .bili import bili_init, av_to_bv, download_b, info_search_bili, build_bili_candidate_urls
 from .twitter_download import download_twitter_media
 from .common import name_qq_list, card_url_list, add_append_img, download_video, get_file_size_mb, download_img
 
@@ -53,7 +53,7 @@ async def get_dominant_color(img_url, absorb_color=False, k=4, image_resize=(100
                    'label_color': (251, 114, 153, 255)}
     if absorb_color is False or img_url is None:
         return return_json
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
         resp = await client.get(img_url)
         resp.raise_for_status()
     image = PilImage.open(BytesIO(resp.content))
@@ -168,7 +168,7 @@ async def bilibili(url, filepath=None, is_twice=None, type=None, credential_bili
     if "b23.tv" in url or "bili2233.cn" in url or "QQ小程序" in url:
         b_short_url = re.search(b_short_rex, url.replace("\\", ""))[0]
         # logger.info(f'b_short_url:{b_short_url}')
-        resp = httpx.get(b_short_url, follow_redirects=True)
+        resp = httpx.get(b_short_url, follow_redirects=True, trust_env=False)
         url: str = str(resp.url)
         # print(f'url:{url}')
     # AV/BV处理
@@ -589,6 +589,40 @@ async def bilibili(url, filepath=None, is_twice=None, type=None, credential_bili
     # pprint.pprint(download_url_data)
     detecter = VideoDownloadURLDataDetecter(download_url_data)
     streams = detecter.detect()
+    # 收集每个流对应的 backupUrl / backup_url，避免主地址为不可达 PCDN/海外节点时直接失败
+    backup_url_map = {}
+    raw_play_data = download_url_data.get("video_info") or download_url_data
+    dash_data = raw_play_data.get("dash") if isinstance(raw_play_data, dict) else None
+    if isinstance(dash_data, dict):
+        for group_key in ("video", "audio"):
+            for item in dash_data.get(group_key) or []:
+                if not isinstance(item, dict):
+                    continue
+                primary = item.get("baseUrl") or item.get("base_url")
+                backups = item.get("backupUrl") or item.get("backup_url") or []
+                if isinstance(primary, str) and primary:
+                    backup_url_map[primary] = [u for u in backups if isinstance(u, str) and u.strip()]
+        for extra_key in ("flac", "dolby"):
+            extra = dash_data.get(extra_key)
+            if isinstance(extra, dict):
+                extra_audio = extra.get("audio")
+                extra_items = extra_audio if isinstance(extra_audio, list) else ([extra_audio] if isinstance(extra_audio, dict) else [])
+                for item in extra_items:
+                    if not isinstance(item, dict):
+                        continue
+                    primary = item.get("baseUrl") or item.get("base_url")
+                    backups = item.get("backupUrl") or item.get("backup_url") or []
+                    if isinstance(primary, str) and primary:
+                        backup_url_map[primary] = [u for u in backups if isinstance(u, str) and u.strip()]
+    durl_list = raw_play_data.get("durl") if isinstance(raw_play_data, dict) else None
+    if isinstance(durl_list, list):
+        for item in durl_list:
+            if not isinstance(item, dict):
+                continue
+            primary = item.get("url")
+            backups = item.get("backup_url") or item.get("backupUrl") or []
+            if isinstance(primary, str) and primary:
+                backup_url_map[primary] = [u for u in backups if isinstance(u, str) and u.strip()]
     # pprint.pprint(streams)
     # 这里获取的视频链接最高不超过1080P
     try:
@@ -608,7 +642,12 @@ async def bilibili(url, filepath=None, is_twice=None, type=None, credential_bili
             elif hasattr(stream, 'audio_quality') and audio_url is None:
                 audio_url = stream.url
             if video_url and audio_url: break
-        json_check['video_url'], json_check['audio_url'] = video_url, audio_url
+        video_candidates = build_bili_candidate_urls(video_url, backup_urls=backup_url_map.get(video_url))
+        audio_candidates = build_bili_candidate_urls(audio_url, backup_urls=backup_url_map.get(audio_url))
+        json_check['video_url'] = video_candidates[0] if video_candidates else False
+        json_check['video_backup_urls'] = video_candidates[1:] if len(video_candidates) > 1 else []
+        json_check['audio_url'] = audio_candidates[0] if audio_candidates else None
+        json_check['audio_backup_urls'] = audio_candidates[1:] if len(audio_candidates) > 1 else []
     except Exception as e:
         json_check['video_url'] = False
     context += f'[title]{video_title}[/title]\n[des]{video_desc} [/des]'
@@ -653,6 +692,8 @@ async def download_video_link_prising(
         proxy=None,
         soft_type=None,
         audio_url=None,
+        video_backup_urls=None,
+        audio_backup_urls=None,
 ):
     """按传入的视频 URL、媒体类型和平台类型在本地下载，返回路径与大小分类。"""
     if filepath is None: filepath = filepath_init
@@ -668,6 +709,8 @@ async def download_video_link_prising(
         video_path = await download_b(
             url, audio_url, uuid.uuid4().hex,
             filepath=os.path.join(filepath, ''), proxy=proxy,
+            video_backup_urls=video_backup_urls,
+            audio_backup_urls=audio_backup_urls,
         )
     elif soft_type == 'youtube':
         from run.streaming_media.service.Link_parsing.core.youtube import extract_youtube_video_id
