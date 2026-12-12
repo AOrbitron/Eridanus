@@ -109,7 +109,7 @@ def build_declarations(cfg=None):
         },
         {
             "name": "text2img",
-            "description": f"AI文生图，仅用于无原图时从零生成新图或{current_bot_name}自拍。改图/修图请用 image_edit，勿用此工具。",
+            "description": f"AI文生图，仅用于无原图时从零生成新图或{current_bot_name}自拍。改图/修图请用 image_edit，勿用此工具。在调用本工具的同时，需调用 call_change_outfit 工具更新衣橱中的当前穿着",
             "parameters": {
                 "type": "object",
                 "properties": {
