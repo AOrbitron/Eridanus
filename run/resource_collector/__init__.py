@@ -38,18 +38,19 @@ function_declarations=[
     },
     {
         "name": "call_asmr",
-        "description": "发送asmr助眠音频",
+        "description": "ASMR助眠音频：hotest热门、random随机、latest最新、search关键词搜索、download按RJ号或链接下载打包zip",
         "parameters": {
             "type": "object",
             "properties": {
                 "mode": {
-                    "type": "string", "enum": ["hotest", "random", "latest"], "description": "热门/随机/最新"
-                }
+                    "type": "string",
+                    "enum": ["hotest", "random", "latest", "search", "download"],
+                    "description": "模式"
+                },
+                "query": {"type": "string", "description": "搜索关键词(search必填)"},
+                "rj_id": {"type": "string", "description": "RJ号或asmr.one链接(download必填)"}
             },
-            "required": [
-                "mode"
-            ]
-
+            "required": ["mode"]
         }
     },
     {

@@ -3,11 +3,8 @@
 AI 图片生成检测服务（面向低配 2H2G 服务器的轻量云端 + 元数据直检方案）
 1. 本地 0 成本元数据直检（SD WebUI PNGInfo / ComfyUI workflow / NovelAI 隐写 / C2PA）
 2. Sightengine `models=genai`：本地下载图片字节后通过 POST multipart 上传，规避海外拉取 QQ 图床失败
-3. AnimeTrace 二次元辅助交叉判断，与 Sightengine 并发执行
 """
 
-import asyncio
-import gzip
 import io
 import json
 import os
@@ -19,7 +16,6 @@ from PIL import ExifTags, Image as PILImage
 
 from framework_common.utils.system_logger import get_logger
 from framework_common.utils.utils import get_local_file_path, is_local_file_path
-from run.basic_plugin.service.imgae_search.anime_trace import anime_trace
 
 logger = get_logger(__name__)
 
@@ -404,7 +400,7 @@ async def detect_ai_image(img_source: str, config: Any) -> Dict[str, Any]:
     """
     统一 AI 图片检测管线（2H2G 轻量模式）：
     1. 一次性下载图片字节并先跑 0 成本元数据直检（命中则直接确认，省去 Sightengine 额度）
-    2. 未命中元数据时并发调用 Sightengine (POST media) 与 AnimeTrace
+    2. 未命中元数据时调用 Sightengine (POST media)
     3. 输出适合 QQ 直接展示的 `text` 与适合 core_reply 函数调用的 `llm_msg`
     """
     proxy = _get_configured_proxy(config)
@@ -446,62 +442,42 @@ async def detect_ai_image(img_source: str, config: Any) -> Dict[str, Any]:
             "ai_probability": 100.0,
             "metadata_hit": meta,
             "sightengine": None,
-            "animetrace": None,
             "text": text,
             "llm_msg": llm_msg,
         }
 
-    # 2. 并发执行 Sightengine 与 AnimeTrace
-    async def _run_sightengine():
-        if not api_user or not api_secret:
-            return {"ok": False, "skipped": True, "error": "未配置 Sightengine 凭据"}
-        if image_bytes is None:
-            return {"ok": False, "skipped": False, "error": download_err or "图片下载失败"}
-        return await aiArtModerate_detail(
-            img_source,
-            api_user,
-            api_secret,
-            image_bytes=image_bytes,
-            filename=filename,
-            content_type=content_type,
-            proxy=proxy,
-            include_deepfake=include_deepfake,
-        )
-
-    async def _run_animetrace():
-        res = await anime_trace(img_source)
-        if isinstance(res, (list, tuple)) and len(res) >= 3 and isinstance(res[2], bool):
-            return {"ok": True, "is_ai": bool(res[2])}
-        return {"ok": False, "error": "AnimeTrace 未返回有效结果"}
-
-    se_res, at_res = await asyncio.gather(_run_sightengine(), _run_animetrace(), return_exceptions=True)
-
-    if isinstance(se_res, Exception):
-        logger.warning("[aiArtModerate] Sightengine 调用失败: %s", se_res)
-        se_info: Dict[str, Any] = {"ok": False, "skipped": False, "error": str(se_res)}
+    # 2. 调用 Sightengine
+    if not api_user or not api_secret:
+        se_info: Dict[str, Any] = {"ok": False, "skipped": True, "error": "未配置 Sightengine 凭据"}
+    elif image_bytes is None:
+        se_info = {"ok": False, "skipped": False, "error": download_err or "图片下载失败"}
     else:
-        se_info = se_res
-
-    if isinstance(at_res, Exception):
-        logger.warning("[aiArtModerate] AnimeTrace 调用失败: %s", at_res)
-        at_info: Dict[str, Any] = {"ok": False, "error": str(at_res)}
-    else:
-        at_info = at_res
+        try:
+            se_info = await aiArtModerate_detail(
+                img_source,
+                api_user,
+                api_secret,
+                image_bytes=image_bytes,
+                filename=filename,
+                content_type=content_type,
+                proxy=proxy,
+                include_deepfake=include_deepfake,
+            )
+        except Exception as exc:
+            logger.warning("[aiArtModerate] Sightengine 调用失败: %s", exc)
+            se_info = {"ok": False, "skipped": False, "error": str(exc)}
 
     # 3. 汇总综合结论与展示文本
     lines = ["【AI 图片检测】"]
     llm_parts: List[str] = []
     verdict = "检测失败"
     ai_prob: Optional[float] = None
-    any_ok = False
+    ok = False
 
     if se_info.get("ok"):
-        any_ok = True
+        ok = True
         ai_prob = float(se_info["percent"])
         verdict = str(se_info["verdict"])
-        # 若 Sightengine 分数较低但 AnimeTrace 二次元模型明确检出 AI，给出补充提示
-        if ai_prob < 60.0 and at_info.get("ok") and at_info.get("is_ai") is True:
-            verdict = "疑似 AI 二次元插画（建议结合画风细节复核）"
 
         lines.append(f"综合结论：{verdict}")
         se_line = f"Sightengine：AI 生成概率 {ai_prob:.1f}%"
@@ -524,35 +500,21 @@ async def detect_ai_image(img_source: str, config: Any) -> Dict[str, Any]:
             )
     else:
         if se_info.get("skipped"):
+            verdict = "未检测到 AI 元数据，且未配置 Sightengine"
+            lines.append(f"综合结论：{verdict}")
             lines.append("Sightengine：未配置（可在 ai_generated_art/config.yaml 填写 sightengine 凭据）")
-            llm_parts.append("Sightengine 未配置")
+            llm_parts.append("未命中 AI 元数据，且未配置 Sightengine")
         else:
+            lines.append("综合结论：检测失败，请稍后重试或检查网络与 Sightengine 配置")
             lines.append(f"Sightengine：检测失败（{se_info.get('error', '未知错误')}）")
             llm_parts.append(f"Sightengine 调用失败：{se_info.get('error', '未知错误')}")
 
-    if at_info.get("ok"):
-        any_ok = True
-        is_ai_anime = bool(at_info["is_ai"])
-        at_label = "疑似 AI 作品" if is_ai_anime else "未检出 AI 特征"
-        lines.append(f"AnimeTrace(仅二次元参考)：{at_label}")
-        llm_parts.append(f"AnimeTrace(仅针对二次元插画，写实图不适用) 结果：{at_label}")
-        if not se_info.get("ok"):
-            verdict = "疑似 AI 作品（仅 AnimeTrace 参考）" if is_ai_anime else "暂未检出 AI 特征（仅 AnimeTrace 参考）"
-            lines.insert(1, f"综合结论：{verdict}")
-    else:
-        lines.append("AnimeTrace(仅二次元参考)：调用失败或限流")
-        llm_parts.append("AnimeTrace 调用失败")
-
-    if not any_ok:
-        lines.insert(1, "综合结论：检测失败，请稍后重试或检查网络与 Sightengine 配置")
-
     return {
-        "ok": any_ok,
+        "ok": ok,
         "verdict": verdict,
         "ai_probability": ai_prob,
         "metadata_hit": meta,
         "sightengine": se_info,
-        "animetrace": at_info,
         "text": "\n".join(lines),
         "llm_msg": "；".join(llm_parts),
     }

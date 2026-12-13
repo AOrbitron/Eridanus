@@ -6,8 +6,8 @@ z_library:       #填你的zlib账号，此功能需要开启代理。
   download_operate_level: 998  #书籍下载所需等级
 asmr:
   with_url: false  #是否附带同作品集其他作品的url
-  with_file: false #是否合并并发送音频文件
-  max_merge_file_num: 10 #最大合并文件数
+  with_file: false #是否打包压缩并发送音频ZIP文件
+  max_merge_file_num: 10 #最大打包音轨文件数
   gray_layer: true #是否开启灰度图功能
   asmr_level: 0
 

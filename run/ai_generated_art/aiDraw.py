@@ -23,7 +23,6 @@ from run.ai_generated_art.service.aiDraw import n4, n3, SdDraw0, getloras, getch
     SdmaskDraw, getsampler, getscheduler, interrupt, skipsd, SdOutpaint, get_img_info, aiArtModerate
 from run.ai_generated_art.service.wildcard import get_available_wildcards, replace_wildcards
 from framework_common.utils.utils import download_img, url_to_base64, parse_arguments, get_img, delay_recall
-from run.basic_plugin.service.imgae_search.anime_trace import anime_trace
 
 turn = 0
 UserGet = {}

@@ -14,8 +14,15 @@ from developTools.utils.logger import get_logger
 from framework_common.database_util.User import get_user
 from framework_common.framework_util.yamlLoader import YAMLManager
 from framework_common.utils.PDFEncrypt import AsyncPDFEncryptor
-from run.resource_collector.service.asmr.asmr100 import random_asmr_100, latest_asmr_100, choose_from_latest_asmr_100, \
-    choose_from_hotest_asmr_100
+from run.resource_collector.service.asmr.asmr100 import (
+    random_asmr_100,
+    latest_asmr_100,
+    choose_from_latest_asmr_100,
+    choose_from_hotest_asmr_100,
+    search_asmr_100,
+    parse_from_asmr_id,
+    package_asmr_audio_zip,
+)
 from run.resource_collector.service.jmComic.jmComic import (
     JM_search, JM_search_week, JM_search_month,
     JM_ranking_week, JM_ranking_today,get_jm_name,
@@ -25,7 +32,7 @@ from run.resource_collector.service.jmComic.jmComic import (
 from run.resource_collector.service.zLibrary.zLib import search_book, download_book
 from run.resource_collector.service.zLibrary.zLibrary import Zlibrary
 from framework_common.utils.random_str import random_str
-from framework_common.utils.utils import download_file, merge_audio_files, download_img, delay_recall
+from framework_common.utils.utils import download_file, download_img, delay_recall
 import os
 
 logger=get_logger()
@@ -194,162 +201,303 @@ async def zlib_book(
     return {"status": "failed", "message": f"不支持的 action: {action}"}
 
 
-async def call_asmr(bot, event, config, try_again=False, mode="random"):
+async def download_and_pack_asmr_zip(work_info: dict, config, max_files: int = None) -> str:
+    """并发下载 ASMR 音轨（不限制单一扩展名、不再合并音频）并打包为单个 ZIP 文件，自动清理临时音轨目录。"""
+    asmr_cfg = config.resource_collector.config.get("asmr", {})
+    proxy = config.common_config.basic_config.get("proxy", {}).get("http_proxy") or None
+    limit = int(max_files if max_files is not None else asmr_cfg.get("max_merge_file_num", 10))
+    media_list = (work_info.get("media_urls") or [])[: max(1, limit)]
+    if not media_list:
+        raise ValueError("该 ASMR 作品没有可下载的音频轨道")
+
+    tmp_dir = os.path.abspath(os.path.join("data", "voice", "cache", f"asmr_{random_str()}"))
+    os.makedirs(tmp_dir, exist_ok=True)
+    sem = asyncio.Semaphore(3)
+
+    async def _dl_one(idx: int, track):
+        url, raw_name = track[0], track[1]
+        clean_name = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(raw_name or f"track_{idx}.mp3")).strip(" .")
+        if not clean_name:
+            clean_name = f"track_{idx}.mp3"
+        dest = os.path.join(tmp_dir, f"{idx:02d}_{clean_name}")
+        async with sem:
+            return await download_file(url, dest, proxy)
+
+    try:
+        results = await asyncio.gather(
+            *(_dl_one(idx, tr) for idx, tr in enumerate(media_list, 1)),
+            return_exceptions=True,
+        )
+        file_paths = [
+            p for p in results
+            if isinstance(p, str) and os.path.isfile(p) and os.path.getsize(p) > 0
+        ]
+        if not file_paths:
+            errs = [str(x) for x in results if isinstance(x, Exception)]
+            raise RuntimeError(f"所有音轨下载失败: {errs[:2]}")
+
+        loop = asyncio.get_running_loop()
+        source_id = str(work_info.get("source_id") or (f"RJ{work_info['id']}" if work_info.get("id") else ""))
+        zip_path = await loop.run_in_executor(
+            None,
+            package_asmr_audio_zip,
+            file_paths,
+            os.path.abspath(os.path.join("data", "voice", "cache")),
+            work_info.get("title") or source_id or "asmr",
+            source_id,
+        )
+        return zip_path
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+async def call_asmr(
+    bot,
+    event,
+    config,
+    try_again=False,
+    mode="random",
+    query: str = "",
+    rj_id: str = "",
+):
     user_info = await get_user(event.user_id)
-    if user_info.permission >= config.resource_collector.config["asmr"]["asmr_level"]:
-        bot.logger.info("asmr start")
-        try:
-            if mode == "random":
-                r = await random_asmr_100(proxy=config.common_config.basic_config["proxy"]["http_proxy"])
-            elif mode == "latest":
-                r = await choose_from_latest_asmr_100(proxy=config.common_config.basic_config["proxy"]["http_proxy"])
-            elif mode == "hotest":
-                r = await choose_from_hotest_asmr_100(proxy=config.common_config.basic_config["proxy"]["http_proxy"])
-
-            media_list = r.get('media_urls') or []
-            selected_track = random.choice(media_list) if media_list else None
-
-            # 判断是否为 Telegram / WebUI / Android 等无审核限制平台
-            adapter_src = getattr(event, "adapter_source", None)
-            if not adapter_src and hasattr(event, "group_id"):
-                gid_s = str(event.group_id)
-                if gid_s.startswith("11111"):
-                    adapter_src = "telegram"
-                elif gid_s == "222222":
-                    adapter_src = "android"
-                elif gid_s == "879886836":
-                    adapter_src = "webui"
-            is_unrestricted = adapter_src in ("telegram", "webui", "android")
-
-            # 1. Card 卡片发送（仅 QQ 端支持 Card，TG/WebUI 非 QQ 环境跳过 Card，避免报错）
-            if not is_unrestricted and selected_track:
-                try:
-                    await bot.send(event, Card(audio=selected_track[0], title=selected_track[1], image=r['mainCoverUrl']))
-                except Exception as card_err:
-                    bot.logger.warning(f"Card 发送失败，将通过图文下发: {card_err}")
-
-            # 2. 封鍢图片下载：TG/WebUI/Android 下强制关闭灰度图（gray_layer=False），发送高清原图
-            use_gray = False if is_unrestricted else bool(config.resource_collector.config["asmr"]["gray_layer"])
-            try:
-                img = await download_img(
-                    r['mainCoverUrl'],
-                    f"data/pictures/cache/{random_str()}.png",
-                    use_gray,
-                    proxy=config.common_config.basic_config["proxy"]["http_proxy"]
-                )
-            except Exception as e:
-                bot.logger.error(f"download_img error:{e}")
-                img = r['mainCoverUrl']
-
-            forward_list = []
-            audio_info_suffix = f"\n\n🎧 推荐音轨: {selected_track[1]}\n🔗 播放直链: {selected_track[0]}" if selected_track else ""
-            summary_text = f"ASMR\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}{audio_info_suffix}"
-
-            # 在 Telegram / WebUI 等环境中，直接下发图文（TG 不支持 QQ 合并转发 Node）
-            if is_unrestricted:
-                await bot.send(event, [Text(summary_text), Image(file=img)])
-            elif config.resource_collector.config["asmr"]["with_url"]:
-                forward_list.append(Node(content=[Text(summary_text), Image(file=img)]))
-            else:
-                await bot.send(event, [Text(summary_text), Image(file=img)])
-
-            file_paths = []
-            safe_title = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', r['title']).strip('. ')
-            if media_list:
-                ext = media_list[0][1].split('.')[-1].split('?')[0]
-                main_path = f"data/voice/cache/{safe_title}.{ext}"
-                metype = ext
-
-                for track in media_list:
-                    clean_name = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', track[1]).strip('. ')
-                    i_ext = clean_name.split('.')[-1].split('?')[0]
-                    if i_ext != metype or len(file_paths) >= config.resource_collector.config["asmr"]["max_merge_file_num"]:
-                        bot.logger.error(f"audio type change:{clean_name}")
-                        break
-                    if config.resource_collector.config["asmr"]["with_file"]:
-                        path = f"data/voice/cache/{clean_name}"
-                        file = await download_file(track[0], path, config.common_config.basic_config["proxy"]["http_proxy"])
-                        file_paths.append(file)
-                    text = f"音频名称: {clean_name}\n音频url: {track[0]}"
-                    forward_list.append(Node(content=[Text(text)]))
-
-                if not is_unrestricted and config.resource_collector.config["asmr"]["with_url"] and forward_list:
-                    await bot.send(event, forward_list)
-
-                if config.resource_collector.config["asmr"]["with_file"] and file_paths:
-                    loop = asyncio.get_running_loop()
-                    try:
-                        await bot.send(event, "正在合并音频文件，请等待完成...")
-                        bot.logger.info(f"asmr file merge and upload start: path:{main_path},merge_files:{file_paths}")
-                        with ThreadPoolExecutor() as executor:
-                            path = await loop.run_in_executor(executor, merge_audio_files, file_paths, main_path)
-                        await bot.send(event, File(file=path))
-                    except Exception as e:
-                        bot.logger.error(f"asmr file merge and upload error:{e}")
-
-        except Exception as e:
-            bot.logger.error(f"asmr error:{e}")
-            if not try_again:
-                bot.logger.warning("asmr try again!")
-                await call_asmr(bot, event, config, try_again=True, mode=mode)
-            else:
-                await bot.send(event, "失败了！要不再试一次？")
-    else:
+    asmr_cfg = config.resource_collector.config.get("asmr", {})
+    if user_info.permission < asmr_cfg.get("asmr_level", 0):
         await bot.send(event, "你没有权限使用该功能")
+        return {"status": "failed", "message": "你没有权限使用该功能"}
 
-async def check_latest_asmr(bot,event,config):
+    proxy = config.common_config.basic_config.get("proxy", {}).get("http_proxy") or None
+    norm_mode = str(mode or "random").strip().lower()
+    if norm_mode in ("hot", "popular", "热门", "最热"):
+        norm_mode = "hotest"
+    elif norm_mode in ("随机",):
+        norm_mode = "random"
+    elif norm_mode in ("最新",):
+        norm_mode = "latest"
+    elif norm_mode in ("搜索", "find"):
+        norm_mode = "search"
+    elif norm_mode in ("下载", "dl"):
+        norm_mode = "download"
+
+    # 判断是否为 Telegram / WebUI / Android 等无审核限制平台
+    adapter_src = getattr(event, "adapter_source", None)
+    if not adapter_src and hasattr(event, "group_id"):
+        gid_s = str(event.group_id)
+        if gid_s.startswith("11111"):
+            adapter_src = "telegram"
+        elif gid_s == "222222":
+            adapter_src = "android"
+        elif gid_s == "879886836":
+            adapter_src = "webui"
+    is_unrestricted = adapter_src in ("telegram", "webui", "android")
+    use_gray = False if is_unrestricted else bool(asmr_cfg.get("gray_layer", True))
+
+    # ── 1. 搜索模式 ──
+    if norm_mode == "search":
+        kw = str(query or rj_id or "").strip()
+        if not kw:
+            await bot.send(event, "请提供要搜索的 ASMR 关键词~", True)
+            return {"status": "failed", "message": "缺少搜索关键词"}
+        bot.logger.info(f"asmr search start: {kw}")
+        try:
+            works = await search_asmr_100(kw, proxy=proxy, limit=8)
+            if not works:
+                await bot.send(event, f"没有搜索到与「{kw}」相关的 ASMR 作品~", True)
+                return {"status": "not_found", "query": kw}
+
+            nodes = [
+                Node(content=[Text(
+                    f"🎧 ASMR 搜索结果：「{kw}」（共 {len(works)} 条）\n"
+                    f"可继续让我按 RJ 号下载打包发送音频 ZIP~"
+                )])
+            ]
+            briefs = []
+            for idx, w in enumerate(works, 1):
+                va_str = " / ".join(w["vas"]) if w.get("vas") else "未知"
+                tag_str = " ".join(f"#{t}" for t in (w.get("tags") or []))
+                info_lines = [
+                    f"{idx}. [{w['source_id']}] {w['title']}",
+                    f"CV：{va_str} | 社团：{w.get('circle') or '未知'} | NSFW：{'是' if w.get('nsfw') else '否'}",
+                ]
+                if tag_str:
+                    info_lines.append(f"标签：{tag_str}")
+                if w.get("source_url"):
+                    info_lines.append(f"链接：{w['source_url']}")
+                info_text = "\n".join(info_lines)
+
+                cover_path = None
+                if w.get("mainCoverUrl"):
+                    try:
+                        cover_path = await download_img(
+                            w["mainCoverUrl"],
+                            f"data/pictures/cache/{random_str()}.png",
+                            use_gray,
+                            proxy=proxy,
+                        )
+                    except Exception:
+                        cover_path = None
+                if cover_path:
+                    nodes.append(Node(content=[Text(info_text), Image(file=cover_path)]))
+                else:
+                    nodes.append(Node(content=[Text(info_text)]))
+                briefs.append({"rj_id": w["source_id"], "title": w["title"], "nsfw": w["nsfw"]})
+
+            await bot.send(event, nodes)
+            return {"status": "ok", "mode": "search", "count": len(briefs), "results": briefs}
+        except Exception as e:
+            bot.logger.error(f"asmr search error: {e}")
+            await bot.send(event, f"搜索 ASMR 失败：{e}", True)
+            return {"status": "failed", "message": str(e)}
+
+    # ── 2. 随机 / 最新 / 热门 / 按 RJ 号下载模式 ──
+    bot.logger.info(f"asmr start: mode={norm_mode}, rj_id={rj_id}")
+    try:
+        if norm_mode == "download":
+            target_id = str(rj_id or query or "").strip()
+            if not target_id:
+                await bot.send(event, "请提供要下载的 ASMR 作品 RJ 号或 asmr.one 链接~", True)
+                return {"status": "failed", "message": "缺少 rj_id"}
+            r = await parse_from_asmr_id(target_id, proxy=proxy)
+        elif norm_mode == "latest":
+            r = await choose_from_latest_asmr_100(proxy=proxy)
+        elif norm_mode == "hotest":
+            r = await choose_from_hotest_asmr_100(proxy=proxy)
+        else:
+            r = await random_asmr_100(proxy=proxy)
+
+        media_list = r.get("media_urls") or []
+        selected_track = random.choice(media_list) if media_list else None
+
+        # 1. Card 卡片发送（仅 QQ 端支持 Card，TG/WebUI 非 QQ 环境跳过）
+        if not is_unrestricted and selected_track:
+            try:
+                await bot.send(event, Card(audio=selected_track[0], title=selected_track[1], image=r["mainCoverUrl"]))
+            except Exception as card_err:
+                bot.logger.warning(f"Card 发送失败，将通过图文下发: {card_err}")
+
+        # 2. 封面图片下载
+        try:
+            img = await download_img(
+                r["mainCoverUrl"],
+                f"data/pictures/cache/{random_str()}.png",
+                use_gray,
+                proxy=proxy,
+            )
+        except Exception as e:
+            bot.logger.error(f"download_img error:{e}")
+            img = r["mainCoverUrl"]
+
+        forward_list = []
+        audio_info_suffix = f"\n\n🎧 推荐音轨: {selected_track[1]}\n🔗 播放直链: {selected_track[0]}" if selected_track else ""
+        summary_text = f"ASMR\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}{audio_info_suffix}"
+
+        if is_unrestricted:
+            await bot.send(event, [Text(summary_text), Image(file=img)])
+        elif asmr_cfg.get("with_url"):
+            forward_list.append(Node(content=[Text(summary_text), Image(file=img)]))
+        else:
+            await bot.send(event, [Text(summary_text), Image(file=img)])
+
+        if media_list and not is_unrestricted and asmr_cfg.get("with_url"):
+            for track in media_list:
+                clean_name = re.sub(r'[\\/:*?"<>|\r\n\t]', "_", track[1]).strip(". ")
+                forward_list.append(Node(content=[Text(f"音频名称: {clean_name}\n音频url: {track[0]}")]))
+            if forward_list:
+                await bot.send(event, forward_list)
+
+        # 3. 音频打包压缩发送 File（download 模式强制打包发送；其他模式遵循 with_file 配置；不再合并音频）
+        should_send_zip = bool(media_list) and (norm_mode == "download" or bool(asmr_cfg.get("with_file", False)))
+        if should_send_zip:
+            try:
+                tip = await bot.send(event, "正在下载 ASMR 音轨并打包压缩为 ZIP，请稍候...", True)
+                await delay_recall(bot, tip)
+                zip_path = await download_and_pack_asmr_zip(r, config)
+                await bot.send(event, File(file=zip_path))
+            except Exception as e:
+                bot.logger.error(f"asmr zip package/upload error:{e}")
+                await bot.send(event, f"ASMR 音频打包发送失败：{e}", True)
+                return {"status": "failed", "message": str(e)}
+        elif norm_mode == "download":
+            await bot.send(event, "该 ASMR 作品暂未解析到可下载的音频轨道", True)
+
+        return {
+            "status": "ok",
+            "mode": norm_mode,
+            "id": r.get("source_id") or r.get("id"),
+            "title": r.get("title"),
+            "source_url": r.get("source_url"),
+            "tracks": len(media_list),
+            "zip_sent": should_send_zip,
+        }
+    except Exception as e:
+        bot.logger.error(f"asmr error:{e}")
+        if not try_again and norm_mode in ("random", "latest", "hotest"):
+            bot.logger.warning("asmr try again!")
+            return await call_asmr(bot, event, config, try_again=True, mode=norm_mode)
+        await bot.send(event, f"获取 ASMR 失败了：{e}")
+        return {"status": "failed", "message": str(e)}
+
+
+async def check_latest_asmr(bot, event, config):
     bot.logger.info_func("开始监测 asmr.one 更新")
     try:
-        r=await latest_asmr_100(proxy=config.common_config.basic_config["proxy"]["http_proxy"])
-        if r["id"]!=config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["latest_asmr_id"]:
+        proxy = config.common_config.basic_config["proxy"]["http_proxy"]
+        r = await latest_asmr_100(proxy=proxy)
+        if r["id"] != config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["latest_asmr_id"]:
             bot.logger.info_func(f"最新asmr id:{r['id']} {r['title']} 开始推送")
             group_list = config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["groups"]
-            for group_id in group_list:
+            zip_path = None
+            if config.resource_collector.config["asmr"]["with_file"] and r.get("media_urls"):
                 try:
-                    i = random.choice(r['media_urls'])
-                    await bot.send_group_message(group_id, Card(audio=i[0], title=i[1], image=r['mainCoverUrl']))
+                    zip_path = await download_and_pack_asmr_zip(r, config)
+                except Exception as e:
+                    bot.logger.error(f"latest_asmr zip package error:{e}")
+
+            for group_id in group_list:
+                if group_id == 0:
+                    continue
+                try:
+                    if r.get("media_urls"):
+                        i = random.choice(r["media_urls"])
+                        await bot.send_group_message(group_id, Card(audio=i[0], title=i[1], image=r["mainCoverUrl"]))
                     try:
-                        img = await download_img(r['mainCoverUrl'], f"data/pictures/cache/{random_str()}.png", config.resource_collector.config["asmr"]["gray_layer"],
-                                                 proxy=config.common_config.basic_config["proxy"]["http_proxy"])
+                        img = await download_img(
+                            r["mainCoverUrl"],
+                            f"data/pictures/cache/{random_str()}.png",
+                            config.resource_collector.config["asmr"]["gray_layer"],
+                            proxy=proxy,
+                        )
                     except Exception as e:
                         bot.logger.error(f"download_img error:{e}")
-                        img = r['mainCoverUrl']
+                        img = r["mainCoverUrl"]
                     forward_list = []
                     if config.resource_collector.config["asmr"]["with_url"]:
-                        forward_list.append(Node(
-                            content=[Text(f"asmr更新啦\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}"),
-                                     Image(file=img)]))
-                    else:
-                        await bot.send_group_message(group_id,
-                                       [Text(f"asmr更新啦\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}"),
-                                        Image(file=img)])
-                    file_paths = []
-                    main_path = f"data/voice/cache/{r['title']}.{r['media_urls'][0][1].split('.')[-1]}"
-                    for i in r['media_urls']:
-                        if config.resource_collector.config["asmr"]["with_file"]:
-                            path = f"data/voice/cache/{i[1]}"
-                            file = await download_file(i[0], path, config.common_config.basic_config["proxy"]["http_proxy"])
-                            file_paths.append(file)
-                        text = f"音频名称: {i[1]}\n音频url: {i[0]}"
-                        forward_list.append(Node(content=[Text(text)]))
-                    if config.resource_collector.config["asmr"]["with_url"]:
+                        forward_list.append(
+                            Node(
+                                content=[
+                                    Text(f"asmr更新啦\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}"),
+                                    Image(file=img),
+                                ]
+                            )
+                        )
+                        for track in r.get("media_urls") or []:
+                            forward_list.append(Node(content=[Text(f"音频名称: {track[1]}\n音频url: {track[0]}")]))
                         await bot.send_group_message(group_id, forward_list)
-                    if config.resource_collector.config["asmr"]["with_file"]:
-                        loop = asyncio.get_running_loop()
-                        try:
-                            bot.logger.info(
-                                f"asmr file merge and upload start: path:{main_path},merge_files:{file_paths}")
-                            with ThreadPoolExecutor() as executor:
-                                path = await loop.run_in_executor(executor, merge_audio_files, file_paths, main_path)
-                            await bot.send_group_message(group_id, File(file=path))
-                            await bot.send_group_message(group_id, "完整音频文件已上传", True)
-                        except Exception as e:
-                            bot.logger.error(f"asmr file merge and upload error:{e}")
+                    else:
+                        await bot.send_group_message(
+                            group_id,
+                            [
+                                Text(f"asmr更新啦\n标题: {r['title']}\nnsfw: {r['nsfw']}\n源: {r['source_url']}"),
+                                Image(file=img),
+                            ],
+                        )
+                    if zip_path and os.path.isfile(zip_path):
+                        await bot.send_group_message(group_id, File(file=zip_path))
                 except Exception as e:
                     bot.logger.error(f"latest_asmr_push error:{e}")
             bot.logger.info_func(f"最新asmr id:{r['id']} {r['title']} 推送完成")
-            config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["latest_asmr_id"]=r["id"]
-            config.save_yaml("sheduled_tasks_push_groups_ordinary",plugin_name="scheduled_tasks")
+            config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["latest_asmr_id"] = r["id"]
+            config.save_yaml("sheduled_tasks_push_groups_ordinary", plugin_name="scheduled_tasks")
         else:
             bot.logger.info_func("asmr.one 无更新")
     except Exception as e:
