@@ -157,7 +157,7 @@ async def call_user_data_sign(bot,event,config):
     except Exception as e:
         traceback.print_exc()
         bot.logger.error(f"获取图片失败({e})，使用预设图片: data/system/oc.jpg")
-        img = "data/system/oc.jpg"
+        img = "data/system/bot.jpg"
     tarottxt, tarotimg, tarots = tarotChoice(config.basic_plugin.config["tarot"]["mode"])
     r = random.randint(1, 100)
     if r <= 10:

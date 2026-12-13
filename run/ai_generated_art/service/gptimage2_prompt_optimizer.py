@@ -65,7 +65,7 @@ def resolve_bot_oc_path(cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
         configured = str(cfg.get("bot_oc") or "").strip()
         if configured:
             candidates.append(configured)
-    candidates.extend([DEFAULT_OC_PATH, "data/system/bot_oc.png", "data/system/bot.png"])
+    candidates.extend([DEFAULT_OC_PATH, "data/system/oc.png", "data/system/bot.jpg"])
     for path in candidates:
         if path and os.path.exists(path):
             return path
