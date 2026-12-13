@@ -9,7 +9,7 @@ import traceback
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Callable, Any, Set
+from typing import Dict, List, Callable, Any, Set, Optional
 import time
 import weakref
 from framework_common.utils.install_and_import import install_and_import
@@ -107,6 +107,49 @@ class MemoryMonitor:
             'vms_diff': after['vms'] - before['vms'],
             'percent_diff': after['percent'] - before['percent']
         }
+def _infer_plugin_name_from_func(func) -> Optional[str]:
+    """根据处理器所属模块（如 run.streaming_media.Link_parsing）推断插件名，消除并发加载竞态。"""
+    mod = getattr(func, "__module__", "") or ""
+    if mod.startswith("run."):
+        parts = mod.split(".")
+        if len(parts) >= 2 and parts[1]:
+            return parts[1]
+    return None
+
+
+def _handler_source_fingerprint(func) -> Optional[tuple]:
+    """按模块+限定名+源码文件+首行号生成指纹，阻止同一源码位置的处理器被重复注册到 event_bus。"""
+    code = getattr(func, "__code__", None)
+    if code is None:
+        return None
+    filename = os.path.normcase(os.path.abspath(code.co_filename)) if code.co_filename else ""
+    return (
+        getattr(func, "__module__", ""),
+        getattr(func, "__qualname__", getattr(func, "__name__", "")),
+        filename,
+        code.co_firstlineno,
+    )
+
+
+def _evict_duplicate_handler_locked(bot, event, func) -> int:
+    """在持有 bot._handler_lock 的前提下，移除同源码指纹的旧处理器，避免热重载/重试产生双份注册。"""
+    fp = _handler_source_fingerprint(func)
+    if fp is None or not hasattr(bot, "event_bus") or not hasattr(bot.event_bus, "handlers"):
+        return 0
+    existing_set = bot.event_bus.handlers.get(event)
+    if not existing_set:
+        return 0
+
+    stale = [h for h in list(existing_set) if h is not func and _handler_source_fingerprint(h) == fp]
+    for old in stale:
+        existing_set.discard(old)
+        if hasattr(bot, "_plugin_handlers"):
+            for emap in bot._plugin_handlers.values():
+                if event in emap:
+                    emap[event].discard(old)
+    return len(stale)
+
+
 class PluginAwareExtendBot(ExtendBot):
     """继承ExtendBot，添加插件感知的事件管理功能"""
 
@@ -129,13 +172,14 @@ class PluginAwareExtendBot(ExtendBot):
         """重写on方法，添加插件感知功能"""
 
         def decorator(func):
-            # 先调用父类的on方法注册事件
-            result = super(PluginAwareExtendBot, self).on(event)(func)
+            with self._handler_lock:
+                _evict_duplicate_handler_locked(self, event, func)
+                # 调用父类的on方法注册事件
+                result = super(PluginAwareExtendBot, self).on(event)(func)
 
-            # 如果在插件上下文中，记录这个处理器
-            if self._current_plugin:
-                with self._handler_lock:
-                    plugin_name = self._current_plugin
+                # 优先按模块名识别插件归属，避免并发加载时 _current_plugin 被其他插件覆盖
+                plugin_name = _infer_plugin_name_from_func(func) or self._current_plugin
+                if plugin_name:
                     if plugin_name not in self._plugin_handlers:
                         self._plugin_handlers[plugin_name] = {}
                     if event not in self._plugin_handlers[plugin_name]:
@@ -230,6 +274,21 @@ class PluginManager:
         # 插件内存跟踪
         self.plugin_memory_usage: Dict[str, Dict] = {}
         self.memory_snapshots: Dict[str, Dict] = {}
+        self._plugin_op_locks: Dict[tuple, asyncio.Lock] = {}
+        self._reload_state_lock = Lock()
+        self._reloading_plugins: Set[str] = set()
+        self._pending_reloads: Set[str] = set()
+
+    def _get_plugin_op_lock(self, plugin_name: str) -> asyncio.Lock:
+        loop_id = id(asyncio.get_running_loop())
+        key = (loop_id, plugin_name)
+        with self.plugin_lock:
+            lock = self._plugin_op_locks.get(key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._plugin_op_locks[key] = lock
+            return lock
+
     def _enhance_bot_instance(self, bot: ExtendBot):
         """动态增强现有bot实例，添加插件感知功能"""
         # 添加插件相关属性
@@ -243,13 +302,14 @@ class PluginManager:
         # 定义新的on方法
         def enhanced_on(event):
             def decorator(func):
-                # 先调用原始的on方法注册事件
-                result = bot._original_on(event)(func)
+                with bot._handler_lock:
+                    _evict_duplicate_handler_locked(bot, event, func)
+                    # 调用原始的on方法注册事件
+                    result = bot._original_on(event)(func)
 
-                # 如果在插件上下文中，记录这个处理器
-                if hasattr(bot, '_current_plugin') and bot._current_plugin:
-                    with bot._handler_lock:
-                        plugin_name = bot._current_plugin
+                    # 优先从模块路径推断归属插件，消除批量并发加载时 _current_plugin 竞态
+                    plugin_name = _infer_plugin_name_from_func(func) or getattr(bot, '_current_plugin', None)
+                    if plugin_name:
                         if plugin_name not in bot._plugin_handlers:
                             bot._plugin_handlers[plugin_name] = {}
                         if event not in bot._plugin_handlers[plugin_name]:
@@ -392,10 +452,12 @@ class PluginManager:
 
     def _on_yaml_changed(self, plugin_name: str):
         """YAML 配置文件变更时触发对应插件的重载"""
+        if not plugin_name:
+            return
         if plugin_name in self._yaml_reload_excluded_plugins:
             self.logger.debug(f"插件 {plugin_name} 在配置变更排除列表中，跳过重载")
             return
-        if plugin_name in self.loaded_plugins:
+        if plugin_name in self.loaded_plugins or plugin_name in self.failed_plugins:
             self.logger.info(f"检测到插件 {plugin_name} 的配置文件变更，触发插件重载...")
             self._schedule_reload(plugin_name)
 
@@ -798,8 +860,12 @@ class PluginManager:
 
         success_count = sum(1 for r in results if isinstance(r, PluginLoadResult) and r.success)
         self.logger.info(f"重试完成: {success_count}/{len(failed_list)} 个插件成功加载")
-    async def load_plugin(self, plugin_name: str) -> bool:
+    async def load_plugin(self, plugin_name: str, _locked: bool = False) -> bool:
         """加载单个插件"""
+        if not _locked:
+            async with self._get_plugin_op_lock(plugin_name):
+                return await self.load_plugin(plugin_name, _locked=True)
+
         try:
             self.load_statistics['total_attempts'] += 1  # 添加这行
             plugin_dir = self.plugins_dir / plugin_name
@@ -808,6 +874,10 @@ class PluginManager:
             if not init_file.exists():
                 self.logger.warning(f"插件 {plugin_name} 缺少 __init__.py 文件")
                 return False
+
+            # 加载/重试前先清理该插件可能残留的旧处理器，杜绝重复注册
+            if hasattr(self.bot, "_unload_plugin_handlers"):
+                self.bot._unload_plugin_handlers(plugin_name)
 
             # 使用线程池执行导入操作，避免阻塞
             loop = asyncio.get_event_loop()
@@ -835,33 +905,26 @@ class PluginManager:
             return True
 
         except Exception as e:
+            if hasattr(self.bot, "_unload_plugin_handlers"):
+                self.bot._unload_plugin_handlers(plugin_name)
             traceback.print_exc()
             self.logger.error(f"加载插件 {plugin_name} 失败: {str(e)}")
             return False
 
     def _clear_plugin_modules_from_cache(self, plugin_name: str):
-        """彻底清理插件相关的模块缓存"""
+        """彻底清理插件相关的模块缓存（线程安全快照，避免并发迭代/KeyError二次崩溃）"""
         module_prefix = f"run.{plugin_name}"
-        modules_to_remove = []
         self.logger.debug(f"开始清理插件 {plugin_name} 的模块缓存...")
-        # 找出所有相关模块
-        for module_name in sys.modules.keys():
-            if (module_name == module_prefix or
-                    module_name.startswith(module_prefix + ".")):
-                modules_to_remove.append(module_name)
+        modules_to_remove = [
+            module_name
+            for module_name in list(sys.modules.keys())
+            if module_name == module_prefix or module_name.startswith(module_prefix + ".")
+        ]
         self.logger.debug(f"需要清理 {len(modules_to_remove)} 个模块: {modules_to_remove}")
-        # 删除模块
         for module_name in modules_to_remove:
-            try:
-                #print(sys.modules)
-                #print(sys.modules[module_name])
-                del sys.modules[module_name]
+            removed = sys.modules.pop(module_name, None)
+            if removed is not None:
                 self.logger.debug(f"已清理模块缓存: {module_name}")
-            except KeyError:
-                self.logger.error(sys.modules)
-                self.logger.error(sys.modules[module_name])
-                error_msg = f"模块 {module_name} 不在缓存中"
-                self.logger.error(error_msg)
 
     def _import_plugin(self, plugin_name: str, init_file_path: str) -> Dict:
         """导入插件模块（在线程池中执行）"""
@@ -887,30 +950,27 @@ class PluginManager:
             try:
                 spec.loader.exec_module(module)
             except Exception as e:
-                if module_name in sys.modules:
-                    del sys.modules[module_name]
+                sys.modules.pop(module_name, None)
                 raise e
 
-            # 【修改1】：预加载插件目录下的所有Python文件
-            self._preload_plugin_modules(plugin_name)
+            # 始终通过目录扫描加载插件目录下全部顶层 .py 模块的 main()，
+            # 避免 sys.modules 中提前被其他插件导入的单个子模块导致其余文件被静默跳过。
+            dir_funcs = self._get_stable_entrance_func(init_file_path, max_attempts=3)
+            init_funcs = self._fallback_find_main_functions(module, plugin_name)
+            mod_funcs = self._find_main_functions_from_modules(plugin_name)
 
-            # 【修改2】：确保所有模块都完全加载后再扫描
-            time.sleep(0.1)  # 增加等待时间
-
-            # 【修改3】：先尝试从已加载的模块中直接查找main函数
-            entrance_func = self._find_main_functions_from_modules(plugin_name)
-
-            # 【修改4】：如果模块扫描失败，回退到文件扫描
-            if not entrance_func:
-                entrance_func = self._get_stable_entrance_func(init_file_path, max_attempts=5)  # 增加重试次数
-
-            # 【修改5】：最后的兜底方案：直接从模块属性查找
-            if not entrance_func:
-                entrance_func = self._fallback_find_main_functions(module, plugin_name)
+            entrance_func: List[Callable] = []
+            seen_keys = set()
+            for fn in [*dir_funcs, *init_funcs, *mod_funcs]:
+                if not callable(fn):
+                    continue
+                fn_key = _handler_source_fingerprint(fn) or id(fn)
+                if fn_key not in seen_keys:
+                    seen_keys.add(fn_key)
+                    entrance_func.append(fn)
 
             if not entrance_func:
                 self.logger.warning(f"插件 {plugin_name} 未找到任何main函数")
-                entrance_func = []
 
             return {
                 'module': module,
@@ -926,22 +986,30 @@ class PluginManager:
             return None
 
     def _find_main_functions_from_modules(self, plugin_name: str) -> List[Callable]:
-        """从已加载的模块中查找main函数"""
+        """从已加载的顶层插件模块中查找main函数（跳过 service 等子包并去重）"""
         entrance_funcs = []
+        seen_ids = set()
         module_prefix = f"run.{plugin_name}"
+        skip_subpackages = {'service', 'services', 'clients', 'utils', 'lib', 'libs', 'config', 'configs'}
 
         try:
-            for module_name, module in sys.modules.items():
-                if (module_name == module_prefix or
-                        module_name.startswith(module_prefix + ".")):
+            for module_name, module in list(sys.modules.items()):
+                if module is None:
+                    continue
+                if module_name == module_prefix:
+                    pass
+                elif module_name.startswith(module_prefix + ".") and module_name.count(".") == 2:
+                    sub_name = module_name.split(".", 2)[2]
+                    if sub_name in skip_subpackages:
+                        continue
+                else:
+                    continue
 
-                    # 检查模块中的所有属性
-                    for attr_name in dir(module):
-                        if attr_name == 'main':
-                            attr = getattr(module, attr_name)
-                            if callable(attr):
-                                entrance_funcs.append(attr)
-                                self.logger.debug(f"从模块 {module_name} 找到main函数")
+                attr = getattr(module, 'main', None)
+                if callable(attr) and id(attr) not in seen_ids:
+                    seen_ids.add(id(attr))
+                    entrance_funcs.append(attr)
+                    self.logger.debug(f"从模块 {module_name} 找到main函数")
 
         except Exception as e:
             self.logger.debug(f"从模块查找main函数失败: {e}")
@@ -1102,76 +1170,141 @@ class PluginManager:
             self.logger.error(f"插件函数执行失败: {str(e)}")
             raise
 
+    def _snapshot_plugin_state(self, plugin_name: str) -> Dict[str, Any]:
+        """在热重载卸载前快照旧处理器与模块信息，供重载失败时自动回滚，避免插件变空壳不响应。"""
+        with self.plugin_lock:
+            old_info = dict(self.loaded_plugins[plugin_name]) if plugin_name in self.loaded_plugins else None
+        handlers_snapshot: Dict[type, Set[Callable]] = {}
+        if hasattr(self.bot, "_handler_lock") and hasattr(self.bot, "_plugin_handlers"):
+            with self.bot._handler_lock:
+                for et, hset in self.bot._plugin_handlers.get(plugin_name, {}).items():
+                    handlers_snapshot[et] = set(hset)
+        module_prefix = f"run.{plugin_name}"
+        modules_snapshot = {
+            k: v for k, v in list(sys.modules.items())
+            if k == module_prefix or k.startswith(module_prefix + ".")
+        }
+        return {
+            "plugin_info": old_info,
+            "handlers": handlers_snapshot,
+            "modules": modules_snapshot,
+        }
+
+    def _restore_plugin_state(self, plugin_name: str, snapshot: Dict[str, Any]) -> int:
+        """重载失败时恢复旧模块与旧事件处理器，保证原有功能继续响应。"""
+        restored_count = 0
+        for mod_name, mod_obj in (snapshot.get("modules") or {}).items():
+            sys.modules[mod_name] = mod_obj
+
+        handlers_snapshot = snapshot.get("handlers") or {}
+        if handlers_snapshot and hasattr(self.bot, "_handler_lock"):
+            with self.bot._handler_lock:
+                if plugin_name not in self.bot._plugin_handlers:
+                    self.bot._plugin_handlers[plugin_name] = {}
+                for et, hset in handlers_snapshot.items():
+                    if et not in self.bot.event_bus.handlers:
+                        self.bot.event_bus.handlers[et] = set()
+                    if et not in self.bot._plugin_handlers[plugin_name]:
+                        self.bot._plugin_handlers[plugin_name][et] = set()
+                    for h in hset:
+                        _evict_duplicate_handler_locked(self.bot, et, h)
+                        self.bot.event_bus.handlers[et].add(h)
+                        self.bot._plugin_handlers[plugin_name][et].add(h)
+                        restored_count += 1
+
+        old_info = snapshot.get("plugin_info")
+        if old_info is not None:
+            with self.plugin_lock:
+                self.loaded_plugins[plugin_name] = old_info
+        return restored_count
+
     async def reload_plugin(self, plugin_name: str):
-        """重载指定插件"""
-        self.logger.info(f"开始重载插件: {plugin_name}")
+        """重载指定插件（带插件级锁与失败自动回滚保护）"""
+        async with self._get_plugin_op_lock(plugin_name):
+            self.logger.info(f"开始重载插件: {plugin_name}")
+            snapshot = self._snapshot_plugin_state(plugin_name)
+            unloaded = False
 
-        try:
-            # 先卸载插件
-            self.logger.error(f"插件 {plugin_name} 开始卸载...")
-            #self.logger.error(sys.modules)
-            #self.logger.error(sys.modules[self.loaded_plugins[plugin_name]['module_name']])
-            await self.unload_plugin(plugin_name)
+            try:
+                # 先卸载插件
+                self.logger.info(f"插件 {plugin_name} 开始卸载...")
+                await self.unload_plugin(plugin_name)
+                unloaded = True
 
-            # 等待一小段时间确保卸载完成
-            await asyncio.sleep(1)
+                # 短暂让出调度确保清理收尾
+                await asyncio.sleep(0.1)
 
-            # 重新加载插件
-            success = await self.load_plugin(plugin_name)
+                # 重新加载插件
+                success = await self.load_plugin(plugin_name, _locked=True)
 
-            if success:
-                self.logger.info(f"插件 {plugin_name} 重载成功")
-            else:
-                self.logger.error(f"插件 {plugin_name} 重载失败")
+                if success:
+                    self.failed_plugins.pop(plugin_name, None)
+                    self.logger.info(f"插件 {plugin_name} 重载成功")
+                else:
+                    self.logger.error(f"插件 {plugin_name} 重载失败，尝试回滚旧版处理器...")
+                    restored = self._restore_plugin_state(plugin_name, snapshot)
+                    if restored > 0:
+                        self.logger.warning(f"插件 {plugin_name} 已回滚恢复 {restored} 个旧版事件处理器，原有功能保持可用")
+                    else:
+                        self.failed_plugins[plugin_name] = PluginLoadResult(
+                            plugin_name=plugin_name, success=False, error="reload failed"
+                        )
 
-        except Exception as e:
-            self.logger.error(f"重载插件 {plugin_name} 时发生错误: {str(e)}")
+            except Exception as e:
+                self.logger.error(f"重载插件 {plugin_name} 时发生错误: {str(e)}")
+                if unloaded:
+                    restored = self._restore_plugin_state(plugin_name, snapshot)
+                    if restored > 0:
+                        self.logger.warning(f"插件 {plugin_name} 异常回滚恢复 {restored} 个旧版事件处理器")
+                    else:
+                        self.failed_plugins[plugin_name] = PluginLoadResult(
+                            plugin_name=plugin_name, success=False, error=str(e)
+                        )
 
     async def unload_plugin(self, plugin_name: str):
-        """卸载指定插件"""
-        self.logger.debug(f"0开始卸载插件: {plugin_name}")
+        """卸载指定插件（避免持同步锁跨 await，且容忍模块已提前被清理）"""
+        self.logger.debug(f"开始卸载插件: {plugin_name}")
         try:
             with self.plugin_lock:
-                if plugin_name in self.loaded_plugins:
-                    plugin_info = self.loaded_plugins[plugin_name]
-                    module_name = plugin_info['module_name']                    # 优先通知插件及其所有子模块执行清理钩子（停止后台调度器/协程等）
-                    try:
-                        candidate_modules = []
-                        mod = sys.modules.get(module_name)
-                        if mod:
-                            candidate_modules.append(mod)
-                        sub_prefix = f"{module_name}."
-                        for k, m in list(sys.modules.items()):
-                            if k.startswith(sub_prefix) and m is not None and m not in candidate_modules:
-                                candidate_modules.append(m)
+                plugin_info = self.loaded_plugins.get(plugin_name)
 
-                        for m in candidate_modules:
-                            for clean_name in ["plugin_cleanup", "cleanup", "close", "shutdown"]:
-                                clean_fn = getattr(m, clean_name, None)
-                                if clean_fn and callable(clean_fn):
-                                    if asyncio.iscoroutinefunction(clean_fn):
-                                        await clean_fn()
-                                    else:
-                                        clean_fn()
-                                    self.logger.info(f"已对插件 {plugin_name} 的模块 {getattr(m, '__name__', '')} 执行卸载清理 {clean_name} 钩子")
-                                    break
-                    except Exception as clean_err:
-                        self.logger.warning(f"执行插件 {plugin_name} 卸载清理异常: {clean_err}")
+            module_name = plugin_info['module_name'] if plugin_info else f"run.{plugin_name}"
 
-                    del sys.modules[module_name]
-                    # 获取当前处理器数量并卸载插件的所有事件处理器
-                    handler_count = self.bot._unload_plugin_handlers(plugin_name)
+            # 在不持有 threading.Lock 的前提下执行异步/同步清理钩子
+            try:
+                candidate_modules = []
+                mod = sys.modules.get(module_name)
+                if mod:
+                    candidate_modules.append(mod)
+                sub_prefix = f"{module_name}."
+                for k, m in list(sys.modules.items()):
+                    if k.startswith(sub_prefix) and m is not None and m not in candidate_modules:
+                        candidate_modules.append(m)
 
-                    # 彻底清理模块缓存
-                    self.logger.debug(f"插件 {plugin_name} 开始清理模块缓存...")
-                    self._clear_plugin_modules_from_cache(plugin_name)
+                for m in candidate_modules:
+                    for clean_name in ["plugin_cleanup", "cleanup", "close", "shutdown"]:
+                        clean_fn = getattr(m, clean_name, None)
+                        if clean_fn and callable(clean_fn):
+                            if asyncio.iscoroutinefunction(clean_fn):
+                                await clean_fn()
+                            else:
+                                clean_fn()
+                            self.logger.info(f"已对插件 {plugin_name} 的模块 {getattr(m, '__name__', '')} 执行卸载清理 {clean_name} 钩子")
+                            break
+            except Exception as clean_err:
+                self.logger.warning(f"执行插件 {plugin_name} 卸载清理异常: {clean_err}")
 
-                    del self.loaded_plugins[plugin_name]
-                    self.logger.info(f"插件 {plugin_name} 已卸载，清理了 {handler_count} 个事件处理器")
+            # 无论 loaded_plugins 是否有记录，都确保清理掉处理器与模块缓存
+            handler_count = self.bot._unload_plugin_handlers(plugin_name)
+            self._clear_plugin_modules_from_cache(plugin_name)
 
-                    # 强制垃圾回收
-                    import gc
-                    gc.collect()
+            with self.plugin_lock:
+                self.loaded_plugins.pop(plugin_name, None)
+
+            self.logger.info(f"插件 {plugin_name} 已卸载，清理了 {handler_count} 个事件处理器")
+
+            import gc
+            gc.collect()
 
         except Exception as e:
             self.logger.error(f"卸载插件 {plugin_name} 失败: {str(e)}")
@@ -1286,40 +1419,52 @@ class PluginManager:
         self.logger.info(f"核清理完成: 清理了 {cleared_count} 个模块，回收了 {collected} 个对象")
 
     def _schedule_reload(self, plugin_name: str):
-        """调度全量重载（避免频繁重载）"""
-
-        # 防抖：如果已经有重载任务在进行，就不再创建新的
-        if hasattr(self, '_reload_in_progress') and self._reload_in_progress:
-            self.logger.debug(f"重载已在进行中，跳过插件 {plugin_name} 的重载请求")
-            return
+        """按插件粒度调度热重载（不同插件互不阻塞，同插件合并尾部变更，绝不静默丢弃重载请求）"""
+        with self._reload_state_lock:
+            if plugin_name in self._reloading_plugins:
+                self._pending_reloads.add(plugin_name)
+                self.logger.debug(f"插件 {plugin_name} 正在重载中，已记录待补重载")
+                return
+            self._reloading_plugins.add(plugin_name)
 
         def reload_task():
             try:
-                # 设置重载标志
-                self._reload_in_progress = True
+                while True:
+                    # 优先投递回主 Bot 事件循环执行，避免在临时事件循环里与主循环并发重载
+                    bot_loop = getattr(self.bot, "loop", None)
+                    if bot_loop is not None and not bot_loop.is_closed() and bot_loop.is_running():
+                        future = asyncio.run_coroutine_threadsafe(
+                            self.reload_plugin(plugin_name), bot_loop)
+                        future.result(timeout=60)
+                    else:
+                        try:
+                            loop = asyncio.get_event_loop()
+                            if loop.is_closed():
+                                raise RuntimeError("Event loop is closed")
+                        except RuntimeError:
+                            loop = asyncio.new_event_loop()
+                            asyncio.set_event_loop(loop)
 
-                # 获取事件循环
-                try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_closed():
-                        raise RuntimeError("Event loop is closed")
-                except RuntimeError:
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
+                        if loop.is_running():
+                            future = asyncio.run_coroutine_threadsafe(
+                                self.reload_plugin(plugin_name), loop)
+                            future.result(timeout=60)
+                        else:
+                            loop.run_until_complete(self.reload_plugin(plugin_name))
 
-                # 执行全量重载
-                if loop.is_running():
-                    future = asyncio.run_coroutine_threadsafe(
-                        self.reload_plugin(plugin_name), loop)
-                    future.result(timeout=60)  # 增加超时时间
-                else:
-                    loop.run_until_complete(self.reload_plugin(plugin_name))
+                    # 若本次重载期间又产生了新的变更，继续合并补跑一次
+                    with self._reload_state_lock:
+                        if plugin_name in self._pending_reloads:
+                            self._pending_reloads.discard(plugin_name)
+                            continue
+                        self._reloading_plugins.discard(plugin_name)
+                        break
 
             except Exception as e:
-                self.logger.error(f"全量重载失败: {str(e)}")
-            finally:
-                # 清除重载标志
-                self._reload_in_progress = False
+                self.logger.error(f"插件 {plugin_name} 热重载调度失败: {str(e)}")
+                with self._reload_state_lock:
+                    self._pending_reloads.discard(plugin_name)
+                    self._reloading_plugins.discard(plugin_name)
 
         # 在线程池中执行
         self.executor.submit(reload_task)

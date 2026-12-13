@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import gc
 import re
@@ -16,12 +17,96 @@ from run.streaming_media.service.Link_parsing.music_link_parsing import netease_
 from run.streaming_media.service.Link_parsing import *
 import traceback
 from collections import defaultdict
-from time import time
+from time import monotonic, time
 
 teamlist = defaultdict(lambda: {'data': None, 'expire_at': 0})
 global Cachecleaner
 Cachecleaner = False
 linking_prising_list = {}
+
+# 防重复解析状态（在任何 await 之前同步读写，防止同一消息或并发同链重复推送）
+_processed_message_keys: dict[tuple, float] = {}
+_in_flight_link_keys: set[tuple] = set()
+_recent_link_keys: dict[tuple, float] = {}
+_MESSAGE_DEDUP_TTL = 120.0
+_LINK_DEDUP_TTL = 5.0
+
+
+def _prune_dedup_map(store: dict, now: float, ttl: float, max_size: int = 512) -> None:
+    if len(store) <= max_size:
+        expired = [k for k, ts in store.items() if now - ts > ttl]
+    else:
+        expired = [k for k, ts in store.items() if now - ts > ttl]
+        if len(store) - len(expired) > max_size:
+            overflow = sorted(store.items(), key=lambda kv: kv[1])[: len(store) - max_size]
+            expired.extend(k for k, _ in overflow)
+    for k in expired:
+        store.pop(k, None)
+
+
+def _extract_qqdocurl_from_json_payload(payload_str: str):
+    if not isinstance(payload_str, str) or not payload_str.strip():
+        return None
+    try:
+        parsed = json_handle.loads(payload_str)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    meta = parsed.get("meta")
+    if not isinstance(meta, dict):
+        return None
+    detail = meta.get("detail_1")
+    if isinstance(detail, dict) and detail.get("qqdocurl"):
+        return str(detail["qqdocurl"])
+    return None
+
+
+def _extract_link_url_from_event(event: GroupMessageEvent, config) -> tuple[str, object]:
+    """从群消息事件提取待解析文本与 type_link，兼容标准 Json 与 Milky light_app 回退文本。"""
+    type_link = None
+    is_qq_check = bool(config.streaming_media.config["bili_dynamic"].get("is_QQ_chek", False))
+
+    if event.message_chain.has(Json):
+        raw_json = event.message_chain.get(Json)[0].data
+        qqdocurl = _extract_qqdocurl_from_json_payload(raw_json)
+        if qqdocurl:
+            if not is_qq_check:
+                type_link = 'QQ_Check'
+            return "QQ小程序" + qqdocurl, type_link
+        return raw_json, type_link
+
+    if event.message_chain.has(Text):
+        raw_text = "".join(i.text for i in event.message_chain.get(Text))
+        stripped = raw_text.strip()
+        if stripped.startswith("{") and "'light_app'" in stripped and "json_payload" in stripped:
+            try:
+                obj = ast.literal_eval(stripped)
+                if isinstance(obj, dict) and obj.get("type") == "light_app":
+                    payload_str = (obj.get("data") or {}).get("json_payload", "")
+                    qqdocurl = _extract_qqdocurl_from_json_payload(payload_str)
+                    if qqdocurl:
+                        if not is_qq_check:
+                            type_link = 'QQ_Check'
+                        return "QQ小程序" + qqdocurl, type_link
+            except Exception:
+                pass
+        return raw_text, type_link
+
+    return "", None
+
+
+def _extract_dedup_url(raw_text: str) -> str:
+    """提取规范化的主链接用于同群并发/短窗去重；无链接时返回空串。"""
+    urls = re.findall(r"https?://[^\s\]\)\"'<>\\]+", raw_text or "")
+    if not urls:
+        return ""
+    chosen = urls[0]
+    for candidate in urls:
+        if "b23" in candidate or "bili2233" in candidate:
+            chosen = candidate
+            break
+    return chosen.strip()
 
 
 async def _download_link_image(image_url, result, config):
@@ -242,63 +327,76 @@ def main(bot, config):
         if event.sender.user_id in linking_prising_list:
             return
 
-        type_link = None
         if not Cachecleaner:
+            Cachecleaner = True
             asyncio.create_task(cleanup_teamlist(bot))
 
-        if event.message_chain.has(Json):
-            url = event.message_chain.get(Json)[0].data
-            event_context = json_handle.loads(url)
-            if 'meta' in event_context:
-                try:
-                    url = "QQ小程序" + event_context['meta']['detail_1']['qqdocurl']
-                    if config.streaming_media.config["bili_dynamic"]["is_QQ_chek"] is not True:
-                        type_link = 'QQ_Check'
-                except:
-                    pass
-
-        elif event.message_chain.has(Text):
-            url = ""
-            for i in event.message_chain.get(Text):
-                url += i.text
-        else:
+        url, type_link = _extract_link_url_from_event(event, config)
+        if not url:
             return
-        if url.strip().startswith(('下载视频', '下载图片', '下载音频', '/bili ', '/yt视频', '/yt音频')): return
-        link_prising_json = await link_prising(url, filepath='data/pictures/cache/', proxy=proxy, type=type_link,
-                                               absorb_color=config.streaming_media.config["bili_dynamic"][
-                                                   "is_absorb_color"],
-                                               up_info_get=config.streaming_media.config["bili_dynamic"][
-                                                   "is_fetch_up_info"],
-                                               credential_bili=config.streaming_media.config["bili_dynamic"][
-                                                   "is_download_high_quality"])
-        send_context = f'{botname}识别结果：'
-        if link_prising_json['status']:
-            bot.logger.info('链接解析成功，开始推送~~')
-            has_video_url = bool(get_video_options(link_prising_json))
-            has_audio_url = isinstance(link_prising_json.get('audio_url'), str) and bool(
-                link_prising_json['audio_url'].strip())
-            if has_video_url or has_audio_url:
-                teamlist[event.group_id] = {'data': link_prising_json, 'expire_at': time() + 600}
-                # send_context = f'可“下载视频”喵'
-                if has_video_url:
-                    send_context = config.streaming_media.config["bili_dynamic"]["linking_prising_video_text"]
-                elif has_audio_url:
-                    send_context = '可“下载音频”喵'
-                if "QQ小程序" in url and config.streaming_media.config["bili_dynamic"]["is_QQ_chek"] is not True:
-                    teamlist[f'{event.group_id}_recall'] = await bot.send(event, [f'{send_context}'])
-                    return
-            elif link_prising_json['pic_url_list'] != []:
-                # send_context = f'{botname}发现了图片哟，发送‘下载图片’来推送喵'
-                send_context = config.streaming_media.config["bili_dynamic"]["linking_prising_picture_text"]
-                teamlist[event.group_id] = {'data': link_prising_json, 'expire_at': time() + 300}
-            send_message = [f'{send_context}\n']
-            if link_prising_json.get('pic_path'):
-                send_message.append(Image(file=link_prising_json['pic_path']))
-            teamlist[f'{event.group_id}_recall'] = await bot.send(event, send_message)
-        else:
-            if link_prising_json['reason']:
-                # print(link_prising_json)
-                bot.logger.error(str('bili_link_error ') + link_prising_json['reason'])
+        if url.strip().startswith(('下载视频', '下载图片', '下载音频', '/bili ', '/yt视频', '/yt音频')):
+            return
+
+        dedup_url = _extract_dedup_url(url)
+        if not dedup_url:
+            return
+
+        now_mono = monotonic()
+        _prune_dedup_map(_processed_message_keys, now_mono, _MESSAGE_DEDUP_TTL)
+        _prune_dedup_map(_recent_link_keys, now_mono, _LINK_DEDUP_TTL)
+
+        msg_id = getattr(event, "message_id", None)
+        msg_key = (event.group_id, msg_id) if msg_id else None
+        if msg_key is not None:
+            if msg_key in _processed_message_keys:
+                bot.logger.debug(f"[Link_parsing] 跳过重复消息事件: {msg_key}")
+                return
+            _processed_message_keys[msg_key] = now_mono
+
+        link_key = (event.group_id, dedup_url)
+        if link_key in _in_flight_link_keys:
+            bot.logger.debug(f"[Link_parsing] 同群同链接正在解析中，跳过重复任务: {dedup_url}")
+            return
+        if link_key in _recent_link_keys and (now_mono - _recent_link_keys[link_key]) < _LINK_DEDUP_TTL:
+            bot.logger.debug(f"[Link_parsing] 同群同链接短时间内已推送过，跳过重复推送: {dedup_url}")
+            return
+
+        _in_flight_link_keys.add(link_key)
+        try:
+            link_prising_json = await link_prising(
+                url, filepath='data/pictures/cache/', proxy=proxy, type=type_link,
+                absorb_color=config.streaming_media.config["bili_dynamic"]["is_absorb_color"],
+                up_info_get=config.streaming_media.config["bili_dynamic"]["is_fetch_up_info"],
+                credential_bili=config.streaming_media.config["bili_dynamic"]["is_download_high_quality"],
+            )
+            send_context = f'{botname}识别结果：'
+            if link_prising_json['status']:
+                _recent_link_keys[link_key] = monotonic()
+                bot.logger.info('链接解析成功，开始推送~~')
+                has_video_url = bool(get_video_options(link_prising_json))
+                has_audio_url = isinstance(link_prising_json.get('audio_url'), str) and bool(
+                    link_prising_json['audio_url'].strip())
+                if has_video_url or has_audio_url:
+                    teamlist[event.group_id] = {'data': link_prising_json, 'expire_at': time() + 600}
+                    if has_video_url:
+                        send_context = config.streaming_media.config["bili_dynamic"]["linking_prising_video_text"]
+                    elif has_audio_url:
+                        send_context = '可“下载音频”喵'
+                    if "QQ小程序" in url and config.streaming_media.config["bili_dynamic"]["is_QQ_chek"] is not True:
+                        teamlist[f'{event.group_id}_recall'] = await bot.send(event, [f'{send_context}'])
+                        return
+                elif link_prising_json['pic_url_list'] != []:
+                    send_context = config.streaming_media.config["bili_dynamic"]["linking_prising_picture_text"]
+                    teamlist[event.group_id] = {'data': link_prising_json, 'expire_at': time() + 300}
+                send_message = [f'{send_context}\n']
+                if link_prising_json.get('pic_path'):
+                    send_message.append(Image(file=link_prising_json['pic_path']))
+                teamlist[f'{event.group_id}_recall'] = await bot.send(event, send_message)
+            else:
+                if link_prising_json['reason']:
+                    bot.logger.error(str('bili_link_error ') + link_prising_json['reason'])
+        finally:
+            _in_flight_link_keys.discard(link_key)
 
     # 这里专门用来下载图片、视频或音频
     @bot.on(GroupMessageEvent)
@@ -367,62 +465,65 @@ def main(bot, config):
                 linking_prising_list[userid] = []
                 return
             if context == 'end':
-                await bot.send(event, '开始解析ing，请耐心等待喵')
-                prising_list = []
-                for url in linking_prising_list[userid]:
-                    prising_list.append(await link_prising(
-                        url, type='no_draw', proxy=config.common_config.basic_config["proxy"]["http_proxy"],
-                    ))
-                await bot.send(event, '开始下载图片ing，请耐心等待喵')
-                node_list = [Node(content=[Text("解析结果如下，请君过目喵")])]
-                for prising_result in prising_list:
-                    # pprint.pprint(prising_result)
-                    if prising_result['status']:
-                        msg = f"链接：{prising_result['url']}\n状态：解析成功喵"
-                        node_list.append(Node(content=[Text(msg)]))
-                        for img_url in prising_result['pic_url_list']:
-                            try:
-                                node_list.append(Node(
-                                    content=[Image(file=await _download_link_image(img_url, prising_result, config))]))
-                            except:
-                                node_list.append(Node(content=[Text('此图片下载失败喵')]))
-                    else:
-                        msg = f"链接：{prising_result['url']}\n状态：解析失败了喵QAQ"
-                        node_list.append(Node(content=[Text(msg)]))
-                await bot.send(event, node_list)
-                linking_prising_list.pop(userid)
+                urls_to_parse = linking_prising_list.pop(userid, [])
+                try:
+                    await bot.send(event, '开始解析ing，请耐心等待喵')
+                    prising_list = []
+                    for url in urls_to_parse:
+                        prising_list.append(await link_prising(
+                            url, type='no_draw', proxy=config.common_config.basic_config["proxy"]["http_proxy"],
+                        ))
+                    await bot.send(event, '开始下载图片ing，请耐心等待喵')
+                    node_list = [Node(content=[Text("解析结果如下，请君过目喵")])]
+                    for prising_result in prising_list:
+                        if prising_result['status']:
+                            msg = f"链接：{prising_result['url']}\n状态：解析成功喵"
+                            node_list.append(Node(content=[Text(msg)]))
+                            for img_url in prising_result['pic_url_list']:
+                                try:
+                                    node_list.append(Node(
+                                        content=[Image(file=await _download_link_image(img_url, prising_result, config))]))
+                                except:
+                                    node_list.append(Node(content=[Text('此图片下载失败喵')]))
+                        else:
+                            msg = f"链接：{prising_result['url']}\n状态：解析失败了喵QAQ"
+                            node_list.append(Node(content=[Text(msg)]))
+                    await bot.send(event, node_list)
+                except Exception as exc:
+                    bot.logger.error(f"批量链接解析异常: {exc}")
+                    await bot.send(event, f"批量解析出错了喵: {exc}")
             else:
                 linking_prising_list[userid].append(context)
 
 
 async def cleanup_teamlist(bot):
     global Cachecleaner
-    if Cachecleaner:
-        # bot.logger.info("不再重复启动清理程序。")
-        return
-    while True:
-        bot.logger.info('清理链接解析过期缓存')
-        Cachecleaner = True
-        current_time = time()
-        expired_keys = []
-        for k, v in teamlist.items():
-            if isinstance(k, str) and k.endswith('_recall'):
-                continue
-            if isinstance(v, dict) and 'expire_at' in v:
-                if v['expire_at'] < current_time:
+    Cachecleaner = True
+    try:
+        while True:
+            bot.logger.info('清理链接解析过期缓存')
+            current_time = time()
+            expired_keys = []
+            for k, v in teamlist.items():
+                if isinstance(k, str) and k.endswith('_recall'):
+                    continue
+                if isinstance(v, dict) and 'expire_at' in v:
+                    if v['expire_at'] < current_time:
+                        expired_keys.append(k)
+                else:
                     expired_keys.append(k)
-            else:
-                expired_keys.append(k)
-                bot.logger.warning(f"teamlist[{k}] 格式错误，强制清理: {type(v)}")
+                    bot.logger.warning(f"teamlist[{k}] 格式错误，强制清理: {type(v)}")
 
-        for key in expired_keys:
-            # 同时清理对应的 _recall 键（如果存在）
-            recall_key = f'{key}_recall'
-            teamlist.pop(key, None)
-            teamlist.pop(recall_key, None)
-            bot.logger.debug(f"清理 teamlist 键: {key} 和 {recall_key}")
+            for key in expired_keys:
+                # 同时清理对应的 _recall 键（如果存在）
+                recall_key = f'{key}_recall'
+                teamlist.pop(key, None)
+                teamlist.pop(recall_key, None)
+                bot.logger.debug(f"清理 teamlist 键: {key} 和 {recall_key}")
 
-        bot.logger.debug(f"teamlist 当前键数: {len(teamlist)}")
-        collected = gc.collect()
-        bot.logger.info_func(f"回收了 {collected} 个对象")
-        await asyncio.sleep(1000)
+            bot.logger.debug(f"teamlist 当前键数: {len(teamlist)}")
+            collected = gc.collect()
+            bot.logger.info_func(f"回收了 {collected} 个对象")
+            await asyncio.sleep(1000)
+    finally:
+        Cachecleaner = False
