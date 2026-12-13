@@ -259,6 +259,8 @@ ignore_exact:  # 精确过滤（不区分大小写，去首尾空格后完全匹
   - "steam帮助"
   - "epicfree"
   - "epic喜加一"
+  - "喜加一"
+  - "epic免费"
   - "epichelp"
   - "epic帮助"
   - "zzzbind"

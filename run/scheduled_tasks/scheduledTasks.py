@@ -172,9 +172,6 @@ def main(bot: ExtendBot, config):
         elif task_name == "新闻":
             pass
 
-        elif task_name == "免费游戏喜加一":
-            pass
-
         elif task_name == "每日天文":
             logger.info_func("获取今日nasa天文信息推送")
             img, text = await get_nasa_apod(
@@ -398,15 +395,29 @@ def main(bot: ExtendBot, config):
                     logger.error(f"向群{group_id}推送{task_name}失败，原因：{e}")
                     continue
 
-        elif task_name == "epic喜加一":
-            proxy = config.common_config.basic_config['proxy']['http_proxy'] or None
+        elif task_name in ("epic喜加一", "免费游戏喜加一"):
+            proxy = config.common_config.basic_config.get('proxy', {}).get('http_proxy') or None
             path = await epic_free_game_get(bot=bot, proxy_for_draw=proxy)
-            logger.info_func("推送epic喜加一")
-            for group_id in config.scheduled_tasks.sheduled_tasks_push_groups_ordinary[task_name]["groups"]:
+            if not path:
+                logger.info_func(f"{task_name}: 当前无免费游戏或查询失败，跳过推送")
+                return
+            logger.info_func(f"推送{task_name}")
+            prefix_text = (
+                config.scheduled_tasks.config.get("scheduledTasks", {})
+                .get(task_name, {})
+                .get("text", "")
+            )
+            groups = (
+                config.scheduled_tasks.sheduled_tasks_push_groups_ordinary
+                .get(task_name, {})
+                .get("groups", [])
+            )
+            for group_id in groups:
                 if group_id == 0:
                     continue
                 try:
-                    await bot.send_group_message(group_id, Image(file=path))
+                    msg_parts = [Text(prefix_text), Image(file=path)] if prefix_text else [Image(file=path)]
+                    await bot.send_group_message(group_id, msg_parts)
                     await sleep(6)
                 except Exception as e:
                     logger.error(f"向群{group_id}推送{task_name}失败，原因：{e}")
