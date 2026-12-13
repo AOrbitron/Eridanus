@@ -6,7 +6,7 @@ dynamic_imports = {
     "run.system_plugin.func_collection": [
          "call_user_data_query", "call_user_data_sign",
         "call_change_city", "call_permit",
-        "call_delete_user_history", "call_clear_all_history","operate_group_push_tasks"
+        "operate_group_push_tasks"
     ],
 }
 mface_list = os.listdir("data/pictures/Mface")
@@ -35,16 +35,6 @@ function_declarations=[
             ]
         }
     },
-{
-        "name": "call_delete_user_history",
-        "description": "清理当前对话记录"
-    },
-    {
-        "name": "call_clear_all_history",
-        "description": "清理所有用户的对话记录"
-    },
-
-
     {
         "name": "call_user_data_query",
         "description": "查询用户数据。eg.权限等级等内容。"

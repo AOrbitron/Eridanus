@@ -356,3 +356,59 @@ async def call_list_schedule_tasks(
     except Exception as e:
         logger.error(f"[ScheduleTool] 查询定时任务列表异常: {e}", exc_info=True)
         return f"查询定时任务失败：{e}"
+
+
+async def schedule_task(
+    action: str,
+    description: str = "",
+    time_str: str = "",
+    recur_type: str = "once",
+    weekdays: str = "",
+    action_type: str = "message",
+    prompt_or_message: str = "",
+    tool_name: str = "",
+    tool_params: Union[dict, str, None] = None,
+    city: str = "",
+    task_id_or_keyword: str = "",
+    bot=None,
+    event=None,
+    config=None,
+) -> str:
+    """统一动态定时任务入口：支持 create(创建) / cancel(取消) / list(查询列表)。"""
+    act = str(action or "").strip().lower()
+    if act in ("list", "ls", "query", "查询", "查看"):
+        return await call_list_schedule_tasks(bot=bot, event=event, config=config)
+
+    if act in ("cancel", "delete", "remove", "取消", "删除"):
+        target = str(task_id_or_keyword or description or "").strip()
+        if not target:
+            return "取消定时任务失败：请提供要取消的任务 ID、序号、关键词或 'all'。"
+        return await call_cancel_schedule_task(
+            task_id_or_keyword=target,
+            bot=bot,
+            event=event,
+            config=config,
+        )
+
+    if act in ("create", "add", "set", "创建", "添加", "新增"):
+        desc = str(description or prompt_or_message or tool_name or "").strip()
+        if not desc:
+            return "创建定时任务失败：请提供任务描述 description。"
+        if not str(time_str or "").strip():
+            return "创建定时任务失败：请提供触发时间 time_str。"
+        return await call_create_schedule_task(
+            description=desc,
+            time_str=time_str,
+            recur_type=recur_type or "once",
+            weekdays=weekdays or "",
+            action_type=action_type or "message",
+            prompt_or_message=prompt_or_message or "",
+            tool_name=tool_name or "",
+            tool_params=tool_params,
+            city=city or "",
+            bot=bot,
+            event=event,
+            config=config,
+        )
+
+    return f"不支持的定时任务操作：{action}（仅支持 create / cancel / list）"

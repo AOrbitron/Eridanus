@@ -3,111 +3,53 @@ plugin_description="资源搜集(r18)"
 
 dynamic_imports = {
     "run.resource_collector.resource_search": [
-        "search_book_info", "call_asmr", "call_download_book","jm_search","jm_download","jm_preview"
+        "jm_comic", "zlib_book", "call_asmr"
     ],
     "run.resource_collector.engine_search": ["search_net", "read_html"],
     "run.resource_collector.func_collection": ["iwara_search", "iwara_tendency","telegram_stickers_download"],
 }
 function_declarations=[
     {
-        "name": "jm_search",
-        "description": "jmcomic漫画搜索",
+        "name": "jm_comic",
+        "description": "JMComic漫画：search搜索、preview预览/验车(验车xxxx必用)、download下载PDF",
         "parameters": {
             "type": "object",
             "properties": {
-                "search_topic": {
-                    "type": "string",
-                    "description": "搜索关键字"
-                }
+                "action": {"type": "string", "enum": ["search", "preview", "download"]},
+                "query": {"type": "string", "description": "搜索词(search)"},
+                "comic_id": {"type": "integer", "description": "车牌号(preview/download)"}
             },
-            "required": [
-                "search_topic"
-            ]
+            "required": ["action"]
         }
     },
     {
-        "name": "jm_download",
-        "description": "jmcomic漫画下载",
+        "name": "zlib_book",
+        "description": "Z-Library搜书/下载小说(勿用于JM漫画)",
         "parameters": {
             "type": "object",
             "properties": {
-                "comic_id": {
-                    "type": "integer",
-                    "description": "漫画id。预览和下载时使用"
-                },
+                "action": {"type": "string", "enum": ["search", "download"]},
+                "query": {"type": "string", "description": "书名/作者(search)"},
+                "book_id": {"type": "string", "description": "书ID(download)"},
+                "hash": {"type": "string", "description": "书hash(download)"}
             },
-            "required": [
-                "comic_id"
-            ]
+            "required": ["action"]
         }
     },
-    {
-        "name": "jm_preview",
-        "description": "jmcomic漫画预览,“验车”是预览的另一种称呼。验车xxxx必须触发此命令",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "comic_id": {
-                    "type": "integer",
-                    "description": "漫画id。预览和下载时使用"
-                },
-            },
-            "required": [
-                "comic_id"
-            ]
-        }
-    },
-    {
-                "name": "search_book_info",
-                "description": "search book information by book_name or author_name",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "info": {
-                            "type": "string",
-                            "description": "book_name or author_name"
-                        }
-                    },
-                    "required": [
-                        "info"
-                    ]
-                }
-            },
     {
         "name": "call_asmr",
-        "description": "向用户发送asmr助眠音频。",
+        "description": "发送asmr助眠音频",
         "parameters": {
             "type": "object",
             "properties": {
                 "mode": {
-                    "type": "string", "enum": ["hotest", "random", "latest"], "description": "热门asmr，随机asmr，最新asmr"
+                    "type": "string", "enum": ["hotest", "random", "latest"], "description": "热门/随机/最新"
                 }
             },
             "required": [
                 "mode"
             ]
 
-        }
-    },
-    {
-        "name": "call_download_book",
-        "description": "从zlibrary下载书籍，一般是小说。不要用此接口下载jm漫画",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "book_id": {
-                    "type": "string",
-                    "description": "书籍的id。"
-                },
-                "hash": {
-                    "type": "string",
-                    "description": "书籍的hash。"
-                }
-            },
-            "required": [
-                "book_id",
-                "hash"
-            ]
         }
     },
     {

@@ -10,10 +10,12 @@ dynamic_imports = {
 function_declarations = [
     {
         "name": "clear_chat_history",
-        "description": "清除当前用户与bot的对话历史记录，重置记忆",
+        "description": "清理对话历史(current=当前会话, all=全部用户/仅master)",
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "scope": {"type": "string", "enum": ["current", "all"]}
+            }
         }
     },
     {

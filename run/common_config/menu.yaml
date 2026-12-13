@@ -108,7 +108,7 @@ help_menu: # 修改本文件或使用 WebUI 菜单编辑器保存后，发送 /r
       序号7:
         类型: 文字
         内容文本:
-          - "[title]AI图片检测[/title]\n  ai图检测          [des]先发指令再发图[/des]\n  ai图检测[图片]    [des]发指令时直接带上图片[/des]\n  [des]支持函数调用，可让 bot 甄别聊天记录里的 AI 图[/des]"
+          - "[title]AI图片检测[/title]\n  鉴ai / 鉴图 / ai检测 [des]引用图片直接发，或带图发送（兼容 ai图检测 / 查ai）[/des]\n  [des]支持先发指令后发图、私聊及函数调用，内置元数据直检与 Sightengine 检测[/des]"
     page4:
       序号1:
         类型: 文字

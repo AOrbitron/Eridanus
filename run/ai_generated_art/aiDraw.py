@@ -1,15 +1,17 @@
 import asyncio
 import base64
+import time
 import traceback
 from io import BytesIO
 
 import httpx
 from bs4 import BeautifulSoup
 
-from developTools.event.events import GroupMessageEvent
-from developTools.message.message_components import Image, Node, Text
+from developTools.event.events import GroupMessageEvent, PrivateMessageEvent
+from developTools.message.message_components import Image, Node, Reply, Text
 
 
+from run.ai_generated_art.service.aiArtModerate import detect_ai_image
 from run.ai_generated_art.service.modelscope_text2img import modelscope_drawer
 from run.ai_generated_art.service.hf_t2i import hf_drawer
 from run.ai_generated_art.service.setu_moderate import pic_audit_standalone
@@ -279,32 +281,45 @@ async def call_text2img1(bot, event, config, tag):
             turn = max(0, turn - 1)
 
 
-async def call_aiArtModerate(bot, event, config, img_url):
-    try:
-        """
-        traceanime检测
-        """
-        try:
-            res = await anime_trace(img_url)
-            bot.logger.info("traceanime调用成功,结果：{res[2]}")
-            res = f"traceanime检测结果：{res[2]}(True为ai作品，False为非ai作品)"
-        except Exception as e:
-            res = "traceanime调用失败"
+_AI_DETECT_COMMANDS = frozenset({"ai图检测", "ai检测", "鉴ai", "鉴图", "查ai"})
+_AI_DETECT_PENDING_TTL = 60.0
 
-        try:
-            r = await aiArtModerate(img_url, config.ai_generated_art.config["sightengine"]["api_user"],
-                                    config.ai_generated_art.config["sightengine"]["api_secret"])
-            r = f"aiArtModerate调用成功，ai生成的可能性为：{r}"
-        except Exception as e:
-            r = f"aiArtModerate调用失败。{e}"
+
+def _is_ai_detect_command(text: str) -> bool:
+    cleaned = str(text or "").strip()
+    if cleaned.startswith(("/", "#", "＃")):
+        cleaned = cleaned[1:].strip()
+    return cleaned.casefold() in _AI_DETECT_COMMANDS
+
+
+async def call_aiArtModerate(bot, event, config, img_url, direct_reply: bool = False):
+    try:
+        result = await detect_ai_image(img_url, config)
+        bot.logger.info(
+            f"[aiArtModerate] 检测完成: verdict={result.get('verdict')} "
+            f"prob={result.get('ai_probability')} metadata_hit={bool((result.get('metadata_hit') or {}).get('detected'))}"
+        )
+
         from framework_common.framework_util.reply_config import core_reply_enabled, active_llm_config
-        if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
-            return {"msg": f"api调用结果为，{res}\n{r}"}
-        else:
-            await bot.send(event, f"图片为ai创作的可能性为{r}%", True)
+
+        if not direct_reply and (core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False)):
+            return {
+                "msg": result["llm_msg"],
+                "verdict": result["verdict"],
+                "ai_probability": result["ai_probability"],
+                "metadata_hit": bool((result.get("metadata_hit") or {}).get("detected")),
+                "text": result["text"],
+            }
+
+        await bot.send(event, result["text"], True)
+        return result
     except Exception as e:
-        bot.logger.error(e)
-        msg = await bot.send(event, f"aiArtModerate调用失败。{e}")
+        bot.logger.error(f"[aiArtModerate] 调用失败: {e}\n{traceback.format_exc()}")
+        if not direct_reply:
+            from framework_common.framework_util.reply_config import core_reply_enabled, active_llm_config
+            if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
+                return {"msg": f"AI 图片检测调用失败：{e}"}
+        msg = await bot.send(event, f"AI 图片检测失败：{e}", True)
         await delay_recall(bot, msg)
 
 
@@ -374,23 +389,53 @@ async def nai3(bot, event, config, tag):
 
 
 def main(bot, config):
-    ai_img_recognize = {}
+    ai_img_recognize: dict[tuple, float] = {}
+
+    async def _handle_ai_detect(event):
+        try:
+            now = time.monotonic()
+            expired_keys = [k for k, exp in ai_img_recognize.items() if exp <= now]
+            for k in expired_keys:
+                ai_img_recognize.pop(k, None)
+
+            scope_id = getattr(event, "group_id", None) or f"private:{event.user_id}"
+            pending_key = (scope_id, event.user_id)
+            text = str(getattr(event, "pure_text", "") or "").strip()
+            is_cmd = _is_ai_detect_command(text)
+            is_pending = pending_key in ai_img_recognize
+
+            if not is_cmd and not is_pending:
+                return
+
+            img_url = await get_img(event, bot)
+            if img_url:
+                ai_img_recognize.pop(pending_key, None)
+                await call_aiArtModerate(bot, event, config, img_url, direct_reply=True)
+                return
+
+            if is_cmd:
+                chain = getattr(event, "message_chain", None)
+                if chain and chain.has(Reply):
+                    msg = await bot.send(event, "引用的消息里没有检测到图片，请引用包含图片的消息或直接发送图片~", True)
+                    await delay_recall(bot, msg)
+                    return
+                ai_img_recognize[pending_key] = now + _AI_DETECT_PENDING_TTL
+                msg = await bot.send(
+                    event,
+                    "请发送要检测的图片（60秒内有效；也可直接引用图片发送「鉴ai」/「ai检测」）",
+                    True,
+                )
+                await delay_recall(bot, msg)
+        except Exception as e:
+            bot.logger.warning(f"[aiArtModerate] 指令处理异常: {e}")
 
     @bot.on(GroupMessageEvent)
-    async def search_image(event:GroupMessageEvent):
-        try:
-            if str(event.pure_text) == "ai图检测" or (
-                    event.get("at") and event.get("at")[0]["qq"] == str(bot.id) and event.get("text")[0] == "ai图检测"):
-                msg = await bot.send(event, "请发送要检测的图片")
-                await delay_recall(bot, msg)
-                ai_img_recognize[event.sender.user_id] = []
-            if "ai图检测" in str(event.pure_text) or event.sender.user_id in ai_img_recognize:
-                if await get_img(event,bot):
-                    img_url = await get_img(event,bot)
-                    await call_aiArtModerate(bot, event, config, img_url)
-                    ai_img_recognize.pop(event.sender.user_id)
-        except Exception as e:
-            pass
+    async def search_image(event: GroupMessageEvent):
+        await _handle_ai_detect(event)
+
+    @bot.on(PrivateMessageEvent)
+    async def search_image_private(event: PrivateMessageEvent):
+        await _handle_ai_detect(event)
 
     @bot.on(GroupMessageEvent)
     async def collection_draw(event):

@@ -71,17 +71,7 @@ def check_censored(positive, censored_words):
         if word.lower() in words:
             return True
     return
-async def aiArtModerate(imgurl,api_user,api_secret):
-    params = {
-        'url': f'{imgurl}',
-        'models': 'genai',
-        'api_user': f'{api_user}',
-        'api_secret': f'{api_secret}'
-    }
-    async with httpx.AsyncClient() as client:
-        response = await client.get('https://api.sightengine.com/1.0/check.json', params=params)
-        data = response.json()
-    return data["type"]['ai_generated']*100
+from .aiArtModerate import aiArtModerate, aiArtModerate_detail, detect_ai_image
 async def get_image_dimensions(base64_string):
     try:
         if ',' in base64_string:

@@ -9,7 +9,7 @@ from framework_common.database_util.User import get_user
 from framework_common.framework_util.websocket_fix import ExtendBot
 from framework_common.framework_util.yamlLoader import YAMLManager
 from framework_common.utils.random_str import random_str
-from framework_common.utils.utils import download_img
+from framework_common.utils.utils import download_img, get_img
 from run.basic_plugin.service.imgae_search.eridanus_img_search_server import search_
 from run.basic_plugin.service.imgae_search.image_search2 import fetch_results
 from run.basic_plugin.service.imgae_search.soutubot import async_search_by_image
@@ -54,19 +54,25 @@ def is_local_file_path(url: str) -> bool:
 image_search = {}
 
 
-async def call_image_search(bot, event, config, image_url=None):
+async def call_image_search(bot, event, config, image_url=None, mode: str = "all"):
     """
-    通用图片搜索（并发调用聚合搜图、soutu.bot、eridanus搜图引擎以及 AVScan 截图搜番号）。
-    支持群聊消息和 Function Calling 调用。
-    始终先将图片保存到本地缓存，再统一以文件上传路径进行搜索，避免第三方或CDN反爬引发的请求异常。
+    通用图片搜索与动漫角色识别（整合原 call_character_identify）：
+    - mode="all"（默认）：并发调用聚合搜图(SauceNAO+AnimeTrace)、soutu.bot、eridanus搜图引擎以及 AVScan 截图搜番号。
+    - mode="character"：仅调用 AnimeTrace 识别图中动漫角色（Node 合并转发输出）。
+    支持群聊消息和 Function Calling 调用，始终先保存到本地缓存再统一上传。
     """
     user_info = await get_user(event.user_id, event.sender.nickname)
-    bot.logger.info("接收来自 用户：" + str(event.sender.user_id) + " 的搜图指令")
+    bot.logger.info("接收来自 用户：" + str(event.sender.user_id) + f" 的搜图指令 (mode={mode})")
+
+    norm_mode = str(mode or "all").strip().lower()
+    is_char_only = norm_mode in ("character", "char", "role", "identify", "人物", "角色")
 
     search_cfg = config.basic_plugin.config.get("搜图", {})
-    if (not search_cfg.get("聚合搜图", True) and
-            not search_cfg.get("soutu_bot", True) and
-            not search_cfg.get("avscan", True)):
+    if not is_char_only and (
+        not search_cfg.get("聚合搜图", True)
+        and not search_cfg.get("soutu_bot", True)
+        and not search_cfg.get("avscan", True)
+    ):
         await bot.send(event, "没有开启任何搜图功能")
         return {"status": "error", "message": "没有开启任何搜图功能"}
 
@@ -76,13 +82,15 @@ async def call_image_search(bot, event, config, image_url=None):
         await bot.send(event, "权限不够呢.....")
         return {"status": "error", "message": "权限不够"}
 
-    # 1. 提取图片来源
+    # 1. 提取图片来源（优先入参，其次当前/引用消息）
     if not image_url:
-        images = event.get("image")
-        if images and len(images) > 0:
-            raw_target = images[0].get("url") or images[0].get("file")
-        else:
-            await bot.send(event, "未检测到图片，请提供图片URL或随消息发送图片")
+        raw_target = await get_img(event, bot)
+        if not raw_target:
+            images = event.get("image")
+            if images and len(images) > 0:
+                raw_target = images[0].get("url") or images[0].get("file")
+        if not raw_target:
+            await bot.send(event, "未检测到图片，请提供图片URL或随消息/引用发送图片")
             return {"status": "error", "message": "未检测到图片"}
     else:
         raw_target = image_url
@@ -108,6 +116,11 @@ async def call_image_search(bot, event, config, image_url=None):
             bot.logger.error(f"下载图片失败: {e}")
             await bot.send(event, "图片下载失败，请稍后重试")
             return {"status": "error", "message": f"图片下载失败: {e}"}
+
+    if is_char_only:
+        from run.acg_infromation.character_identify import call_character_identify
+        res = await call_character_identify(bot, event, config, local_img_path)
+        return res or {"status": "success", "mode": "character"}
 
     recall_id = await bot.send(event, "正在搜索图片，请等待结果返回.....")
 

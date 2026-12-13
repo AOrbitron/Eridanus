@@ -18,41 +18,12 @@ if sys.platform == 'win32':
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 
-async def call_bangumi_search(bot, event, config, keywords, cat):
-    try:
-        dic = {"番剧": 'all', "动画": 2, "书籍": 1, "游戏": 4, "音乐": 3, "三次元": 6}
-        url = f"https://bgm.tv/subject_search/{keywords}?cat={dic[cat]}"
-        resu = await bangumisearch(url)
-        subjectlist = resu[1]
-        crtlist = resu[2]
-        order = 1
-        if str(event.pure_text).startswith("0") and order <= len(crtlist):
-            crt = crtlist[order - 1].find("a")["href"]
-            url = "https://bgm.tv" + crt
-            bot.logger.info("正在获取" + crt + "详情")
-            path = f"data/pictures/cache/search-{keywords}-0{order}.png"
-            title = crtlist[order - 1].find("a").string
-        elif 1 <= order <= len(subjectlist):
-            subject = subjectlist[order - 1].find("a")["href"]
-            url = "https://bgm.tv" + subject
-            bot.logger.info("正在获取" + subject + "详情")
-            path = f"data/pictures/cache/search-{keywords}-{order}.png"
-            title = subjectlist[order - 1].find("a").string
-        else:
-            await bot.send(event, "查询失败！不规范的操作")
-            searchtask.pop(event.sender.user_id)
-            return
-        try:
-            bot.logger.info("正在获取" + title + "详情")
-            await screenshot_to_pdf_and_png(url, path, 1080, 1750)
-            await bot.send(event, [Text(f'查询结果：{title}'), Image(file=path)])
-        except Exception as e:
-            bot.logger.error(e)
-            await bot.send(event, "查询失败，重新试试？")
-
-    except Exception as e:
-        bot.logger.error(e)
-        await bot.send(event, "查询失败，重新试试？")
+async def call_bangumi_search(bot, event, config, keywords, cat="全部"):
+    """兼容旧版调用入口，转发至统一的 anime_game_service_func_collection（Node 合并转发输出）。"""
+    from run.acg_infromation.func_collection import anime_game_service_func_collection
+    return await anime_game_service_func_collection(
+        bot, event, config, m_type="bangumi", query_target=keywords, cat=cat
+    )
 
 
 async def call_remen(bot, event, config):

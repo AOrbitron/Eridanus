@@ -1,4 +1,5 @@
 
+import inspect
 import os
 import urllib.parse
 
@@ -63,25 +64,91 @@ def is_local_file_path(url: str) -> bool:
     norm = get_local_file_path(u)
     return os.path.exists(norm)
 
-async def get_img(event,bot):
-    """
-    获取消息中或者引用消息中的图片url，如果没有找到返回False
-    """
-    if event.message_chain.has(Reply):
-            msg = await bot.get_msg(event.message_chain.get(Reply)[0].id)
-            bot.logger.info(f"获取到的消息：{msg.message_chain}")
-            if msg.message_chain.has(Bot_Image):
-                return msg.message_chain.get(Bot_Image)[0].url or msg.message_chain.get(Bot_Image)[0].file
-            elif msg.message_chain.has(Mface):
-                return msg.message_chain.get(Mface)[0].url or msg.message_chain.get(Mface)[0].file
-            else:
-                return False
-    elif event.message_chain.has(Bot_Image):
-        return event.message_chain.get(Bot_Image)[0].url or event.message_chain.get(Bot_Image)[0].file
-    elif event.message_chain.has(Mface):
-        return event.message_chain.get(Mface)[0].url or event.message_chain.get(Mface)[0].file
-    else:
+def _extract_img_from_chain(chain):
+    """从 MessageChain 或消息段列表中提取首个 Image / Mface 的 url 或 file。"""
+    if not chain:
         return False
+    if hasattr(chain, "has") and hasattr(chain, "get"):
+        if chain.has(Bot_Image):
+            item = chain.get(Bot_Image)[0]
+            url = getattr(item, "url", None) or getattr(item, "file", None)
+            if url:
+                return url
+        if chain.has(Mface):
+            item = chain.get(Mface)[0]
+            url = getattr(item, "url", None) or getattr(item, "file", None)
+            if url:
+                return url
+        return False
+
+    if isinstance(chain, (list, tuple)):
+        for seg in chain:
+            if isinstance(seg, (Bot_Image, Mface)):
+                url = getattr(seg, "url", None) or getattr(seg, "file", None)
+                if url:
+                    return url
+            elif isinstance(seg, dict) and seg.get("type") in ("image", "mface"):
+                data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                url = data.get("url") or data.get("file") or seg.get("url") or seg.get("file")
+                if url:
+                    return url
+    return False
+
+
+async def get_img(event, bot):
+    """
+    获取消息中或者引用消息中的图片 url，如果没有找到返回 False。
+    兼容 OneBot v11 与 Milky 适配器（自动透传 group_id/user_id 上下文，支持对象或 dict 返回结构）；
+    若引用消息中不含图片，则自动回退检查当前消息自身是否附带图片。
+    """
+    chain = getattr(event, "message_chain", None)
+    if not chain:
+        return False
+
+    if chain.has(Reply):
+        reply_id = chain.get(Reply)[0].id
+        try:
+            try:
+                msg_id_arg = int(reply_id)
+            except (TypeError, ValueError):
+                msg_id_arg = reply_id
+
+            get_msg_fn = getattr(bot, "get_msg", None)
+            if callable(get_msg_fn):
+                kwargs = {}
+                try:
+                    params = inspect.signature(get_msg_fn).parameters
+                    if "group_id" in params and getattr(event, "group_id", None) is not None:
+                        kwargs["group_id"] = event.group_id
+                    if "user_id" in params and getattr(event, "group_id", None) is None and getattr(event, "user_id", None) is not None:
+                        kwargs["user_id"] = event.user_id
+                except (TypeError, ValueError):
+                    pass
+                msg = await get_msg_fn(msg_id_arg, **kwargs)
+            else:
+                msg = None
+        except Exception as exc:
+            if hasattr(bot, "logger"):
+                bot.logger.warning(f"get_img 拉取引用消息 get_msg({reply_id}) 失败: {exc}")
+            msg = None
+
+        if msg is not None:
+            quoted_chain = None
+            if isinstance(msg, dict):
+                data = msg.get("data") if isinstance(msg.get("data"), dict) else msg
+                quoted_chain = data.get("message") or msg.get("message")
+            elif hasattr(msg, "message_chain"):
+                quoted_chain = msg.message_chain
+            elif hasattr(msg, "message"):
+                quoted_chain = msg.message
+
+            if hasattr(bot, "logger"):
+                bot.logger.debug(f"get_img 获取到的引用消息：{quoted_chain}")
+            quoted_img = _extract_img_from_chain(quoted_chain)
+            if quoted_img:
+                return quoted_img
+
+    return _extract_img_from_chain(chain)
 
 
 

@@ -160,6 +160,40 @@ async def call_download_book(bot,event,config,book_id: str,hash:str):
     else:
         await bot.send(event, "你没有权限使用该功能")
 
+
+async def zlib_book(
+    bot,
+    event,
+    config,
+    action: str,
+    query: str = "",
+    book_id: str = "",
+    hash: str = "",
+    **kwargs,
+):
+    """统一 Z-Library 书籍/小说工具：search(搜索) / download(下载)。"""
+    act = str(action or "").strip().lower()
+    if act in ("search", "搜索", "find"):
+        keyword = str(query or kwargs.get("info") or "").strip()
+        if not keyword:
+            await bot.send(event, "请提供要搜索的书名或作者名~", True)
+            return {"status": "failed", "message": "缺少搜索关键词"}
+        await search_book_info(bot, event, config, keyword)
+        return {"status": "ok", "action": "search", "query": keyword}
+
+    if act in ("download", "下载"):
+        bid = str(book_id or "").strip()
+        bhash = str(hash or kwargs.get("book_hash") or "").strip()
+        if not bid or not bhash:
+            await bot.send(event, "下载书籍需要同时提供 book_id 和 hash，请先搜书获取~", True)
+            return {"status": "failed", "message": "缺少 book_id 或 hash"}
+        await call_download_book(bot, event, config, bid, bhash)
+        return {"status": "ok", "action": "download", "book_id": bid}
+
+    await bot.send(event, f"不支持的 Z-Library 操作：{action}", True)
+    return {"status": "failed", "message": f"不支持的 action: {action}"}
+
+
 async def call_asmr(bot, event, config, try_again=False, mode="random"):
     user_info = await get_user(event.user_id)
     if user_info.permission >= config.resource_collector.config["asmr"]["asmr_level"]:
@@ -774,6 +808,39 @@ async def jm_preview(bot, event, config, comic_id=607279,mode_check='preview'):
         return {"status": "failed", "message": "你没有权限使用该功能"}
     asyncio.create_task(_call_jm())
     return {"status": "running", "message": "任务已在后台启动，请耐心等待结果"}
+
+
+async def jm_comic(
+    bot,
+    event,
+    config,
+    action: str,
+    query: str = "",
+    comic_id=None,
+    **kwargs,
+):
+    """统一 JMComic 漫画工具：search(搜索) / preview(预览/验车) / download(下载PDF)。"""
+    act = str(action or "").strip().lower()
+    if act in ("search", "搜索"):
+        keyword = str(query or kwargs.get("search_topic") or (comic_id if comic_id is not None else "")).strip()
+        if not keyword:
+            await bot.send(event, "请输入要搜索的关键词~", True)
+            return {"status": "failed", "message": "缺少搜索关键词"}
+        return await jm_search(bot, event, config, keyword)
+
+    if act in ("preview", "验车", "预览", "download", "下载"):
+        raw_id = comic_id if comic_id is not None else query
+        digits = re.findall(r"\d+", str(raw_id or ""))
+        if not digits:
+            await bot.send(event, "请提供有效的 JM 车牌号（纯数字 ID）~", True)
+            return {"status": "failed", "message": "缺少有效的 comic_id"}
+        cid = int(digits[0])
+        if act in ("preview", "验车", "预览"):
+            return await jm_preview(bot, event, config, cid)
+        return await jm_download(bot, event, config, cid)
+
+    await bot.send(event, f"不支持的 JM 操作：{action}", True)
+    return {"status": "failed", "message": f"不支持的 action: {action}"}
 
 
 def main(bot, config):
