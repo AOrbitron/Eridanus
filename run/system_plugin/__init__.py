@@ -13,20 +13,21 @@ mface_list = os.listdir("data/pictures/Mface")
 function_declarations=[
     {
         "name": "operate_group_push_tasks",
-        "description": "添加或取消推送任务",
+        "description": "群定时推送订阅管理(对齐/cron add|remove)：true订阅，false取消",
         "parameters": {
             "type": "object",
             "properties": {
                 "task_type": {
-                    "type": "string", "enum": ["asmr", "bilibili"], "description": "任务类型: asmr/b站动态 "
+                    "type": "string",
+                    "enum": [
+                        "all", "忍术大学习", "每日天文", "bing每日图像", "单向历", "bangumi",
+                        "nightASMR", "摸鱼人日历", "新闻", "免费游戏喜加一",
+                        "早安", "午安", "晚安", "每日壁画王", "epic喜加一", "jm每日推送"
+                    ]
                 },
                 "operation": {
                     "type": "boolean",
-                    "description": "true为添加，false为取消"
-                },
-                "target_uid": {
-                    "type": "integer",
-                    "description": "b站动态订阅，目标uid"
+                    "description": "true订阅/false取消"
                 }
             },
             "required": [

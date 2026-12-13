@@ -155,13 +155,54 @@ async def call_fortune(bot, event, config):
     await bot.send(event, [Text(f"{event.sender.nickname}今天的运势是："), Image(file=card_)])
 
 
-async def call_pick_music(bot, event, config, aim):
+async def call_pick_music(
+    bot,
+    event,
+    config,
+    aim: str = "",
+    action: str = "card",
+    level: str = None,
+    url: str = "",
+):
+    """
+    统一网易云音乐工具（整合原点歌 call_pick_music 与网易云解析下载 parse_cloud_music）：
+    - action="card"（默认）：按歌名/歌手搜索并发送网易云音乐卡片
+    - action="download"（或 aim/url 为网易云链接）：解析并下载网易云单曲音频文件与封面卡片
+    """
+    target = str(url or aim or "").strip()
+    if not target:
+        await bot.send(event, "请提供歌名、歌手或网易云音乐链接/ID~")
+        return {"status": "failed", "message": "缺少歌曲信息"}
+
+    act = str(action or "card").strip().lower()
+    is_url = target.startswith(("http://", "https://")) or "163.com" in target or "163cn.tv" in target
+    want_download = act in ("download", "parse", "dl", "下载", "解析") or is_url
+
+    if want_download:
+        from run.streaming_media.cloud_music_parsing import parse_cloud_music
+        song_target = target
+        if not is_url and not target.isdigit():
+            try:
+                r = await cccdddm(target)
+                if not r:
+                    await bot.send(event, f"没有找到歌曲「{target}」~")
+                    return {"status": "not_found", "aim": target}
+                song_target = str(r[0][1])
+            except Exception as e:
+                bot.logger.error(f"Error searching music for download: {e}")
+                await bot.send(event, "搜索歌曲失败，请提供网易云链接或歌曲ID试试~")
+                return {"status": "failed", "message": str(e)}
+        await parse_cloud_music(bot, event, config, song_target, level=level)
+        return {"status": "ok", "action": "download", "target": song_target}
+
     try:
-        r = await cccdddm(aim)
+        r = await cccdddm(target)
         await bot.send(event, Music(type="163", id=r[0][1]))
+        return {"status": "ok", "action": "card", "song_id": r[0][1]}
     except Exception as e:
         bot.logger.error(f"Error in pick_music: {e}")
         await bot.send(event, "出错了，再试一次看看？")
+        return {"status": "failed", "message": str(e)}
 
 
 def main(bot, config):

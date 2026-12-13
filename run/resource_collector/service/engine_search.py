@@ -1,276 +1,329 @@
-from sys import getsizeof
+# -*- coding: utf-8 -*-
+"""
+统一联网搜索与网页正文读取引擎（面向 2H2G 轻量部署）：
+- 搜索：并发调用 DuckDuckGo HTML 与 Bing CN（无硬编码个人 Cookie、无失效公共 SearXNG 节点），自动 URL 解码与去重
+- 读网页：优先直连读取并提取正文（兼容 httpx 0.27/0.28+ 代理回退、防超时、防超大正文爆上下文），
+  遇到 JS 渲染页/反爬空壳时自动回退 Jina Reader (r.jina.ai) 获取干净 Markdown
+"""
+
+import asyncio
+import base64
+import re
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
-import asyncio
 from bs4 import BeautifulSoup
-import re
-import time
-from urllib.parse import urljoin, quote, unquote
-import gc
 
-#from test1 import analyze_objects
+_DEFAULT_HEADERS = {
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+}
 
-
-async def fetch_url(url, headers):
-    async with httpx.AsyncClient() as client:
-        response = await client.get(url, headers=headers, timeout=20.0)
-        return response
-
-
-def extract_div_contents(html_content):
-    """从Baidu搜索结果HTML中提取标题、链接和内容。"""
-    soup = BeautifulSoup(html_content, 'html.parser')
-    result_op_divs = soup.find_all('div', class_='result-op c-container new-pmd')
-    result_xpath_log_divs = soup.find_all('div', class_='result c-container xpath-log new-pmd')
-
-    entries = []
-
-    for div in result_op_divs + result_xpath_log_divs:
-        title_tag = div.find('h3')
-        title = title_tag.get_text(strip=True) if title_tag else "无标题"
-        link_tag = div.find('a', href=True)
-        link = link_tag['href'] if link_tag else "无链接"
-
-        all_texts = [text for text in div.stripped_strings if text != title]
-        content = ' '.join(all_texts)
-
-        content = re.sub(r'UTC\+8(\d{5}:\d{2}:\d{2})', lambda x: 'UTC+8 ' + ':'.join(
-            [x.group(1)[i:i + 2] for i in range(0, len(x.group(1)), 2)]).lstrip(':'), content)
-        content = re.sub(r'(\d{2}:\d{2})(\d{4}-\d{2}-\d{2})', r'\1 \2', content)
-        content = re.sub(r'(\d{2}) (\d{2}) : (\d{2}) (\d{2}) : (\d{2}) (\d{2})', r'\1:\3:\5', content)
-
-        entries.append({
-            'title': title,
-            'link': link,
-            'content': content
-        })
-
-    return entries
+_BINARY_EXTS = (
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".exe", ".msi", ".apk", ".dmg",
+    ".iso", ".pdf", ".mp4", ".mkv", ".avi", ".mp3", ".wav", ".flac",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bin",
+)
 
 
-async def baidu_search(query):
-    current_timestamp = int(time.time())
-    url = f"https://www.baidu.com/s?wd={query}"
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-        "Accept-Encoding": "identity",  # Request uncompressed content
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-        "Connection": "keep-alive",
-        "Cookie": "BAIDUID_BFESS=A66237379B97E6A261B58CF57A599B36:FG=1; BAIDU_WISE_UID=wapp_1735376969138_24; ZFY=SAnc8iRNM:ANXuj2oLMz5qIRu8biHnpXnJWjpW7TDpqQ:C; __bid_n=19411378e1092166a470ad; BDUSS=hrYmdrV3J6YURhcXNVdmhEdzl6R285cXlUOEUxTjljVThOZFlPdkt1ck1PTHhuSVFBQUFBJCQAAAAAAAAAAAEAAAC8k8VDx-W0v7XE0MfQxzIwMDkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMynlGfMp5RnWm; BDUSS_BFESS=hrYmdrV3J6YURhcXNVdmhEdzl6R285cXlUOEUxTjljVThOZFlPdkt1ck1PTHhuSVFBQUFBJCQAAAAAAAAAAAEAAAC8k8VDx-W0v7XE0MfQxzIwMDkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMynlGfMp5RnWm; RT=\"z=1&dm=baidu.com&si=67fe5ea0-9903-498c-8a2c-caac8abb3423&ss=m6rr8uo8&sl=2&tt=6lh&bcn=https%3A%2F%2Ffclog.baidu.com%2Flog%2Fweirwood%3Ftype%3Dperf&ld=6js&ul=82y&hd=838\"; BIDUPSID=A66237379B97E6A261B58CF57A599B36; PSTM=1738765634; BDRCVFR[BIVAaPonX6T]=-_EV5wtlMr0mh-8uz4WUvY; H_PS_PSSID=61027_61672_61987; BD_UPN=12314753; BA_HECTOR=ak0h04a58k80a0a1a42h00a08krj591jq6ta41v; delPer=0; BD_CK_SAM=1; PSINO=3; BDORZ=FFFB88E999055A3F8A630C64834BD6D0; channel=bing; baikeVisitId=ed9be3e1-1a99-40db-ba9e-5fb15086499e; sugstore=1; H_PS_645EC=b0c8DXwu1zardcmOPhN4OqPWlhNdg5njr4BBu4r%2FG3omWhcYKkp9EBJovo73j%2BCbdzDizw7sKluo",
-        "DNT": "1",
-        "Host": "www.baidu.com",
-        "Referer": "https://www.baidu.com/s?wd=%E6%97%B6%E9%97%B4&base_query=%E6%97%B6%E9%97%B4&pn=0&oq=%E6%97%B6%E9%97%B4&tn=68018901_58_oem_dg&ie=utf-8&usm=4&rsv_idx=2&rsv_pq=db1e11ba0149dd28&rsv_t=051f4Gfs0d6O1kjBloAcKUq0VT1U06iWRPu%2FNeyVIvZiNPdxDgnaeJjnszjKZFtGWofQv4iUGorN",
-        "Sec-Ch-Ua": "\"Not A(Brand\";v=\"8\", \"Chromium\";v=\"132\", \"Microsoft Edge\";v=\"132\"",
-        "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": "\"Windows\"",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "Upgrade-Insecure-Requests": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0",
-        "X-Custom-Time": str(current_timestamp),
+def _get_proxy(config: Any = None) -> Optional[str]:
+    if config is None:
+        return None
+    try:
+        p = str(config.common_config.basic_config.get("proxy", {}).get("http_proxy") or "").strip()
+        return p or None
+    except Exception:
+        return None
+
+
+def _build_client(timeout: float = 15.0, proxy: Optional[str] = None, headers: Optional[dict] = None) -> httpx.AsyncClient:
+    kwargs: Dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout, connect=min(8.0, timeout)),
+        "follow_redirects": True,
+        "trust_env": False,
+        "headers": headers or _DEFAULT_HEADERS,
     }
-
-    response = await fetch_url(url, headers)
-    html_content = response.text
-    entries = extract_div_contents(html_content)
-
-    del response
-    del html_content
-
-    result_parts = ["baidu搜索结果:"]
-    for entry in entries:
-        result_parts.append(f"标题: {entry['title']}\n链接: {entry['link']}\n内容: {entry['content']}\n" + "- " * 10)
-
-    return "\n".join(result_parts)
+    if proxy:
+        kwargs["proxy"] = proxy
+    try:
+        return httpx.AsyncClient(**kwargs)
+    except TypeError:
+        if "proxy" in kwargs:
+            kwargs["proxies"] = kwargs.pop("proxy")
+        return httpx.AsyncClient(**kwargs)
 
 
-async def searx_search(query):
-    url = 'https://searx.bndkt.io/search'
-    current_timestamp = int(time.time())
-    params = {
-        'q': query,
-        'categories': 'general',
-        'language': 'zh-CN',
-        'time_range': '',
-        'safesearch': '0',
-        'theme': 'simple'
-    }
+def _decode_bing_url(href: str) -> str:
+    """解码 Bing 搜索结果中的 /ck/a?...&u=a1... 跳转链接。"""
+    if not href or "bing.com/ck/a" not in href:
+        return href
+    try:
+        qs = parse_qs(urlparse(href).query)
+        raw_u = (qs.get("u") or [""])[0]
+        if raw_u.startswith("a1"):
+            b64 = raw_u[2:]
+            padding = "=" * (-len(b64) % 4)
+            decoded = base64.urlsafe_b64decode(b64 + padding).decode("utf-8", errors="ignore")
+            if decoded.startswith(("http://", "https://")):
+                return decoded
+    except Exception:
+        pass
+    return href
 
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-        "Accept-Encoding": "gzip, deflate, br, zstd",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-        "Cache-Control": "max-age=0",
-        "Connection": "keep-alive",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Cookie": "_pk_id.3.9c95=99d38b3e33bd1ecf.1738772334.; _pk_ses.3.9c95=1",
-        "DNT": "1",
-        "Host": "searx.bndkt.io",
-        "Origin": "null",
-        "Sec-Ch-Ua": "\"Not A(Brand\";v=\"8\", \"Chromium\";v=\"132\", \"Microsoft Edge\";v=\"132\"",
-        "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": "\"Windows\"",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-User": "?1",
-        "Upgrade-Insecure-Requests": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0",
-        "X-Custom-Time": str(current_timestamp),
-    }
 
-    async with httpx.AsyncClient() as client:
+def _decode_ddg_url(href: str) -> str:
+    """解码 DuckDuckGo HTML 结果中的 uddg 跳转链接。"""
+    if not href:
+        return ""
+    if href.startswith("//"):
+        href = "https:" + href
+    if "uddg=" in href:
         try:
-            response = await client.get(url, params=params, headers=headers, timeout=20.0)
-            response.raise_for_status()
-
-            soup = BeautifulSoup(response.text, 'html.parser')
-            del response
-
-            articles = soup.find_all('article', class_='result result-default category-general')
-
-            results = []
-            for article in articles:
-                title = article.find('h3').get_text(strip=True)
-                link = article.find('a', class_='url_header')['href']
-                content = article.find('p', class_='content').get_text(strip=True)
-                results.append(f"标题: {title}\n链接: {link}\n内容: {content}\n{'- ' * 10}")
-            del soup
-
-            final_output = "searx搜索结果:\n" + "\n".join(results)
-            return final_output
-
-        except httpx.HTTPStatusError as exc:
-            return f"HTTP错误: {exc}\n响应内容: {exc.response.text}"
-        except httpx.RequestError as exc:
-            return f"请求错误: {exc}"
+            qs = parse_qs(urlparse(href).query)
+            target = (qs.get("uddg") or [""])[0]
+            if target:
+                return unquote(target)
+        except Exception:
+            pass
+    return href
 
 
-async def html_read(url, config=None,proxies=None):
-    """内存优化版本的html_read函数"""
-    headers = {
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
-        "Cache-Control": "max-age=0",
-        "DNT": "1",
-        "Priority": "u=0, i",
-        "Referer": "https://github.com/",
-        "Sec-Ch-Ua": "\"Not A(Brand\";v=\"8\", \"Chromium\";v=\"132\", \"Microsoft Edge\";v=\"132\"",
-        "Sec-Ch-Ua-Mobile": "?0",
-        "Sec-Ch-Ua-Platform": "\"Windows\"",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-User": "?1",
-        "Upgrade-Insecure-Requests": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0"
-    }
+async def ddg_search(query: str, config: Any = None, max_results: int = 6) -> List[Dict[str, str]]:
+    """通过 DuckDuckGo HTML 接口搜索（无需 Cookie / Key）。"""
+    proxy = _get_proxy(config)
+    attempts: List[Optional[str]] = [None] + ([proxy] if proxy else [])
 
-    if proxies is None:
-        if config and config.common_config.basic_config["proxy"]["http_proxy"]:
-            proxies = {"http://": config.common_config.basic_config["proxy"]["http_proxy"],
-                       "https://": config.common_config.basic_config["proxy"]["http_proxy"]}
-
-    decoded_url = unquote(url)
-    parsed_url = httpx.URL(decoded_url)
-    encoded_path = quote(parsed_url.path)
-    encoded_url = str(parsed_url.copy_with(path=encoded_path))
-
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=None, proxies=proxies, headers=headers) as client:
-            response = await client.get(encoded_url)
-        #analyze_objects("检查点-2") #client后续会自己回收。
-        base_url = url
-        soup = BeautifulSoup(response.text, 'lxml')
-        #analyze_objects("检查点-1")
-        if not soup.html:
-            return "未找到<html>标签，请确认网页内容是否正确加载。"
-        # 批量移除不需要的标签
-        for selector in ['script', 'style', 'meta', 'link']:
-            for tag in soup.select(selector):
-                tag.extract()
-        #analyze_objects("检查点0")
-        def recurse_generator(node, level=0, base_url_for_join=None):
-            """使用生成器减少内存使用"""
-            indent = '  ' * level
-
-            if hasattr(node, 'name') and node.name is not None:
-                tag_name = node.name.lower()
-
-                if tag_name in ['script', 'style']:
-                    return
-
-                if tag_name in ['pre', 'code']:
-                    code_text = node.get_text()
-                    if code_text.strip():
-                        lines = [line for line in code_text.split('\n') if line.strip()]
-                        formatted_code = "\n".join([f"{indent}{line}" for line in lines])
-                        yield f"{indent}```\n{formatted_code}\n{indent}```"
-                    return
-
-                url_attributes = {'a': 'href', 'img': 'src', 'iframe': 'src'}
-                if tag_name in url_attributes:
-                    attr = url_attributes[tag_name]
-                    url_attr_value = node.get(attr, '')
-
-                    if url_attr_value and not url_attr_value.lower().startswith('javascript:'):
-                        full_url = urljoin(base_url_for_join, url_attr_value)
-                        text_content = ' '.join(node.stripped_strings) or node.get('alt', 'link')
-                        yield f"{indent}[{text_content}]({full_url})"
-                    return
-
-                # 递归处理子节点
-                for child in node.children:
-                    yield from recurse_generator(child, level + 1, base_url_for_join)
-
-            elif isinstance(node, str) and node.strip():
-                text = ' '.join(node.strip().split())
-                if text and not text.startswith("//<![CDATA[") and not text.endswith("//]]>"):
-                    yield f"{indent}{text}"
-
-        target_node = soup.body if soup.body else soup
-        #analyze_objects("检查点1")
-        # 使用生成器和join来优化内存使用
-        result = "\n".join(recurse_generator(target_node, base_url_for_join=base_url))
-
-        # 彻底清理BeautifulSoup对象
-        soup.decompose()  # 彻底销毁所有节点
-        del soup
-        del target_node
-
-        return result
-
-    except httpx.RequestError as e:
-        return f"请求发生错误：{e}"
-    except Exception as e:
-        return f"处理时发生未知错误: {e}"
-    finally:
-        if client is not None:
-            await client.aclose()
+    for use_proxy in attempts:
+        try:
+            async with _build_client(timeout=12.0, proxy=use_proxy) as client:
+                resp = await client.get("https://html.duckduckgo.com/html/", params={"q": query})
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                soup = BeautifulSoup(resp.text, "html.parser")
+                items: List[Dict[str, str]] = []
+                for div in soup.select("div.result"):
+                    a = div.select_one("a.result__a")
+                    if not a:
+                        continue
+                    title = a.get_text(" ", strip=True)
+                    link = _decode_ddg_url(a.get("href", ""))
+                    if not title or not link.startswith(("http://", "https://")):
+                        continue
+                    sn = div.select_one("a.result__snippet") or div.select_one("div.result__snippet")
+                    snippet = sn.get_text(" ", strip=True) if sn else ""
+                    items.append({"source": "DuckDuckGo", "title": title, "link": link, "content": snippet})
+                    if len(items) >= max_results:
+                        break
+                if items:
+                    return items
+        except Exception:
+            continue
+    return []
 
 
-async def main():
-    while True:
-        url = input("请输入要测试的URL（或输入'exit'退出）：")
-        if url.lower() == 'exit':
-            break
+async def bing_search(query: str, config: Any = None, max_results: int = 6) -> List[Dict[str, str]]:
+    """通过 Bing CN 搜索（国内服务器可直连，无需 Cookie / Key）。"""
+    proxy = _get_proxy(config)
+    attempts: List[Optional[str]] = [None] + ([proxy] if proxy else [])
 
-        if url.startswith("baidu:"):
-            query = url.split(":", 1)[1]
-            result = await baidu_search(query)
-        elif url.startswith("searx:"):
-            query = url.split(":", 1)[1]
-            result = await searx_search(query)
+    for use_proxy in attempts:
+        try:
+            async with _build_client(timeout=12.0, proxy=use_proxy) as client:
+                resp = await client.get(
+                    "https://cn.bing.com/search",
+                    params={"q": query, "setlang": "zh-Hans"},
+                )
+                if resp.status_code != 200 or not resp.text:
+                    continue
+                soup = BeautifulSoup(resp.text, "html.parser")
+                items: List[Dict[str, str]] = []
+                for li in soup.select("li.b_algo"):
+                    a = li.select_one("h2 a")
+                    if not a:
+                        continue
+                    title = a.get_text(" ", strip=True)
+                    link = _decode_bing_url(a.get("href", ""))
+                    if not title or not link.startswith(("http://", "https://")):
+                        continue
+                    cap = li.select_one("div.b_caption p") or li.select_one("p")
+                    snippet = cap.get_text(" ", strip=True) if cap else ""
+                    items.append({"source": "Bing", "title": title, "link": link, "content": snippet})
+                    if len(items) >= max_results:
+                        break
+                if items:
+                    return items
+        except Exception:
+            continue
+    return []
+
+
+async def multi_engine_search(query: str, config: Any = None, max_total: int = 8) -> List[Dict[str, str]]:
+    """并发调用 DuckDuckGo 与 Bing CN，合并去重后返回结构化结果列表。"""
+    q = str(query or "").strip()
+    if not q:
+        return []
+    ddg_res, bing_res = await asyncio.gather(
+        ddg_search(q, config=config, max_results=6),
+        bing_search(q, config=config, max_results=6),
+        return_exceptions=True,
+    )
+    ddg_list = ddg_res if isinstance(ddg_res, list) else []
+    bing_list = bing_res if isinstance(bing_res, list) else []
+
+    merged: List[Dict[str, str]] = []
+    seen_urls = set()
+    # 交替穿插两路结果，兼顾高相关性与中文站点覆盖
+    max_len = max(len(ddg_list), len(bing_list))
+    for i in range(max_len):
+        for bucket in (ddg_list, bing_list):
+            if i < len(bucket):
+                item = bucket[i]
+                key = item["link"].rstrip("/").lower()
+                if key not in seen_urls:
+                    seen_urls.add(key)
+                    merged.append(item)
+                    if len(merged) >= max_total:
+                        return merged
+    return merged
+
+
+def format_search_items(items: List[Dict[str, str]], query: str = "") -> str:
+    if not items:
+        return f"未搜索到与「{query}」相关的公开网页结果。"
+    lines = [f"联网搜索结果（关键词：{query}，共 {len(items)} 条）："]
+    for idx, it in enumerate(items, 1):
+        lines.append(
+            f"{idx}. [{it['source']}] {it['title']}\n"
+            f"   链接: {it['link']}\n"
+            f"   摘要: {it['content'] or '（无摘要）'}"
+        )
+    return "\n".join(lines)
+
+
+# 兼容旧函数名
+async def baidu_search(query: str, config: Any = None) -> str:
+    items = await bing_search(query, config=config)
+    return format_search_items(items, query)
+
+
+async def searx_search(query: str, config: Any = None) -> str:
+    items = await ddg_search(query, config=config)
+    return format_search_items(items, query)
+
+
+def _extract_readable_text(html_text: str, base_url: str, max_chars: int = 6000) -> str:
+    soup = BeautifulSoup(html_text, "html.parser")
+    title = soup.title.get_text(" ", strip=True) if soup.title else ""
+
+    for tag in soup.select("script, style, noscript, iframe, svg, canvas, nav, footer, header, aside, form"):
+        tag.decompose()
+
+    target = soup.find("article") or soup.find("main") or soup.body or soup
+    chunks: List[str] = []
+    if title:
+        chunks.append(f"标题: {title}")
+
+    for el in target.find_all(["h1", "h2", "h3", "h4", "p", "li", "pre", "blockquote", "td"]):
+        if el.name == "pre":
+            txt = el.get_text("\n", strip=True)
+            if txt:
+                chunks.append(f"```\n{txt[:1200]}\n```")
+            continue
+        txt = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        if not txt or len(txt) < 2:
+            continue
+        if el.name in ("h1", "h2", "h3", "h4"):
+            chunks.append(f"\n## {txt}")
         else:
-            result = await html_read(url)
+            chunks.append(txt)
 
-        print(result)
+    text = "\n".join(chunks).strip()
+    if len(text) < 120:
+        fallback = re.sub(r"\s+", " ", target.get_text(" ", strip=True)).strip()
+        if len(fallback) > len(text):
+            text = (f"标题: {title}\n{fallback}" if title else fallback).strip()
+
+    soup.decompose()
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n…（正文过长已截断）"
+    return text
 
 
-if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        print("\n程序已退出。")
+async def _read_via_jina(url: str, proxy: Optional[str] = None, max_chars: int = 6000) -> Optional[str]:
+    """回退 Jina Reader 读取 JS 渲染页或反爬页面，直接返回干净 Markdown。"""
+    jina_url = f"https://r.jina.ai/{url}"
+    attempts: List[Optional[str]] = [None] + ([proxy] if proxy else [])
+    headers = {
+        "User-Agent": _DEFAULT_HEADERS["User-Agent"],
+        "Accept": "text/plain, text/markdown;q=0.9, */*;q=0.8",
+    }
+    for use_proxy in attempts:
+        try:
+            async with _build_client(timeout=18.0, proxy=use_proxy, headers=headers) as client:
+                resp = await client.get(jina_url)
+                if resp.status_code == 200:
+                    body = (resp.text or "").strip()
+                    if len(body) >= 60:
+                        if len(body) > max_chars:
+                            body = body[:max_chars] + "\n…（正文过长已截断）"
+                        return body
+        except Exception:
+            continue
+    return None
+
+
+async def html_read(url: str, config: Any = None, proxies: Any = None, max_chars: int = 6000) -> str:
+    """读取网页正文：直连优先 + 代理回退，正文为空或被反爬拦截时自动回退 Jina Reader。"""
+    target_url = str(url or "").strip()
+    if not target_url.startswith(("http://", "https://")):
+        return f"无效的网页链接：{target_url}"
+
+    parsed = urlparse(target_url)
+    if parsed.path.lower().endswith(_BINARY_EXTS):
+        return f"该链接指向二进制/媒体文件，不支持作为网页阅读：{target_url}"
+
+    proxy = None
+    if isinstance(proxies, str) and proxies.strip():
+        proxy = proxies.strip()
+    elif isinstance(proxies, dict):
+        proxy = proxies.get("https://") or proxies.get("http://") or proxies.get("https") or proxies.get("http")
+    if not proxy:
+        proxy = _get_proxy(config)
+
+    attempts: List[Optional[str]] = [None] + ([proxy] if proxy else [])
+    local_err: Optional[str] = None
+    local_text = ""
+
+    for use_proxy in attempts:
+        try:
+            async with _build_client(timeout=15.0, proxy=use_proxy) as client:
+                resp = await client.get(target_url)
+                if resp.status_code >= 400:
+                    local_err = f"HTTP {resp.status_code}"
+                    continue
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if any(k in ct for k in ("application/pdf", "application/octet-stream", "image/", "audio/", "video/")):
+                    return f"该链接内容类型为 {ct}，不支持网页正文阅读。"
+                if "text/plain" in ct or "application/json" in ct:
+                    raw_text = (resp.text or "").strip()
+                    return raw_text[:max_chars] + ("\n…（内容过长已截断）" if len(raw_text) > max_chars else "")
+                local_text = _extract_readable_text(resp.text, target_url, max_chars=max_chars)
+                if len(local_text) >= 160:
+                    return local_text
+                break
+        except Exception as exc:
+            local_err = str(exc)
+            continue
+
+    # 本地抓不到足够正文（如 SPA / 403 反爬）时自动尝试 Jina Reader
+    jina_text = await _read_via_jina(target_url, proxy=proxy, max_chars=max_chars)
+    if jina_text:
+        return jina_text
+    if local_text:
+        return local_text
+    return f"网页读取失败（{local_err or '未能提取正文'}）：{target_url}"

@@ -15,28 +15,74 @@ from run.basic_plugin.service.divination import tarotChoice
 import random
 from framework_common.manshuo_draw import *
 import json
-async def operate_group_push_tasks(bot,event:GroupMessageEvent,config,task_type:str,operation:bool,target_uid:int=None):
-    if not isinstance(event,GroupMessageEvent):
-        await bot.send(event,"订阅功能目前仅支持群聊")   #私聊主动群发消息容易被腾子shutdown
-        return
-    if task_type=="asmr":
-        if operation:
-            if event.group_id in config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["groups"]:
-                await bot.send(event,"本群已经订阅过了")
-                return
+ALLOW_CRON_PUSH_TASKS = (
+    "忍术大学习", "每日天文", "bing每日图像", "单向历", "bangumi",
+    "nightASMR", "摸鱼人日历", "新闻", "免费游戏喜加一",
+    "早安", "午安", "晚安", "每日壁画王", "epic喜加一", "jm每日推送",
+)
+
+_CRON_PUSH_ALIASES = {
+    "asmr": "nightASMR",
+    "nightasmr": "nightASMR",
+    "喜加一": "epic喜加一",
+    "epic": "epic喜加一",
+    "jm": "jm每日推送",
+    "全部": "all",
+    "所有": "all",
+}
+
+
+async def operate_group_push_tasks(bot, event: GroupMessageEvent, config, task_type: str, operation: bool, target_uid: int = None):
+    group_id = getattr(event, "group_id", None)
+    if not isinstance(event, GroupMessageEvent) and not group_id:
+        await bot.send(event, "订阅功能目前仅支持群聊")   # 私聊主动群发消息容易被腾子shutdown
+        return {"status": "failed", "message": "订阅功能目前仅支持群聊"}
+
+    raw_task = str(task_type or "").strip()
+    canonical = _CRON_PUSH_ALIASES.get(raw_task.lower(), raw_task)
+    push_data = config.scheduled_tasks.sheduled_tasks_push_groups_ordinary
+
+    if canonical == "all":
+        changed = []
+        for task_name in ALLOW_CRON_PUSH_TASKS:
+            entry = push_data.setdefault(task_name, {"groups": [], "users": []})
+            groups = entry.setdefault("groups", [])
+            if operation:
+                if group_id not in groups:
+                    groups.append(group_id)
+                    changed.append(task_name)
             else:
-                config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["groups"].append(event.group_id)
-                config.save_yaml("sheduled_tasks_push_groups_ordinary",plugin_name="scheduled_tasks")
-                await bot.send(event,"订阅成功")
-        else:
-            if event.group_id in config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["groups"]:
-                config.scheduled_tasks.sheduled_tasks_push_groups_ordinary["nightASMR"]["groups"].remove(event.group_id)
-                config.save_yaml("sheduled_tasks_push_groups_ordinary",plugin_name="scheduled_tasks")
-                await bot.send(event,"取消订阅成功")
-            else:
-                await bot.send(event,"本群没有订阅过")
-    elif task_type=="bilibili":
-        return
+                if group_id in groups:
+                    groups.remove(group_id)
+                    changed.append(task_name)
+        config.save_yaml("sheduled_tasks_push_groups_ordinary", plugin_name="scheduled_tasks")
+        msg = "所有订阅已更新" if operation else "所有订阅已取消"
+        await bot.send(event, msg)
+        return {"status": "ok", "task_type": "all", "operation": bool(operation), "changed": changed}
+
+    if canonical not in ALLOW_CRON_PUSH_TASKS:
+        await bot.send(event, f"不支持的任务，可选任务有：{list(ALLOW_CRON_PUSH_TASKS)}")
+        return {"status": "failed", "message": f"不支持的任务: {raw_task}"}
+
+    entry = push_data.setdefault(canonical, {"groups": [], "users": []})
+    groups = entry.setdefault("groups", [])
+    if operation:
+        if group_id in groups:
+            await bot.send(event, f"本群已经订阅过了{canonical}")
+            return {"status": "noop", "task_type": canonical, "operation": True}
+        groups.append(group_id)
+        config.save_yaml("sheduled_tasks_push_groups_ordinary", plugin_name="scheduled_tasks")
+        await bot.send(event, f"{canonical}订阅成功")
+        return {"status": "ok", "task_type": canonical, "operation": True}
+
+    if group_id in groups:
+        groups.remove(group_id)
+        config.save_yaml("sheduled_tasks_push_groups_ordinary", plugin_name="scheduled_tasks")
+        await bot.send(event, f"取消{canonical}订阅成功")
+        return {"status": "ok", "task_type": canonical, "operation": False}
+
+    await bot.send(event, f"本群没有订阅过{canonical}")
+    return {"status": "noop", "task_type": canonical, "operation": False}
 async def trigger_tasks(bot,event,config,task_name):
     if task_name=="nasa_daily":
         bot.logger.info_func("获取今日nasa天文信息推送")

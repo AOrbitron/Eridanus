@@ -70,18 +70,15 @@ function_declarations=[
     },
     {
         "name": "call_pick_music",
-        "description": "点歌或选取音乐。根据歌曲名或歌手查找音乐。",
+        "description": "网易云点歌发卡片(card)或解析下载歌曲音频(download，支持歌名/链接/ID)",
         "parameters": {
             "type": "object",
             "properties": {
-                "aim": {
-                    "type": "string",
-                    "description": "歌曲名或歌手名。eg.周杰伦 eg.晴天"
-                }
+                "aim": {"type": "string", "description": "歌名/歌手/网易云链接或歌曲ID"},
+                "action": {"type": "string", "enum": ["card", "download"], "description": "card点歌(默认)/download下载"},
+                "level": {"type": "string", "enum": ["标准", "极高", "无损", "hires", "超清母带"], "description": "下载音质(可选)"}
             },
-            "required": [
-                "aim"
-            ]
+            "required": ["aim"]
         }
     },
     {
