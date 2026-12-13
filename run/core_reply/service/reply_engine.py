@@ -10,6 +10,7 @@ reply_engine.py 核心回复引擎 ——
 
 import asyncio
 import re
+import threading
 import traceback
 import random
 import uuid
@@ -93,39 +94,56 @@ def _is_silent_reply(text: Optional[str]) -> bool:
     return cleaned in {"[SILENT]", "SILENT", "[SKIP]", "SKIP"}
 
 
-class ReplyEngine:
+class _ReplyEngineSingletonMeta(type):
+    """线程安全单例元类：防止多插件并发启动时重复执行 ReplyEngine.__init__。"""
+
+    def __call__(cls, *args, **kwargs):
+        with cls._init_lock:
+            if cls._instance is not None and getattr(cls._instance, "_initialized", False):
+                return cls._instance
+            obj = cls.__new__(cls, *args, **kwargs)
+            if isinstance(obj, cls):
+                obj.__init__(*args, **kwargs)
+            cls._instance = obj
+            return obj
+
+
+class ReplyEngine(metaclass=_ReplyEngineSingletonMeta):
     _instance = None
     _initialized = False
+    _init_lock = threading.RLock()
 
     def __new__(cls, config=None, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = super(ReplyEngine, cls).__new__(cls)
-        return cls._instance
+        with cls._init_lock:
+            if cls._instance is not None:
+                return cls._instance
+            return super(ReplyEngine, cls).__new__(cls)
 
     def __init__(self, config=None):
-        if self._initialized:
-            return
+        with self._init_lock:
+            if self._initialized:
+                return
 
-        if config is None:
-            raise ValueError("首次实例化 ReplyEngine 时必须传入 config 参数！")
-        self.cfg = config
-        self.llm = LLMClient(config)
-        self.emotion = EmotionSystem(config)
-        self.context = ContextManager(config)
-        self.prompt_builder = PromptBuilder(config, self.emotion)
-        self.processor = ReplyProcessor(config, self.context)
-        self.impression_updater = ImpressionUpdater(self.llm, self.context)
-        self.concurrency = ConcurrencyController(config)
-        self.audit_system = AuditSystem(self.llm, self.context, config)
-        self.mcp_manager = MCPManager(config)
-        self.rag_memory = RAGMemory(config)
+            if config is None:
+                raise ValueError("首次实例化 ReplyEngine 时必须传入 config 参数！")
+            self.cfg = config
+            self.llm = LLMClient(config)
+            self.emotion = EmotionSystem(config)
+            self.context = ContextManager(config)
+            self.prompt_builder = PromptBuilder(config, self.emotion)
+            self.processor = ReplyProcessor(config, self.context)
+            self.impression_updater = ImpressionUpdater(self.llm, self.context)
+            self.concurrency = ConcurrencyController(config)
+            self.audit_system = AuditSystem(self.llm, self.context, config)
+            self.mcp_manager = MCPManager(config)
+            self.rag_memory = RAGMemory(config)
 
-        self._name_cache: dict[str, tuple[str, float]] = {}
+            self._name_cache: dict[str, tuple[str, float]] = {}
 
-        self._tools = self._load_tools()
-        self._last_disabled = frozenset()  # 上次过滤所用的禁用集合，仅用于变更时打日志
-        self.emotion.random_drift()
-        self._initialized = True
+            self._tools = self._load_tools()
+            self._last_disabled = frozenset()  # 上次过滤所用的禁用集合，仅用于变更时打日志
+            self.emotion.random_drift()
+            self._initialized = True
 
     # --------------------------------------------------
     # 名称缓存辅助

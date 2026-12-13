@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -31,31 +32,50 @@ def trim_tokens(text: str, budget: int) -> str:
     return text.encode("utf-8")[:max(0, budget)].decode("utf-8", errors="ignore")
 
 
+def _get_singleton_lock() -> threading.RLock:
+    return sys.__dict__.setdefault("_mai_rag_memory_singleton_lock", threading.RLock())
+
+
 def _get_process_in_flight():
-    import sys
-    ids = getattr(sys, "_mai_rag_in_flight_ids", None)
-    lock = getattr(sys, "_mai_rag_in_flight_lock", None)
-    if ids is None or lock is None:
-        ids = set()
-        lock = threading.Lock()
-        sys._mai_rag_in_flight_ids = ids
-        sys._mai_rag_in_flight_lock = lock
+    ids = sys.__dict__.setdefault("_mai_rag_in_flight_ids", set())
+    lock = sys.__dict__.setdefault("_mai_rag_in_flight_lock", threading.Lock())
     return ids, lock
 
 
-class RAGMemory(EpisodeArchive, EpisodeRetrieval):
+class _RAGSingletonMeta(type):
+    """进程级线程安全单例元类：避免插件并发启动或热重载期间竞争初始化同一 RAGMemory 实例。"""
+
+    def __call__(cls, *args, **kwargs):
+        with _get_singleton_lock():
+            existing = getattr(sys, "_mai_rag_memory_singleton", None)
+            if existing is not None and not getattr(existing, "_closed", False):
+                if getattr(existing, "_initialized", False):
+                    if args:
+                        existing.config = args[0]
+                    elif "config" in kwargs:
+                        existing.config = kwargs["config"]
+                    return existing
+                existing.__init__(*args, **kwargs)
+                return existing
+
+            obj = cls.__new__(cls, *args, **kwargs)
+            if isinstance(obj, cls):
+                obj.__init__(*args, **kwargs)
+            cls._instance = obj
+            sys._mai_rag_memory_singleton = obj
+            return obj
+
+
+class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
     _instance = None
     _initialized = False
 
     def __new__(cls, config=None, *args, **kwargs):
-        import sys
-        existing = getattr(sys, "_mai_rag_memory_singleton", None)
-        if existing is not None:
-            return existing
-        if cls._instance is None:
-            cls._instance = super(RAGMemory, cls).__new__(cls)
-            sys._mai_rag_memory_singleton = cls._instance
-        return cls._instance
+        with _get_singleton_lock():
+            existing = getattr(sys, "_mai_rag_memory_singleton", None)
+            if existing is not None and not getattr(existing, "_closed", False):
+                return existing
+            return super(RAGMemory, cls).__new__(cls)
     """
     MaiReply 核心长期记忆系统 (Mem0 + RAG 架构)
     - 支持多范围隔离与跨会话贯通 (user:{id}, group:{id}, agent:global, private:{id})
@@ -65,137 +85,155 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
     """
 
     def __init__(self, config):
-        self.config = config
-        if getattr(self, "_initialized", False):
-            return
-        self.cfg = dict(getattr(config.core_reply, "rag", None) or {})
-        self.enable = bool(self.cfg.get("enable", False))
-        self._log_enabled = bool(self.cfg.get("logging", {}).get("enable", True))
-        self._lock = threading.RLock()
-        self._db: Optional[sqlite3.Connection] = None
-        self._worker: Optional[threading.Thread] = None
-        self._client: Optional[httpx.Client] = None
-        self._closed = False
-        self.knowledge = None
-        self._cooldown = 0.0
-        self._embedding_http_state = threading.local()
-        self._embedding_batch_limit = 0
-        self._generation = 0
-        self._bot_self_ids = set()
-        self.last_init_error: Optional[str] = None
+        with _get_singleton_lock():
+            self.config = config
+            if getattr(self, "_initialized", False) and not getattr(self, "_closed", False):
+                return
+            self.cfg = dict(getattr(config.core_reply, "rag", None) or {})
+            self.enable = bool(self.cfg.get("enable", False))
+            self._log_enabled = bool(self.cfg.get("logging", {}).get("enable", True))
+            if getattr(self, "_lock", None) is None:
+                self._lock = threading.RLock()
+            self._db: Optional[sqlite3.Connection] = None
+            self._worker: Optional[threading.Thread] = None
+            self._client: Optional[httpx.Client] = None
+            self._closed = False
+            self.knowledge = None
+            self._cooldown = 0.0
+            self._embedding_http_state = threading.local()
+            self._embedding_batch_limit = 0
+            self._generation = 0
+            self._bot_self_ids = set()
+            self.last_init_error: Optional[str] = None
 
-        self._init_retrieval()
-        self._init_archive(config)
+            self._init_retrieval()
+            self._init_archive(config)
 
-        self._embedding_cfg = self.cfg.get("embedding", {})
-        e = self._embedding_cfg
-        self._provider = str(e.get("provider", "openai")).strip().lower()
-        self._cloudflare_cfg = e.get("cloudflare", {})
+            self._embedding_cfg = self.cfg.get("embedding", {})
+            e = self._embedding_cfg
+            self._provider = str(e.get("provider", "openai")).strip().lower()
+            self._cloudflare_cfg = e.get("cloudflare", {})
 
-        # 命名空间隔离：基于模型、维度、端点哈希
-        identity = [
-            self._provider,
-            e.get("base_url"),
-            e.get("endpoint", "embeddings"),
-            e.get("model"),
-            e.get("dimensions"),
-        ]
-        if self._provider != "openai":
-            cf = self._cloudflare_cfg
-            identity = [self._provider, cf.get("account_id"), cf.get("model", "@cf/baai/bge-m3")]
-        self._namespace = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            # 命名空间隔离：基于模型、维度、端点哈希
+            identity = [
+                self._provider,
+                e.get("base_url"),
+                e.get("endpoint", "embeddings"),
+                e.get("model"),
+                e.get("dimensions"),
+            ]
+            if self._provider != "openai":
+                cf = self._cloudflare_cfg
+                identity = [self._provider, cf.get("account_id"), cf.get("model", "@cf/baai/bge-m3")]
+            self._namespace = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
-        if self.enable:
-            try:
-                self._db_path = Path(self.cfg.get("db_path") or "data/dataBase/mai_rag_memory.db")
-                self._db_path.parent.mkdir(parents=True, exist_ok=True)
-                self._db = sqlite3.connect(
-                    str(self._db_path),
-                    check_same_thread=False,
-                    timeout=30.0,
-                    isolation_level=None
-                )
-                self._db.execute("PRAGMA busy_timeout=30000")
+            if self.enable:
+                conn: Optional[sqlite3.Connection] = None
                 try:
-                    self._db.execute("PRAGMA journal_mode=WAL")
-                    self._db.execute("PRAGMA synchronous=NORMAL")
-                except sqlite3.OperationalError as wal_exc:
-                    logger.warning("[MaiReply RAG] 启用 WAL 模式失败，将回退默认日志模式继续启动: %s", wal_exc)
-                
-                # 初始化或迁移表结构
-                self._init_db_schema()
-
-                # 切换向量模型/服务商后的自动命名空间平滑迁移（仅当前命名空间为空且存在旧数据时触发一次）
-                if (self.cfg.get("index") or {}).get("auto_migrate_namespace", True):
+                    self._db_path = Path(self.cfg.get("db_path") or "data/dataBase/mai_rag_memory.db")
+                    self._db_path.parent.mkdir(parents=True, exist_ok=True)
+                    conn = sqlite3.connect(
+                        str(self._db_path),
+                        check_same_thread=False,
+                        timeout=30.0,
+                        isolation_level=None
+                    )
+                    conn.execute("PRAGMA busy_timeout=30000")
                     try:
-                        status = self.get_namespace_status()
-                        if status["current_total"] == 0 and status["other_active_total"] > 0:
-                            mig = self.migrate_from_other_namespaces(mode="copy", dry_run=False, auto_start=False)
-                            if mig["migrated"] > 0:
-                                logger.info(
-                                    "[MaiReply RAG] 检测到向量模型/命名空间切换（发现 %d 个旧命名空间共 %d 条有效记忆），"
-                                    "已自动无损迁移 %d 条至当前命名空间 %s（去重跳过 %d 条），后台队列将自动重建向量。",
-                                    mig["source_namespaces"],
-                                    status["other_active_total"],
-                                    mig["migrated"],
-                                    self._namespace[:12],
-                                    mig["skipped_duplicates"],
-                                )
-                    except Exception as mig_exc:
-                        logger.warning("[MaiReply RAG] 自动命名空间迁移失败（不影响启动）: %s", mig_exc)
+                        conn.execute("PRAGMA journal_mode=WAL")
+                        conn.execute("PRAGMA synchronous=NORMAL")
+                    except sqlite3.OperationalError as wal_exc:
+                        logger.warning("[MaiReply RAG] 启用 WAL 模式失败，将回退默认日志模式继续启动: %s", wal_exc)
 
-                pending_count = self._db.execute(
-                    "SELECT COUNT(*) FROM memories WHERE vector IS NULL AND namespace=?",
-                    (self._namespace,)
-                ).fetchone()[0]
-                self._log(
-                    "[MaiReply RAG] 索引队列就绪 provider=%s namespace=%s 待索引=%d "
-                    "（已有向量不重算；队列清空后仅本地轮询）",
-                    self._provider, self._namespace[:12], pending_count)
-                self.start()
-            except Exception as exc:
-                self.enable = False
-                self.last_init_error = f"{type(exc).__name__}: {exc}"
-                logger.error("[MaiReply RAG] 数据库初始化失败 (%s: %s)，已禁用 RAG", type(exc).__name__, exc, exc_info=True)
+                    with self._lock:
+                        self._db = conn
+                        # 初始化或迁移表结构
+                        self._init_db_schema(conn)
 
-        knowledge_cfg = self.cfg.get("knowledge_base")
-        if self.enable and isinstance(knowledge_cfg, Mapping) and knowledge_cfg.get("enable") is True:
-            try:
-                from run.core_reply.service.rag_knowledge import RAGKnowledge
+                    # 切换向量模型/服务商后的自动命名空间平滑迁移（仅当前命名空间为空且存在旧数据时触发一次）
+                    if (self.cfg.get("index") or {}).get("auto_migrate_namespace", True):
+                        try:
+                            status = self.get_namespace_status()
+                            if status["current_total"] == 0 and status["other_active_total"] > 0:
+                                mig = self.migrate_from_other_namespaces(mode="copy", dry_run=False, auto_start=False)
+                                if mig["migrated"] > 0:
+                                    logger.info(
+                                        "[MaiReply RAG] 检测到向量模型/命名空间切换（发现 %d 个旧命名空间共 %d 条有效记忆），"
+                                        "已自动无损迁移 %d 条至当前命名空间 %s（去重跳过 %d 条），后台队列将自动重建向量。",
+                                        mig["source_namespaces"],
+                                        status["other_active_total"],
+                                        mig["migrated"],
+                                        self._namespace[:12],
+                                        mig["skipped_duplicates"],
+                                    )
+                        except Exception as mig_exc:
+                            logger.warning("[MaiReply RAG] 自动命名空间迁移失败（不影响启动）: %s", mig_exc)
 
-                knowledge = RAGKnowledge(self, knowledge_cfg)
-                knowledge.init_schema()
-                self.knowledge = knowledge
-                knowledge.start()
-            except Exception as exc:
-                self.knowledge = None
-                self._warn("[MaiReply 知识库] 初始化失败，已禁用知识库 (%s): %s", type(exc).__name__, exc)
+                    pending_count = self._run_db(
+                        lambda db: db.execute(
+                            "SELECT COUNT(*) FROM memories WHERE vector IS NULL AND namespace=?",
+                            (self._namespace,)
+                        ).fetchone()[0]
+                    )
+                    self._log(
+                        "[MaiReply RAG] 索引队列就绪 provider=%s namespace=%s 待索引=%d "
+                        "（已有向量不重算；队列清空后仅本地轮询）",
+                        self._provider, self._namespace[:12], pending_count)
+                    self.start()
+                except Exception as exc:
+                    with self._lock:
+                        if self._db is conn:
+                            self._db = None
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                    self.enable = False
+                    self.last_init_error = f"{type(exc).__name__}: {exc}"
+                    logger.error("[MaiReply RAG] 数据库初始化失败 (%s: %s)，已禁用 RAG", type(exc).__name__, exc, exc_info=True)
 
-        group = self.cfg.get("group", {})
-        wl_enabled = bool(group.get("whitelist_enabled", False))
-        wl = group.get("whitelist", [])
-        if wl_enabled:
-            wl_desc = ("白名单(%d个)" % len(wl)) if wl else "白名单(回退trigger_llm)"
-        else:
-            wl_desc = "全开"
+            knowledge_cfg = self.cfg.get("knowledge_base")
+            if self.enable and isinstance(knowledge_cfg, Mapping) and knowledge_cfg.get("enable") is True:
+                try:
+                    from run.core_reply.service.rag_knowledge import RAGKnowledge
 
-        logger.info(
-            "[MaiReply RAG] 就绪 | 状态=%s | 模式=%s | 库=%s | 私聊=%s | 群聊=%s | 模型=%s/%s",
-            "启用" if self.enable else "禁用",
-            self.cfg.get("integration_mode", "replace"),
-            self.cfg.get("db_path", "(内存)"),
-            "开启" if self.cfg.get("private", {}).get("enable", True) else "关闭",
-            wl_desc,
-            self._provider,
-            (self._cloudflare_cfg if self._provider == "cloudflare" else e).get("model", "默认"),
-        )
+                    knowledge = RAGKnowledge(self, knowledge_cfg)
+                    knowledge.init_schema()
+                    self.knowledge = knowledge
+                    knowledge.start()
+                except Exception as exc:
+                    self.knowledge = None
+                    self._warn("[MaiReply 知识库] 初始化失败，已禁用知识库 (%s): %s", type(exc).__name__, exc)
 
-        self._initialized = True
+            group = self.cfg.get("group", {})
+            wl_enabled = bool(group.get("whitelist_enabled", False))
+            wl = group.get("whitelist", [])
+            if wl_enabled:
+                wl_desc = ("白名单(%d个)" % len(wl)) if wl else "白名单(回退trigger_llm)"
+            else:
+                wl_desc = "全开"
 
-    def _init_db_schema(self):
+            logger.info(
+                "[MaiReply RAG] 就绪 | 状态=%s | 模式=%s | 库=%s | 私聊=%s | 群聊=%s | 模型=%s/%s",
+                "启用" if self.enable else "禁用",
+                self.cfg.get("integration_mode", "replace"),
+                self.cfg.get("db_path", "(内存)"),
+                "开启" if self.cfg.get("private", {}).get("enable", True) else "关闭",
+                wl_desc,
+                self._provider,
+                (self._cloudflare_cfg if self._provider == "cloudflare" else e).get("model", "默认"),
+            )
+
+            self._initialized = True
+
+    def _init_db_schema(self, db: Optional[sqlite3.Connection] = None):
         """自动迁移表结构，兼容旧版本与 Mem0 扩展字段"""
         with self._lock:
-            self._db.execute("""
+            conn = db if db is not None else self._db
+            if conn is None:
+                raise RuntimeError("RAG SQLite connection is not initialized")
+            conn.execute("""
                 CREATE TABLE IF NOT EXISTS memories (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     scope TEXT NOT NULL,
@@ -215,7 +253,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                 )
             """)
             # 检查已有表的字段并进行自动补全拓展
-            cursor = self._db.execute("PRAGMA table_info(memories)")
+            cursor = conn.execute("PRAGMA table_info(memories)")
             existing_cols = {row[1] for row in cursor.fetchall()}
             needed_cols = [
                 ("fact_type", "TEXT DEFAULT 'episode'"),
@@ -231,13 +269,13 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
             for col_name, col_def in needed_cols:
                 if col_name not in existing_cols:
                     try:
-                        self._db.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+                        conn.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
                     except Exception as e:
                         logger.warning(f"[MaiReply RAG] ALTER TABLE 添加列 {col_name} 警告: {e}")
 
-            self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope_ns ON memories (scope, namespace)")
-            self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_ns_time ON memories (namespace, COALESCE(ended, created))")
-            self._db.execute("CREATE INDEX IF NOT EXISTS idx_memories_target ON memories (target_id, fact_type)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_scope_ns ON memories (scope, namespace)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_ns_time ON memories (namespace, COALESCE(ended, created))")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_target ON memories (target_id, fact_type)")
 
     def get_namespace_status(self) -> Dict[str, Any]:
         """统计当前命名空间与库中其他历史命名空间的记忆与索引状态"""
@@ -827,6 +865,8 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                             "无待索引记录时不发起索引API请求（聊天检索请求另计）",
                             self._namespace[:12])
             except Exception as exc:
+                if self._closed:
+                    break
                 self._cooldown = time.monotonic() + retry_seconds
                 self._warn("[MaiReply RAG] 向量化索引发生异常 (%s)，冷却等待 %.0fs: %s", type(exc).__name__, retry_seconds, exc)
                 time.sleep(2.0)
@@ -836,24 +876,30 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval):
                         in_flight_ids.difference_update(claimed_ids)
     def start(self):
         with self._lock:
-            if self.enable and (self._worker is None or not self._worker.is_alive()):
+            if self.enable and not self._closed and (self._worker is None or not self._worker.is_alive()):
                 self._worker = threading.Thread(target=self._index_worker, name="rag_index_worker", daemon=True)
                 self._worker.start()
             if self.knowledge is not None:
                 self.knowledge.start()
 
     def close(self):
-        self._closed = True
         if self.knowledge is not None:
             self.knowledge.stop()
-        with self._lock:
-            if self._db is not None:
-                try:
-                    self._db.close()
-                except Exception:
-                    pass
-                self._db = None
-            self._worker = None
+        with _get_singleton_lock():
+            self._closed = True
+            self._initialized = False
+            with self._lock:
+                if self._db is not None:
+                    try:
+                        self._db.close()
+                    except Exception:
+                        pass
+                    self._db = None
+                self._worker = None
+            if getattr(sys, "_mai_rag_memory_singleton", None) is self:
+                sys._mai_rag_memory_singleton = None
+            if getattr(type(self), "_instance", None) is self:
+                type(self)._instance = None
     async def aclose(self):
         if self.knowledge is not None:
             self.knowledge.stop()
