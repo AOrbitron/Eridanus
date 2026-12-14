@@ -718,7 +718,11 @@ class LLMClient:
                     logger.info(f"[MaiReply] 正在执行工具 {func_name}，参数: {args.keys()}")
                     ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
 
-                    if ret is None:
+                    if isinstance(ret, dict) and ret.get("_terminal") is True:
+                        should_continue = False
+                        if event is not None:
+                            setattr(event, "_tool_terminated", True)
+                    elif ret is None:
                         # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
                         if continue_on_none:
                             ret = {"success": True}
@@ -766,7 +770,11 @@ class LLMClient:
 
                     ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
 
-                    if ret is None:
+                    if isinstance(ret, dict) and ret.get("_terminal") is True:
+                        should_continue = False
+                        if event is not None:
+                            setattr(event, "_tool_terminated", True)
+                    elif ret is None:
                         # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
                         if continue_on_none:
                             ret = {"success": True}

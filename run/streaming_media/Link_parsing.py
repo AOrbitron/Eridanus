@@ -334,7 +334,13 @@ def main(bot, config):
         url, type_link = _extract_link_url_from_event(event, config)
         if not url:
             return
-        if url.strip().startswith(('下载视频', '下载图片', '下载音频', '/bili ', '/yt视频', '/yt音频')):
+        stripped_url = url.strip()
+        if stripped_url.startswith(('下载视频', '下载图片', '下载音频', '/bili ', '/yt视频', '/yt音频')):
+            return
+        from framework_common.framework_util.music_config import listen_music_enabled
+        if listen_music_enabled(config) and stripped_url.startswith(
+            ('点歌', '搜索歌曲', '搜歌', '下载歌曲', '下载音乐')
+        ):
             return
 
         dedup_url = _extract_dedup_url(url)

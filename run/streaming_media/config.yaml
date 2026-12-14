@@ -41,3 +41,20 @@ bili_dynamic:     #B站解析与推送相关设置
     download_video_level: 4  #下载视频所需权限等级
   asmr:
     download_audio_level: 4  #下载音频所需权限等级
+
+listen_music:
+  enable: true                      # 独立开关：true 启用 Bilibili 点歌并关闭网易云点歌；false 反之
+  max_concurrent_deliveries: 4      # 同时下载、封装与发送的并发上限
+  interaction_timeout_seconds: 90   # 选歌回复等待超时（秒）
+  snapshot_ttl_seconds: 300         # 搜索快照有效期（秒）
+  voice_max_duration_minutes: 15    # 语音听歌时长上限（分钟）
+  voice_max_size_mb: 25             # 语音听歌文件大小上限（MiB）
+  download_max_size_mb: 100         # 文件下载大小上限（MiB，不限时长）
+  use_proxy: false                  # 是否复用 basic_config.proxy.http_proxy
+  selector:                         # 直听自动选曲模型（留空依次回退 core_reply.trigger_llm 与主 LLM）
+    enable: true
+    api_key: ""
+    base_url: ""
+    model: ""
+    timeout_seconds: 30
+    confidence_threshold: 0.65

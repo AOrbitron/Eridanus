@@ -131,8 +131,10 @@ def build_tool_fixed_params(bot=None, event=None, config=None):
 
 
 def get_tool_declarations(config=None):
-    return list(all_function_declarations)
+    from framework_common.framework_util.music_config import filter_music_declarations
+    return filter_music_declarations(all_function_declarations, config)
 
 
 def filter_tools_by_config(tools, config=None):
-    return tools
+    from framework_common.framework_util.music_config import filter_music_tools
+    return filter_music_tools(tools, config)

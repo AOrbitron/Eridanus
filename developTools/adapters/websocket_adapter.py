@@ -322,7 +322,7 @@ class WebSocketBot:
                         return r
                     if all(isinstance(item, File) for item in message):
                         for f in message:
-                            r=await self.upload_group_file(event.group_id, f.file)
+                            r=await self.upload_group_file(event.group_id, f.file, name=f.name or None)
                         return r
                 elif hasattr(event, "user_id"):
                     action = "send_private_msg"
@@ -336,7 +336,7 @@ class WebSocketBot:
                         return r
                     if all(isinstance(item, File) for item in message):
                         for f in message:
-                            r=await self.upload_private_file(event.user_id, f.file)
+                            r=await self.upload_private_file(event.user_id, f.file, name=f.name or None)
                         return r
                 self.logger.info_func(f"发送的消息: {message.to_dict()}")
                 return await self._call_api(action, params)

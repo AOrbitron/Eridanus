@@ -225,17 +225,19 @@ class ReplyEngine(metaclass=_ReplyEngineSingletonMeta):
         return None
 
     def _active_tools(self):
-        """发给 LLM 前按 function_control.json 的禁用列表过滤工具。
-
-        用时读取（mtime 缓存），因此在「函数管理」界面切换开关后，下一条对话即生效，
-        无需依赖整插件热重载。
-        """
+        """发给 LLM 前按 function_control.json 与点歌互斥开关实时过滤工具。"""
         if not self._tools:
             return self._tools
         try:
-            disabled = load_disabled()
+            disabled = set(load_disabled())
         except Exception:
-            return self._tools
+            disabled = set()
+
+        try:
+            from framework_common.framework_util.music_config import excluded_music_tools
+            disabled.update(excluded_music_tools(self.cfg))
+        except Exception:
+            pass
 
         if not disabled:
             if self._last_disabled:
@@ -465,6 +467,9 @@ class ReplyEngine(metaclass=_ReplyEngineSingletonMeta):
 
             if allow_silent and _is_silent_reply(raw_reply):
                 logger.info(f"[MaiReply] 主动副驾驶判定无需打扰，保持沉默 (user={user_id})")
+                return
+
+            if getattr(event, "_tool_terminated", False) and not raw_reply:
                 return
 
             if not raw_reply:

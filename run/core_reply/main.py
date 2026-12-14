@@ -586,6 +586,15 @@ def main(bot: ExtendBot, config: YAMLManager):
     @bot.on(GroupMessageEvent)
     async def handle_group(event: GroupMessageEvent):
         text = event.pure_text or ""
+        try:
+            from run.streaming_media.listen_music import (
+                is_active_selection_message,
+                is_listen_music_command,
+            )
+            if is_active_selection_message(event, config) or is_listen_music_command(event, config):
+                return
+        except Exception:
+            pass
         message_context_text = await resolve_message_text(
             event, bot, config.common_config.basic_config["bot"])
 
@@ -736,6 +745,15 @@ def main(bot: ExtendBot, config: YAMLManager):
     async def handle_private(event: PrivateMessageEvent):
         text = event.pure_text or ""
         follow_up_service.reset_user(event.user_id)
+        try:
+            from run.streaming_media.listen_music import (
+                is_active_selection_message,
+                is_listen_music_command,
+            )
+            if is_active_selection_message(event, config) or is_listen_music_command(event, config):
+                return
+        except Exception:
+            pass
 
         if await handle_clear_command(event, is_group=False):
             return

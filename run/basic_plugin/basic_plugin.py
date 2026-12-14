@@ -178,6 +178,10 @@ async def call_pick_music(
     is_url = target.startswith(("http://", "https://")) or "163.com" in target or "163cn.tv" in target
     want_download = act in ("download", "parse", "dl", "下载", "解析") or is_url
 
+    from framework_common.framework_util.music_config import listen_music_enabled
+    if not want_download and listen_music_enabled(config):
+        return {"status": "disabled", "message": "当前已启用 Bilibili 点歌，网易云点歌已互斥关闭"}
+
     if want_download:
         from run.streaming_media.cloud_music_parsing import parse_cloud_music
         song_target = target
@@ -291,6 +295,9 @@ def main(bot, config):
 
     @bot.on(GroupMessageEvent)
     async def pick_music(event: GroupMessageEvent):
+        from framework_common.framework_util.music_config import listen_music_enabled
+        if listen_music_enabled(config):
+            return
         if event.pure_text.startswith("点歌 "):
             song_name = event.pure_text.split("点歌 ")[1]
             await call_pick_music(bot, event, config, song_name)
