@@ -26,7 +26,9 @@ MaiReply 插件主入口
 
 import asyncio
 import base64
+import inspect
 import io
+import os
 import re
 import uuid
 from framework_common.database_util.User import get_users_with_permission_above
@@ -62,12 +64,19 @@ def compress_image_to_b64(file_path: str, quality: int = 70) -> str:
 async def _download_and_encode_image(img_url: str) -> dict:
     """下载图片并压缩为 OpenAI vision 格式的 image_url 字典。"""
     q_path = f"data/pictures/cache/{uuid.uuid4()}.png"
-    await download_img(img_url, q_path)
-    b64 = compress_image_to_b64(q_path)
-    return {
-        "type": "image_url",
-        "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
-    }
+    try:
+        await download_img(img_url, q_path)
+        b64 = compress_image_to_b64(q_path)
+        return {
+            "type": "image_url",
+            "image_url": {"url": f"data:image/jpeg;base64,{b64}"},
+        }
+    finally:
+        if os.path.exists(q_path):
+            try:
+                os.remove(q_path)
+            except OSError:
+                pass
 
 
 def _extract_quoted_sender_label(quoted_msg) -> str:
@@ -90,9 +99,10 @@ def _extract_quoted_sender_label(quoted_msg) -> str:
     ).strip()
 
 
-async def _extract_quoted_message(bot, reply_id) -> tuple:
+async def _extract_quoted_message(bot, reply_id, event=None) -> tuple:
     """
     通过 bot.get_msg() 拉取被引用消息，提取发送者、文本内容、图片直链与 base64 图片列表。
+    兼容 OneBot v11 与 Milky 适配器（自动透传 group_id/user_id 上下文）。
     返回 (quoted_text_parts: list[str], quoted_image_items: list[dict])
     """
     try:
@@ -100,7 +110,20 @@ async def _extract_quoted_message(bot, reply_id) -> tuple:
             msg_id_arg = int(reply_id)
         except (TypeError, ValueError):
             msg_id_arg = reply_id
-        quoted_msg = await bot.get_msg(msg_id_arg)
+        get_msg_fn = getattr(bot, "get_msg", None)
+        if not callable(get_msg_fn):
+            return [], []
+        kwargs = {}
+        if event is not None:
+            try:
+                params = inspect.signature(get_msg_fn).parameters
+                if "group_id" in params and getattr(event, "group_id", None) is not None:
+                    kwargs["group_id"] = event.group_id
+                if "user_id" in params and getattr(event, "group_id", None) is None and getattr(event, "user_id", None) is not None:
+                    kwargs["user_id"] = event.user_id
+            except (TypeError, ValueError):
+                pass
+        quoted_msg = await get_msg_fn(msg_id_arg, **kwargs)
     except Exception as exc:
         if hasattr(bot, "logger"):
             bot.logger.warning(f"[MaiReply] 拉取引用消息 get_msg({reply_id}) 失败: {exc}")
@@ -145,11 +168,11 @@ async def _extract_quoted_message(bot, reply_id) -> tuple:
 
             try:
                 q_images.append(await _download_and_encode_image(img_url))
-                q_img_notes.append(f"[引用图片，url：{img_url}]")
+                q_img_notes.append(f"[引用图片 url: {img_url} ]")
             except Exception as exc:
                 if hasattr(bot, "logger"):
                     bot.logger.warning(f"[MaiReply] 下载引用图片失败 ({img_url}): {exc}")
-                q_img_notes.append(f"[引用图片获取失败，url：{img_url}]")
+                q_img_notes.append(f"[引用图片获取失败 url: {img_url} ]")
         elif isinstance(qmsg, dict):
             qtype = qmsg.get("type", "")
             qdata = qmsg.get("data", {}) if isinstance(qmsg.get("data"), dict) else {}
@@ -188,7 +211,7 @@ async def extract_message_content(event, bot, message_text=None) -> tuple:
     # ── 第一步：检测 Reply 组件，拉取被引用消息中的文本与图片 ──
     for msg in event.message_chain:
         if isinstance(msg, Reply):
-            q_texts, q_imgs = await _extract_quoted_message(bot, msg.id)
+            q_texts, q_imgs = await _extract_quoted_message(bot, msg.id, event=event)
             quoted_parts.extend(q_texts)
             image_items.extend(q_imgs)
 

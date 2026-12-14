@@ -95,7 +95,7 @@ def build_declarations(cfg=None):
                 "properties": {
                     "img_url": {
                         "type": "string",
-                        "description": "消息或引用中的原图url"
+                        "description": "消息或引用中的原图url（若当前消息已附带或引用图片可留空，工具会自动提取）"
                     },
                     "prompt": {
                         "type": "string",
@@ -103,7 +103,7 @@ def build_declarations(cfg=None):
                     }
                 },
                 "required": [
-                    "img_url", "prompt"
+                    "prompt"
                 ]
             }
         },

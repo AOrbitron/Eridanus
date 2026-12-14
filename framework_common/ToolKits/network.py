@@ -128,13 +128,38 @@ class NetworkProcessor(BaseTool):
                 shutil.copyfile(local_src, path)
             return path
 
-        if proxy is not None and proxy != '':
-            proxies = {"http://": proxy, "https://": proxy}
-        else:
-            proxies = None
+        default_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "image/*,*/*;q=0.8",
+        }
+        req_headers = {**default_headers, **headers} if isinstance(headers, dict) else default_headers
 
-        async with httpx.AsyncClient(proxies=proxies, headers=headers) as client:
+        client_kwargs = {
+            "headers": req_headers,
+            "timeout": 60,
+            "follow_redirects": True,
+            "trust_env": False,
+        }
+        if proxy is not None and str(proxy).strip() != '':
+            p_str = str(proxy).strip()
+            client_kwargs["proxy"] = p_str
+            try:
+                client = httpx.AsyncClient(**client_kwargs)
+            except TypeError:
+                client_kwargs.pop("proxy", None)
+                client_kwargs["proxies"] = {"http://": p_str, "https://": p_str}
+                client = httpx.AsyncClient(**client_kwargs)
+        else:
+            client = httpx.AsyncClient(**client_kwargs)
+
+        async with client:
             response = await client.get(url)
+            response.raise_for_status()
+            if not response.content:
+                raise ValueError(f"下载图片返回空内容 (HTTP {response.status_code})")
 
             if gray_layer:
                 img = None

@@ -22,8 +22,16 @@ async def download_img_from_url(url: str) -> str:
     cache_dir = "data/pictures/cache"
     os.makedirs(cache_dir, exist_ok=True)
     path = os.path.join(cache_dir, f"{uuid.uuid4().hex[:8]}.png")
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/*,*/*;q=0.8",
+    }
+    async with httpx.AsyncClient(timeout=30.0, follow_redirects=True, trust_env=False, headers=headers) as client:
         r = await client.get(url)
+        r.raise_for_status()
         async with aiofiles.open(path, "wb") as f:
             await f.write(r.content)
     return path

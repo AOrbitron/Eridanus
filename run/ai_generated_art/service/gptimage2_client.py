@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import io
 import os
+import re
 import traceback
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -24,10 +27,15 @@ import aiofiles
 import httpx
 from PIL import Image
 
-from framework_common.utils.utils import download_img
+from framework_common.utils.utils import get_local_file_path
 from run.ai_generated_art.service.gptimage2_prompt_optimizer import (
     optimize_prompt_for_gptimage2,
     resolve_bot_oc_path,
+)
+
+_DEFAULT_IMG_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 _RATIO_TO_OPENAI_SIZE: Dict[str, str] = {
@@ -175,33 +183,127 @@ def _normalize_upload_image(raw: bytes, filename_hint: str = "image.png") -> Tup
         raise ValueError(f"参考图片数据无效或无法解析为图像: {e}")
 
 
-async def _load_image_bytes(src: Union[str, bytes, Path]) -> Tuple[str, bytes, str]:
+def sanitize_image_source(raw: Any) -> str:
+    """清理 LLM 或消息文本传入的图片 URL/路径（处理 &amp;、包裹括号、尾部标点、Markdown 链接等）。"""
+    if raw is None:
+        return ""
+    s = html.unescape(str(raw)).strip()
+    if not s:
+        return ""
+
+    # Markdown 图片语法 ![...](url)
+    md_match = re.search(r"!\[[^\]]*\]\(([^)\s]+)\)", s)
+    if md_match:
+        s = md_match.group(1).strip()
+
+    # 若混入提示文本（如 "[引用图片，url：https://...]"），提取其中 URL
+    if not s.startswith(("http://", "https://", "file://", "data:", "base64://")):
+        url_match = re.search(r"https?://[^\s\]\)<>\"'，。；、]+", s)
+        if url_match:
+            s = url_match.group(0)
+
+    s = s.strip().strip("\"'`<>")
+    if s.startswith(("http://", "https://")):
+        # 去除因 LLM 从 [引用图片，url：...] 复制而误带入的尾部括号或中文标点
+        s = s.rstrip("])}>\"'，。；、）】》")
+    return s.strip()
+
+
+def _build_httpx_client(timeout: float, proxy: Optional[str] = None) -> httpx.AsyncClient:
+    kwargs: Dict[str, Any] = {
+        "timeout": httpx.Timeout(timeout, connect=min(10.0, timeout)),
+        "follow_redirects": True,
+        "trust_env": False,
+    }
+    if proxy:
+        kwargs["proxy"] = proxy
+    try:
+        return httpx.AsyncClient(**kwargs)
+    except TypeError:
+        if "proxy" in kwargs:
+            p = kwargs.pop("proxy")
+            kwargs["proxies"] = {"http://": p, "https://": p}
+        return httpx.AsyncClient(**kwargs)
+
+
+def _get_configured_proxy(config: Any) -> Optional[str]:
+    if config is None:
+        return None
+    try:
+        proxy = config.common_config.basic_config.get("proxy", {}).get("http_proxy")
+        proxy = str(proxy or "").strip()
+        return proxy or None
+    except Exception:
+        return None
+
+
+async def _download_image_bytes_http(
+    url: str,
+    proxy: Optional[str] = None,
+    timeout: float = 30.0,
+) -> Tuple[bytes, str]:
+    """直连优先、失败自动回退代理地下载远程图片字节，校验状态码并拒绝非图像响应体。"""
+    headers = {"User-Agent": _DEFAULT_IMG_UA, "Accept": "image/*,*/*;q=0.8"}
+    attempts: List[Optional[str]] = [None]
+    if proxy:
+        attempts.append(proxy)
+
+    last_exc: Optional[Exception] = None
+    for use_proxy in attempts:
+        try:
+            async with _build_httpx_client(timeout=timeout, proxy=use_proxy) as client:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code >= 400:
+                    ct = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+                    snippet = resp.text[:160].replace("\n", " ")
+                    raise ValueError(
+                        f"下载参考图片失败 (HTTP {resp.status_code}, Content-Type={ct or 'unknown'}): {snippet}"
+                    )
+                raw = resp.content
+                if not raw:
+                    raise ValueError(f"下载参考图片返回空响应 (HTTP {resp.status_code})")
+                ct_lower = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if ct_lower and (ct_lower.startswith("text/") or "json" in ct_lower or "html" in ct_lower):
+                    snippet = raw[:160].decode("utf-8", errors="ignore").replace("\n", " ")
+                    raise ValueError(f"参考图片链接返回了非图像内容 ({ct_lower}): {snippet}")
+                url_name = os.path.basename(urllib.parse.unquote(urllib.parse.urlparse(str(resp.url)).path)) or "image.png"
+                return raw, url_name
+        except Exception as exc:
+            last_exc = exc
+            continue
+
+    if isinstance(last_exc, ValueError):
+        raise last_exc
+    raise ValueError(f"下载参考图片失败: {last_exc}")
+
+
+async def _load_image_bytes(
+    src: Union[str, bytes, Path],
+    proxy: Optional[str] = None,
+) -> Tuple[str, bytes, str]:
     """将本地路径、HTTP URL、file://、base64 或 bytes 加载并规范化为 (filename, raw_bytes, mime_type)。"""
     if isinstance(src, (bytes, bytearray)):
         return _normalize_upload_image(bytes(src), "image.png")
 
-    s = str(src).strip()
+    s = sanitize_image_source(src)
+    if not s:
+        raise ValueError("参考图片路径或 URL 为空")
+
     if s.startswith("data:") and "," in s:
         b64_part = s.split(",", 1)[1]
         return _normalize_upload_image(base64.b64decode(b64_part), "image.png")
     if s.startswith("base64://"):
         return _normalize_upload_image(base64.b64decode(s[9:]), "image.png")
 
-    if s.startswith("file:///"):
-        s = s[8:]
-    elif s.startswith("file://"):
-        s = s[7:]
-
-    if os.path.exists(s):
-        async with aiofiles.open(s, "rb") as f:
-            raw = await f.read()
-        return _normalize_upload_image(raw, os.path.basename(s) or "image.png")
-
     if s.startswith(("http://", "https://")):
-        local_p = await download_img(s)
-        async with aiofiles.open(local_p, "rb") as f:
+        raw, fname = await _download_image_bytes_http(s, proxy=proxy)
+        return _normalize_upload_image(raw, fname)
+
+    local_path = get_local_file_path(s)
+    if local_path and os.path.isfile(local_path):
+        async with aiofiles.open(local_path, "rb") as f:
             raw = await f.read()
-        return _normalize_upload_image(raw, os.path.basename(local_p) or "image.png")
+        return _normalize_upload_image(raw, os.path.basename(local_path) or "image.png")
 
     raise ValueError(f"无法读取参考图片路径或 URL: {src}")
 
@@ -239,9 +341,10 @@ async def gptimage2_edit(
     else:
         src_list = list(image_sources)
 
+    proxy = _get_configured_proxy(config)
     loaded_files: List[Tuple[str, bytes, str]] = []
     for src in src_list:
-        loaded_files.append(await _load_image_bytes(src))
+        loaded_files.append(await _load_image_bytes(src, proxy=proxy))
     if not loaded_files:
         raise ValueError("图像编辑至少需要提供 1 张有效图片")
 

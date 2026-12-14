@@ -1,17 +1,18 @@
 import asyncio
 import base64
+import inspect
 import os
 import re
 import traceback
-from typing import Optional
+from typing import List, Optional
 
 import aiofiles
 import httpx
 from PIL import Image as PILImage
 
-from developTools.message.message_components import Image, Text
+from developTools.message.message_components import Image, Mface, Reply, Text
 from framework_common.database_util.User import get_user
-from framework_common.utils.utils import download_img, delay_recall
+from framework_common.utils.utils import delay_recall, get_img
 from run.auto_reply.main import bot_name
 
 
@@ -35,9 +36,148 @@ def get_best_aspect_ratio(image_path: str) -> str:
     return min(SUPPORTED_RATIOS, key=lambda k: abs(SUPPORTED_RATIOS[k][0] / SUPPORTED_RATIOS[k][1] - actual_ratio))
 
 
-async def image_edit(bot, event, config, img_url, prompt):
-    """基于 gptimage2 (OpenAI Images API 标准) 的统一图像编辑工具"""
-    async def _image_edit_task(bot, event, config, img_url, prompt):
+_PLACEHOLDER_IMG_VALUES = frozenset({
+    "", "none", "null", "undefined", "image", "image_url", "img_url", "url",
+    "引用图片", "原图", "图片", "[图片]", "参考图",
+})
+
+
+def _extract_images_from_chain(chain) -> List[str]:
+    """从 MessageChain 或消息段列表中按顺序提取所有 Image / Mface 的 url 或 file（去重）。"""
+    if not chain:
+        return []
+    found: List[str] = []
+    seen = set()
+
+    def _add(val):
+        u = str(val or "").strip()
+        if u and u not in seen:
+            seen.add(u)
+            found.append(u)
+
+    if hasattr(chain, "__iter__"):
+        for seg in chain:
+            if isinstance(seg, (Image, Mface)):
+                _add(getattr(seg, "url", None) or getattr(seg, "file", None))
+            elif isinstance(seg, dict) and seg.get("type") in ("image", "mface"):
+                data = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+                _add(data.get("url") or data.get("file") or seg.get("url") or seg.get("file"))
+    return found
+
+
+async def _extract_event_images(event, bot) -> List[str]:
+    """
+    提取当前事件中的真实参考图片（优先拉取被引用消息中的最新直链，兼容 OneBot v11 与 Milky，
+    并合并当前消息附带图片；全部去重保序）。
+    """
+    chain = getattr(event, "message_chain", None)
+    quoted_imgs: List[str] = []
+    current_imgs: List[str] = []
+
+    if chain and hasattr(chain, "has") and chain.has(Reply):
+        reply_segs = chain.get(Reply)
+        get_msg_fn = getattr(bot, "get_msg", None)
+        if reply_segs and callable(get_msg_fn):
+            reply_id = reply_segs[0].id
+            try:
+                try:
+                    msg_id_arg = int(reply_id)
+                except (TypeError, ValueError):
+                    msg_id_arg = reply_id
+                kwargs = {}
+                try:
+                    params = inspect.signature(get_msg_fn).parameters
+                    if "group_id" in params and getattr(event, "group_id", None) is not None:
+                        kwargs["group_id"] = event.group_id
+                    if (
+                        "user_id" in params
+                        and getattr(event, "group_id", None) is None
+                        and getattr(event, "user_id", None) is not None
+                    ):
+                        kwargs["user_id"] = event.user_id
+                except (TypeError, ValueError):
+                    pass
+                quoted_msg = await get_msg_fn(msg_id_arg, **kwargs)
+                if quoted_msg is not None:
+                    quoted_chain = None
+                    if isinstance(quoted_msg, dict):
+                        data = quoted_msg.get("data") if isinstance(quoted_msg.get("data"), dict) else quoted_msg
+                        quoted_chain = data.get("message") or quoted_msg.get("message")
+                    elif hasattr(quoted_msg, "message_chain"):
+                        quoted_chain = quoted_msg.message_chain
+                    elif hasattr(quoted_msg, "message"):
+                        quoted_chain = quoted_msg.message
+                    quoted_imgs = _extract_images_from_chain(quoted_chain)
+            except Exception as exc:
+                if hasattr(bot, "logger"):
+                    bot.logger.warning(f"[image_edit] 拉取引用消息 get_msg({reply_id}) 失败: {exc}")
+
+    if chain:
+        current_imgs = _extract_images_from_chain(chain)
+
+    merged: List[str] = []
+    seen = set()
+    for u in quoted_imgs + current_imgs:
+        if u and u not in seen:
+            seen.add(u)
+            merged.append(u)
+
+    if not merged:
+        try:
+            fallback_img = await get_img(event, bot)
+            if isinstance(fallback_img, str) and fallback_img.strip():
+                merged.append(fallback_img.strip())
+        except Exception:
+            pass
+    return merged
+
+
+def _normalize_llm_img_sources(raw_img_url, sanitize_fn) -> List[str]:
+    if not raw_img_url:
+        return []
+    raw_items = list(raw_img_url) if isinstance(raw_img_url, (list, tuple)) else [raw_img_url]
+    cleaned: List[str] = []
+    seen = set()
+    for item in raw_items:
+        val = sanitize_fn(item)
+        if not val or val.lower() in _PLACEHOLDER_IMG_VALUES:
+            continue
+        if val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    return cleaned
+
+
+async def image_edit(bot, event, config, img_url: str = "", prompt: str = ""):
+    """基于 gptimage2 (OpenAI Images API 标准) 的统一图像编辑工具（自动兼容引用图片与当前消息图片）。"""
+    from run.ai_generated_art.service.gptimage2_client import sanitize_image_source
+
+    event_imgs = await _extract_event_images(event, bot)
+    llm_imgs = _normalize_llm_img_sources(img_url, sanitize_image_source)
+
+    pure_text = str(getattr(event, "pure_text", "") or "")
+    llm_explicit_in_text = bool(
+        llm_imgs and any(u.startswith(("http://", "https://")) and u in pure_text for u in llm_imgs)
+    )
+
+    candidates = []
+    if llm_explicit_in_text:
+        candidates.append(llm_imgs[0] if len(llm_imgs) == 1 else llm_imgs)
+        if event_imgs:
+            candidates.append(event_imgs[0] if len(event_imgs) == 1 else event_imgs)
+    else:
+        if event_imgs:
+            candidates.append(event_imgs[0] if len(event_imgs) == 1 else event_imgs)
+        if llm_imgs:
+            llm_cand = llm_imgs[0] if len(llm_imgs) == 1 else llm_imgs
+            if llm_cand not in candidates:
+                candidates.append(llm_cand)
+
+    if not candidates:
+        await bot.send(event, "未检测到要编辑的原图，请引用包含图片的消息或随消息附带图片后再试~", True)
+        return {"status": "failed", "message": "未检测到要编辑的原图"}
+
+    async def _image_edit_task(bot, event, config, cand_list, prompt_text):
         user = await get_user(event.user_id)
         permission_need = config.ai_generated_art.config.get("gptimage2", {}).get("权限要求", 0)
         if user.permission < permission_need:
@@ -49,27 +189,34 @@ async def image_edit(bot, event, config, img_url, prompt):
         except Exception as e:
             bot.logger.error(e)
 
-        downloaded_tmp = None
         try:
             from run.ai_generated_art.service.gptimage2_client import gptimage2_edit
-            img_input = img_url
-            if isinstance(img_url, str) and img_url.strip().startswith(("http://", "https://")):
-                downloaded_tmp = await download_img(img_url.strip())
-                img_input = downloaded_tmp
-            res_path = await gptimage2_edit(img_input, prompt, config)
+
+            res_path = None
+            last_err = None
+            for idx, img_input in enumerate(cand_list):
+                try:
+                    bot.logger.info(
+                        f"[image_edit] 使用第 {idx + 1}/{len(cand_list)} 组参考图源: "
+                        f"{img_input if isinstance(img_input, str) else f'{len(img_input)}张图片'}"
+                    )
+                    res_path = await gptimage2_edit(img_input, prompt_text, config)
+                    break
+                except ValueError as ve:
+                    last_err = ve
+                    if idx + 1 < len(cand_list):
+                        bot.logger.warning(f"[image_edit] 主参考图加载失败，切换备用图源重试: {ve}")
+                        continue
+                    raise
+            if not res_path:
+                raise last_err or RuntimeError("未生成编辑结果")
             await bot.send(event, [Image(file=res_path)], True)
         except Exception as e:
             bot.logger.error(f"GPTImage2 图片编辑失败: {e}\n{traceback.format_exc()}")
             await bot.send(event, f"图片编辑失败：{e}")
-        finally:
-            if downloaded_tmp and os.path.exists(downloaded_tmp):
-                try:
-                    os.remove(downloaded_tmp)
-                except Exception:
-                    pass
 
     asyncio.create_task(
-        _image_edit_task(bot, event, config, img_url, prompt)
+        _image_edit_task(bot, event, config, candidates, prompt)
     )
 
 
