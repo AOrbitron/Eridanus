@@ -1,10 +1,14 @@
 # -*- coding: utf-8 -*-
 import asyncio
+from copy import deepcopy
+from datetime import datetime
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +78,17 @@ SOURCES = [
 ]
 
 YAML_BACKUP_DIR = os.path.join("temp", "yaml_backup")
+CONFIG_SNAPSHOT_ROOT = os.path.join("backups", "config_snapshots")
+MAX_CONFIG_SNAPSHOTS = 10
+
+_EXACT_PROTECTED_NON_YAML = frozenset({
+    "run/core_reply/function_control.json",
+    "data/text/group_audit_rules.json",
+})
+_UNSAFE_DELETE_DIRS = frozenset({
+    "", ".", "./", "..", ".git", "run", "data", "framework_common",
+    "developTools", "backups", "web", "temp", "environments",
+})
 
 try:
     from ruamel.yaml import YAML
@@ -87,14 +102,88 @@ except Exception:
 
 yaml = YAML()
 yaml.preserve_quotes = True
+yaml.allow_duplicate_keys = True
 yaml.indent(mapping=2, sequence=4, offset=2)
+
+
+def _normalize_rel_path(file_path: str) -> str:
+    p = str(file_path or "").strip().strip('"').strip("'").replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.rstrip("/")
+
+
+def _is_unsafe_delete_target(file_path: str) -> bool:
+    norm = _normalize_rel_path(file_path)
+    if not norm or norm in _UNSAFE_DELETE_DIRS:
+        return True
+    if any(ch in norm for ch in ("*", "?", "\n", "\r")):
+        return True
+    if os.path.isabs(file_path):
+        return True
+    parts = norm.split("/")
+    if ".." in parts:
+        return True
+    return False
+
+
+def is_protected_config_path(file_path: str) -> bool:
+    """判断路径是否属于受保护的用户配置文件（YAML / 关键 JSON / 角色人设卡）。"""
+    norm = _normalize_rel_path(file_path)
+    if not norm:
+        return False
+    lower = norm.lower()
+    if lower == "data/system/requirements.yaml":
+        return False
+    ext = os.path.splitext(lower)[1]
+    if ext in (".yaml", ".yml") and (lower.startswith("run/") or lower.startswith("data/")):
+        return True
+    if lower in _EXACT_PROTECTED_NON_YAML:
+        return True
+    if lower.startswith("run/wardrobe/") and ext == ".json":
+        return True
+    if lower.startswith("data/system/chara/") and ext == ".txt":
+        return True
+    return False
+
+
+def _load_yaml_file_safe(path: str) -> dict:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        y = YAML()
+        y.preserve_quotes = True
+        y.allow_duplicate_keys = True
+        with open(path, "r", encoding="utf-8") as f:
+            data = y.load(f)
+        return dict(data) if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _load_frozen_core_reply_cfg() -> dict:
+    """
+    从磁盘或已有内存快照读取一份纯 dict 形式的 core_reply 配置，
+    避免在 tool.py 更新期间实例化 YAMLManager（其 watchdog 会占用 run/ 目录并可能在重置文件后刷空内存 API Key）。
+    """
+    cfg_path = os.path.join("run", "core_reply", "config.yaml")
+    data = _load_yaml_file_safe(cfg_path)
+    if data:
+        return deepcopy(data)
+    try:
+        from framework_common.framework_util.yamlLoader import YAMLManager
+        ym = getattr(YAMLManager, "_instance", None)
+        if ym is not None and hasattr(ym, "core_reply") and isinstance(ym.core_reply.config, dict):
+            return deepcopy(dict(ym.core_reply.config))
+    except Exception:
+        pass
+    return {}
 
 
 def setup_git_proxy_if_interactive():
     try:
-        from framework_common.framework_util.yamlLoader import YAMLManager
-        ym = YAMLManager.get_instance()
-        proxy = ym.common_config.basic_config.get("proxy", {}).get("http_proxy")
+        basic_cfg = _load_yaml_file_safe(os.path.join("run", "common_config", "basic_config.yaml"))
+        proxy = (basic_cfg.get("proxy") or {}).get("http_proxy") if isinstance(basic_cfg, dict) else ""
         if proxy:
             logger.warning(f"检测到设置了代理 {proxy}，是否要为 git 配置代理？输入 y 确认，输入 n 清除代理，回车不做修改。gitcode 源不需要代理。")
             set_proxy = input("在此输入：").strip().lower()
@@ -117,16 +206,62 @@ def merge_dicts(old, new, path=""):
 
 
 def conflict_file_dealter(file_old, file_new):
+    loader = YAML()
+    loader.preserve_quotes = True
+    loader.allow_duplicate_keys = True
     with open(file_old, 'r', encoding="utf-8") as file:
-        old_data = yaml.load(file)
+        old_data = loader.load(file)
     with open(file_new, 'r', encoding="utf-8") as file:
-        new_data = yaml.load(file)
+        new_data = loader.load(file)
+    if old_data is None:
+        return
+    if new_data is None and isinstance(old_data, dict):
+        shutil.copy2(file_old, file_new)
+        return
     if not isinstance(old_data, dict) or not isinstance(new_data, dict):
         raise ValueError("Config merge requires YAML mappings in both files")
     merge_dicts(old_data, new_data)
     from pathlib import Path
     from framework_common.framework_util.config_migrations import _atomic_save
     _atomic_save(Path(file_new), new_data)
+
+
+def _merge_json_dicts(template: dict, previous: dict) -> dict:
+    for k, v in previous.items():
+        if k not in template:
+            template[k] = deepcopy(v)
+        elif isinstance(template[k], dict) and isinstance(v, dict):
+            _merge_json_dicts(template[k], v)
+        elif type(template[k]) is type(v) or template[k] is None:
+            template[k] = deepcopy(v)
+    return template
+
+
+def merge_json_config(file_old: str, file_new: str):
+    """安全合并受保护的 JSON 配置文件（如 function_control.json / group_audit_rules.json）。"""
+    with open(file_old, "r", encoding="utf-8") as f:
+        old_data = json.load(f)
+    with open(file_new, "r", encoding="utf-8") as f:
+        new_data = json.load(f)
+    if isinstance(old_data, dict) and isinstance(new_data, dict):
+        merged = _merge_json_dicts(new_data, old_data)
+    else:
+        merged = old_data
+    target_dir = os.path.dirname(os.path.abspath(file_new))
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".json_merge.", dir=target_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(merged, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, file_new)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def print_result_banner(status: str, detail: str = ""):
@@ -168,7 +303,7 @@ def print_result_banner(status: str, detail: str = ""):
 
 
 def run_git_command(args: list) -> tuple:
-    full_cmd = [git_path] + args
+    full_cmd = [git_path, "-c", "core.quotepath=false"] + args
     try:
         p = subprocess.Popen(full_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = p.communicate()
@@ -179,19 +314,119 @@ def run_git_command(args: list) -> tuple:
         return -1, "", str(e)
 
 
+def _has_active_merge() -> bool:
+    return os.path.exists(os.path.join(".git", "MERGE_HEAD"))
+
+
+def _is_git_tracked(rel_path: str) -> bool:
+    norm = _normalize_rel_path(rel_path)
+    if not norm:
+        return False
+    code, _, _ = run_git_command(["ls-files", "--error-unmatch", "--", norm])
+    return code == 0
+
+
+def _prune_old_snapshots():
+    if not os.path.isdir(CONFIG_SNAPSHOT_ROOT):
+        return
+    try:
+        entries = sorted(
+            [
+                d for d in os.listdir(CONFIG_SNAPSHOT_ROOT)
+                if os.path.isdir(os.path.join(CONFIG_SNAPSHOT_ROOT, d))
+            ],
+            reverse=True,
+        )
+        for stale in entries[MAX_CONFIG_SNAPSHOTS:]:
+            shutil.rmtree(os.path.join(CONFIG_SNAPSHOT_ROOT, stale), ignore_errors=True)
+    except Exception as e:
+        logger.debug(f"清理旧配置快照跳过: {e}")
+
+
+def get_modified_protected_configs() -> set:
+    """获取当前工作区中已被用户修改或新增的受保护配置文件集合。"""
+    modified = set()
+    code, out, _ = run_git_command(["status", "--porcelain"])
+    if code != 0:
+        return modified
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        norm = _normalize_rel_path(path_part)
+        if is_protected_config_path(norm):
+            modified.add(norm)
+    return modified
+
+
+def create_pre_update_config_snapshot() -> tuple:
+    """
+    在执行任何 git 命令之前，创建一份带时间戳、不可覆写的全量用户配置快照。
+    返回 (snapshot_dir, snapshot_map: {rel_posix_path: abs_snapshot_path})。
+    """
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
+    snapshot_dir = os.path.abspath(os.path.join(CONFIG_SNAPSHOT_ROOT, ts))
+    os.makedirs(snapshot_dir, exist_ok=True)
+    snapshot_map = {}
+
+    candidate_paths = set()
+    if os.path.isdir("run"):
+        for root, dirs, files in os.walk("run"):
+            dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules", ".git")]
+            for fn in files:
+                rel = _normalize_rel_path(os.path.relpath(os.path.join(root, fn), "."))
+                if is_protected_config_path(rel):
+                    candidate_paths.add(rel)
+
+    for exact in _EXACT_PROTECTED_NON_YAML:
+        if os.path.isfile(exact):
+            candidate_paths.add(exact)
+
+    for folder in (os.path.join("data", "system", "chara"), os.path.join("data", "pictures", "blueArchive")):
+        if os.path.isdir(folder):
+            for fn in os.listdir(folder):
+                rel = _normalize_rel_path(os.path.join(folder, fn))
+                if os.path.isfile(rel) and is_protected_config_path(rel):
+                    candidate_paths.add(rel)
+
+    candidate_paths.update(get_modified_protected_configs())
+
+    for rel in sorted(candidate_paths):
+        if not os.path.isfile(rel):
+            continue
+        dst = os.path.join(snapshot_dir, rel.replace("/", os.sep))
+        try:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(rel, dst)
+            snapshot_map[rel] = dst
+        except Exception as e:
+            logger.warning(f"更新前快照备份失败 {rel}: {e}")
+
+    _prune_old_snapshots()
+    logger.info(f"已创建更新前全量配置快照 ({len(snapshot_map)} 个文件): {snapshot_dir}")
+    return snapshot_dir, snapshot_map
+
+
 def is_git_up_to_date(stdout: str, stderr: str) -> bool:
+    if _has_active_merge():
+        return False
     combined = (stdout + "\n" + stderr).lower()
     return "already up to date" in combined or "已经是最新" in combined or "已经是最新版本" in combined
 
 
 def is_git_pull_success(returncode: int, stdout: str, stderr: str) -> bool:
+    if _has_active_merge():
+        return False
     if is_git_up_to_date(stdout, stderr):
         return True
     combined = (stdout + "\n" + stderr).lower()
-    if returncode == 0:
-        if "conflict" not in combined and "error:" not in combined and "fatal:" not in combined:
-            return True
-    if "updating " in combined and "files changed" in combined and "error:" not in combined and "fatal:" not in combined:
+    has_conflict = "merge conflict" in combined or "automatic merge failed" in combined
+    has_fatal = "error:" in combined or "fatal:" in combined
+    if returncode == 0 and not has_conflict and not has_fatal:
+        return True
+    if "updating " in combined and "files changed" in combined and not has_conflict and not has_fatal:
         return True
     return False
 
@@ -227,6 +462,16 @@ def parse_git_conflicts(output: str) -> list:
             files.add(m.group(1).strip().replace("\\", "/"))
             continue
 
+        m = re.search(r'合并冲突于\s+(.*)', stripped)
+        if m:
+            files.add(m.group(1).strip().replace("\\", "/"))
+            continue
+
+        m = re.match(r'^(?:UU|AA|DU|UD|DD|AU|UA)\s+(.+)$', line)
+        if m:
+            files.add(m.group(1).strip().replace("\\", "/"))
+            continue
+
         m = re.search(r'conflict in\s+(.*)', stripped, re.IGNORECASE)
         if m:
             files.add(m.group(1).strip().replace("\\", "/"))
@@ -244,43 +489,113 @@ def parse_git_conflicts(output: str) -> list:
 
     clean_files = []
     for f in files:
-        f_clean = f.strip().strip("'\"")
+        f_clean = _normalize_rel_path(f)
         if f_clean and not f_clean.startswith("fatal:") and not f_clean.startswith("error:"):
             clean_files.append(f_clean)
     return clean_files
 
 
-def clean_and_backup_file(file_path: str, backed_up_yamls: dict) -> bool:
-    if not os.path.exists(file_path):
+def _clear_working_tree_file(normalized: str) -> bool:
+    """安全清除单个冲突路径在工作区的修改，使后续 git pull 顺利进行。"""
+    if _is_git_tracked(normalized):
+        run_git_command(["reset", "HEAD", "--", normalized])
+        code, _, err = run_git_command(["checkout", "--", normalized])
+        if code == 0:
+            return True
+        logger.debug(f"git checkout -- {normalized} 返回 {code}: {err.strip()}，尝试直接移除工作区文件")
+    if os.path.exists(normalized):
+        if os.path.isdir(normalized):
+            shutil.rmtree(normalized, ignore_errors=True)
+        else:
+            os.remove(normalized)
+    return True
+
+
+def _ensure_protected_backup(normalized: str, backed_up_yamls: dict, pre_snapshot_map: dict = None) -> str:
+    """
+    确保受保护配置文件已安全备份并登记至 backed_up_yamls。
+    - 同一更新事务中若已备份，绝不被后续空模板覆盖；
+    - 若存在更新前全量快照（pre_snapshot_map），优先使用干净快照源，杜绝把 <<< 冲突标记写入备份；
+    - 同步写入 temp/yaml_backup/<safe_name> 以保持与 config_migrations.py 旧迁移路径兼容。
+    """
+    if normalized in backed_up_yamls and os.path.isfile(backed_up_yamls[normalized]):
+        return backed_up_yamls[normalized]
+
+    src_path = None
+    if pre_snapshot_map and normalized in pre_snapshot_map and os.path.isfile(pre_snapshot_map[normalized]):
+        src_path = pre_snapshot_map[normalized]
+    elif os.path.isfile(normalized):
+        src_path = normalized
+
+    if not src_path:
+        return ""
+
+    os.makedirs(YAML_BACKUP_DIR, exist_ok=True)
+    safe_name = normalized.replace("/", "__")
+    legacy_backup_path = os.path.join(YAML_BACKUP_DIR, safe_name)
+    if os.path.abspath(src_path) != os.path.abspath(legacy_backup_path):
+        shutil.copy2(src_path, legacy_backup_path)
+
+    # 优先将不可变快照路径登记为权威备份源；若无快照则使用 legacy_backup_path
+    authoritative_backup = src_path if (pre_snapshot_map and normalized in pre_snapshot_map) else legacy_backup_path
+    if not os.path.isfile(authoritative_backup):
+        raise RuntimeError(f"备份校验失败，文件不存在: {authoritative_backup}")
+    if os.path.getsize(authoritative_backup) != os.path.getsize(src_path):
+        raise RuntimeError(f"备份校验失败，文件大小不一致: {authoritative_backup}")
+
+    backed_up_yamls[normalized] = authoritative_backup
+    logger.info(f"已安全备份本地配置文件: {normalized} -> {authoritative_backup}")
+    return authoritative_backup
+
+
+def clean_and_backup_file(file_path: str, backed_up_yamls: dict, pre_snapshot_map: dict = None) -> bool:
+    normalized = _normalize_rel_path(file_path)
+    if _is_unsafe_delete_target(normalized):
+        logger.warning(f"拒绝清理高风险或非法路径: {file_path!r}")
+        return False
+
+    if is_protected_config_path(normalized):
+        try:
+            backup_path = _ensure_protected_backup(normalized, backed_up_yamls, pre_snapshot_map=pre_snapshot_map)
+            if not backup_path and os.path.exists(normalized):
+                logger.error(f"配置文件备份未确认落盘，已拒绝清理: {normalized}")
+                return False
+            _clear_working_tree_file(normalized)
+            return True
+        except Exception as e:
+            logger.error(f"备份或重置本地配置文件失败: {normalized}, error: {e}")
+            return False
+
+    if not os.path.exists(normalized):
+        if _is_git_tracked(normalized):
+            _clear_working_tree_file(normalized)
         return True
 
-    normalized = file_path.replace("\\", "/")
-    ext = os.path.splitext(file_path)[1].lower()
+    # 若待清理的是目录，先递归保护目录内所有受保护配置文件
+    if os.path.isdir(normalized):
+        for root, _, files in os.walk(normalized):
+            for fn in files:
+                sub_rel = _normalize_rel_path(os.path.join(root, fn))
+                if is_protected_config_path(sub_rel):
+                    try:
+                        _ensure_protected_backup(sub_rel, backed_up_yamls, pre_snapshot_map=pre_snapshot_map)
+                    except Exception as e:
+                        logger.error(f"目录内受保护配置备份失败 ({sub_rel})，已拒绝清理目录 {normalized}: {e}")
+                        return False
 
-    if ext in [".yaml", ".yml"]:
-        try:
-            os.makedirs(YAML_BACKUP_DIR, exist_ok=True)
-            safe_name = normalized.replace("/", "__")
-            backup_path = os.path.join(YAML_BACKUP_DIR, safe_name)
-            shutil.copy2(file_path, backup_path)
-            backed_up_yamls[normalized] = backup_path
-            logger.info(f"已安全备份本地配置文件: {file_path} -> {backup_path}")
-            os.remove(file_path)
-            return True
-        except Exception as e:
-            logger.error(f"备份或移除本地 yaml 文件失败: {file_path}, error: {e}")
-            return False
-    else:
-        try:
-            if os.path.isdir(file_path):
-                shutil.rmtree(file_path, ignore_errors=True)
-            else:
-                os.remove(file_path)
-            logger.warning(f"为排除拉取冲突，已自动清理冲突资源文件: {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"清理冲突资源文件失败: {file_path}, error: {e}")
-            return False
+    try:
+        _clear_working_tree_file(normalized)
+        logger.warning(f"为排除拉取冲突，已自动清理/重置冲突资源文件: {normalized}")
+        return True
+    except Exception as e:
+        logger.error(f"清理冲突资源文件失败: {normalized}, error: {e}")
+        return False
+
+
+def _restore_file_unconditionally(backup_path: str, orig_rel_path: str, label: str = "恢复原配置文件"):
+    os.makedirs(os.path.dirname(os.path.abspath(orig_rel_path)), exist_ok=True)
+    shutil.copy2(backup_path, orig_rel_path)
+    logger.warning(f"{label}: {orig_rel_path}")
 
 
 def restore_or_merge_yamls(backed_up_yamls: dict, pull_succeeded: bool):
@@ -289,32 +604,83 @@ def restore_or_merge_yamls(backed_up_yamls: dict, pull_succeeded: bool):
 
     logger.info("开始处理暂存备份的配置文件...")
     for orig_rel_path, backup_path in list(backed_up_yamls.items()):
-        if not os.path.exists(backup_path):
+        if not os.path.isfile(backup_path):
+            logger.error(f"备份文件缺失，无法恢复 {orig_rel_path}: {backup_path}")
             continue
 
+        ext = os.path.splitext(orig_rel_path)[1].lower()
+        norm_lower = _normalize_rel_path(orig_rel_path).lower()
+
         if pull_succeeded:
-            if os.path.exists(orig_rel_path):
-                logger.info(f"正在智能合并配置更新: {orig_rel_path}")
-                try:
-                    conflict_file_dealter(backup_path, orig_rel_path)
-                    logger.info(f"配置文件合并成功: {orig_rel_path}")
-                except Exception as e:
-                    logger.error(f"合并配置文件失败 {orig_rel_path}: {e}，保留新模板和备份 {backup_path}，请检查后重试；不会用旧配置覆盖新结构")
-            else:
+            # 特殊兼容：若旧版 run/mai_reply/* 在更新后已重命名为 run/core_reply/*，
+            # 保留 temp/yaml_backup/run__mai_reply__* 供 config_migrations.py 自动迁移，不回写已废弃目录
+            if norm_lower.startswith("run/mai_reply/") and not os.path.exists(orig_rel_path) and os.path.isfile(os.path.join("run", "core_reply", "config.yaml")):
+                logger.info(f"检测到旧路径 {orig_rel_path} 已迁移至 run/core_reply/，保留备份待自动迁移")
+                continue
+
+            if not os.path.exists(orig_rel_path):
                 try:
                     os.makedirs(os.path.dirname(os.path.abspath(orig_rel_path)), exist_ok=True)
                     shutil.copy2(backup_path, orig_rel_path)
                     logger.info(f"远程无新同名配置，已完整还原原配置文件: {orig_rel_path}")
                 except Exception as e:
                     logger.error(f"还原原配置文件失败: {orig_rel_path}, error: {e}")
-        else:
-            if not os.path.exists(orig_rel_path):
+                continue
+
+            if ext in (".yaml", ".yml"):
+                logger.info(f"正在智能合并配置更新: {orig_rel_path}")
                 try:
-                    os.makedirs(os.path.dirname(os.path.abspath(orig_rel_path)), exist_ok=True)
-                    shutil.copy2(backup_path, orig_rel_path)
-                    logger.warning(f"更新未成功，已安全恢复原配置文件: {orig_rel_path}")
+                    conflict_file_dealter(backup_path, orig_rel_path)
+                    logger.info(f"配置文件合并成功: {orig_rel_path}")
                 except Exception as e:
-                    logger.error(f"恢复原配置文件失败: {orig_rel_path}, error: {e}")
+                    new_tpl_copy = f"{orig_rel_path}.new_template"
+                    try:
+                        shutil.copy2(orig_rel_path, new_tpl_copy)
+                    except Exception:
+                        pass
+                    # 若旧配置本身可读而新模板异常，优先保住用户旧配置；否则保留新模板并明确告知快照位置
+                    try:
+                        old_ok = _load_yaml_file_safe(backup_path)
+                        new_ok = _load_yaml_file_safe(orig_rel_path)
+                        if old_ok and not new_ok:
+                            shutil.copy2(backup_path, orig_rel_path)
+                            logger.error(f"合并失败 ({e})，新模板异常，已还原用户原配置 {orig_rel_path}，备份位于 {backup_path}")
+                        else:
+                            logger.error(
+                                f"合并配置文件失败 {orig_rel_path}: {e}，已保留新模板 ({new_tpl_copy}) "
+                                f"和完整备份 ({backup_path})，请人工核对后合并"
+                            )
+                    except Exception:
+                        logger.error(f"合并配置文件失败 {orig_rel_path}: {e}，完整备份已保留于 {backup_path}")
+            elif ext == ".json":
+                logger.info(f"正在智能合并 JSON 配置文件: {orig_rel_path}")
+                try:
+                    merge_json_config(backup_path, orig_rel_path)
+                    logger.info(f"JSON 配置文件合并成功: {orig_rel_path}")
+                except Exception as e:
+                    logger.error(f"合并 JSON 配置失败 {orig_rel_path}: {e}，已还原用户原配置（备份: {backup_path}）")
+                    try:
+                        shutil.copy2(backup_path, orig_rel_path)
+                    except Exception:
+                        pass
+            else:
+                # 受保护的文本配置（如 data/system/chara/*.txt 用户人设卡）：优先保留用户自定义内容，远端新版另存 .upstream
+                try:
+                    with open(backup_path, "rb") as f_old, open(orig_rel_path, "rb") as f_new:
+                        same_content = f_old.read() == f_new.read()
+                    if not same_content:
+                        upstream_copy = f"{orig_rel_path}.upstream"
+                        shutil.copy2(orig_rel_path, upstream_copy)
+                        shutil.copy2(backup_path, orig_rel_path)
+                        logger.info(f"已保留用户自定义文件: {orig_rel_path}（远端新版已另存为 {upstream_copy}）")
+                except Exception as e:
+                    logger.error(f"恢复受保护文本文件失败 {orig_rel_path}: {e}")
+        else:
+            # 更新未成功时无条件恢复原配置文件（即使工作区存在 git checkout 留下的空模板，也必须覆盖还原！）
+            try:
+                _restore_file_unconditionally(backup_path, orig_rel_path, label="更新未成功，已无条件恢复原配置文件")
+            except Exception as e:
+                logger.error(f"恢复原配置文件失败: {orig_rel_path}, error: {e}")
 
 
 def run_coroutine_sync(coro_fn):
@@ -344,13 +710,9 @@ def run_coroutine_sync(coro_fn):
         return _invoke()
 
 
-def is_ai_configured() -> bool:
+def is_ai_configured(core_cfg: dict = None) -> bool:
     try:
-        from framework_common.framework_util.yamlLoader import YAMLManager
-        ym = YAMLManager.get_instance()
-        if not hasattr(ym, "core_reply"):
-            return False
-        cfg = ym.core_reply.config
+        cfg = core_cfg if isinstance(core_cfg, dict) else _load_frozen_core_reply_cfg()
         if not cfg or not cfg.get("enable", True):
             return False
         llm = cfg.get("llm", {})
@@ -369,22 +731,38 @@ def is_ai_configured() -> bool:
         return False
 
 
-def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: str) -> tuple:
-    backed_up_yamls = {}
+def ai_solve_git_update(
+    source_url: str,
+    initial_stdout: str,
+    initial_stderr: str,
+    backed_up_yamls: dict = None,
+    pre_snapshot_map: dict = None,
+    frozen_core_cfg: dict = None,
+) -> tuple:
+    owns_backup_dict = backed_up_yamls is None
+    if backed_up_yamls is None:
+        backed_up_yamls = {}
     success = False
     default_repo_url = source_url
+
     def clean_conflicts(file_paths: list = None, **kwargs) -> str:
         if not file_paths:
             return "错误: 未提供要清理的文件列表"
         if isinstance(file_paths, str):
             file_paths = [file_paths]
         cleaned = []
+        rejected = []
         for fp in file_paths:
             if isinstance(fp, str):
-                fp = fp.strip().strip("'").strip('"')
-            if fp and clean_and_backup_file(fp, backed_up_yamls):
+                fp = _normalize_rel_path(fp)
+            if not fp or _is_unsafe_delete_target(fp):
+                rejected.append(str(fp))
+                continue
+            if clean_and_backup_file(fp, backed_up_yamls, pre_snapshot_map=pre_snapshot_map):
                 cleaned.append(fp)
         logger.info(f"AI 执行 clean_conflicts，已处理文件: {cleaned}")
+        if rejected:
+            return f"已安全处理并备份/清理冲突文件: {cleaned}；已拒绝高风险路径: {rejected}"
         return f"已成功处理并备份/清理冲突文件: {cleaned}"
 
     def git_pull(source_url: str = "", **kwargs) -> str:
@@ -397,6 +775,8 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
             logger.info("AI 执行 git_pull 成功！")
             return f"Pull 成功！已拉取最新代码。\nSTDOUT: {out}\nSTDERR: {err}"
         else:
+            if _has_active_merge():
+                run_git_command(["merge", "--abort"])
             logger.warning(f"AI 执行 git_pull 未成功: {err or out}")
             return f"Pull 仍有错误或未完成。\nReturncode: {code}\nSTDOUT: {out}\nSTDERR: {err}"
 
@@ -411,27 +791,56 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
         return f"Git merge --abort 执行完成: {out} {err}"
 
     def git_checkout_file(file_paths: list = None, **kwargs) -> str:
+        """
+        安全版还原工具：禁止通配符/目录级清空；任何受保护配置文件（yaml/yml/json/chara）
+        一律强制先备份登记再重置，杜绝 AI 绕过备份直接清空用户配置。
+        """
         if not file_paths:
             return "错误: 未提供要还原的文件列表"
         if isinstance(file_paths, str):
             file_paths = [file_paths]
-        logger.info(f"AI 正在执行 git_checkout_file: {file_paths}")
-        code, out, err = run_git_command(["checkout", "--"] + file_paths)
-        return f"Checkout 结果:\nSTDOUT: {out}\nSTDERR: {err}"
+
+        handled_configs = []
+        safe_code_files = []
+        rejected = []
+
+        for fp in file_paths:
+            norm = _normalize_rel_path(fp)
+            if _is_unsafe_delete_target(norm) or os.path.isdir(norm):
+                rejected.append(str(fp))
+                continue
+            if is_protected_config_path(norm):
+                if clean_and_backup_file(norm, backed_up_yamls, pre_snapshot_map=pre_snapshot_map):
+                    handled_configs.append(norm)
+            else:
+                safe_code_files.append(norm)
+
+        out_parts = []
+        if handled_configs:
+            logger.info(f"AI 调用 git_checkout_file 涉及受保护配置，已自动转交安全备份流程: {handled_configs}")
+            out_parts.append(f"受保护配置文件已自动备份并重置（后续将自动合并）: {handled_configs}")
+        if safe_code_files:
+            logger.info(f"AI 正在执行 git_checkout_file (非配置代码文件): {safe_code_files}")
+            code, out, err = run_git_command(["checkout", "--"] + safe_code_files)
+            out_parts.append(f"Checkout 结果(rc={code}):\nSTDOUT: {out}\nSTDERR: {err}")
+        if rejected:
+            logger.warning(f"AI 调用 git_checkout_file 包含被拒绝的高风险路径: {rejected}")
+            out_parts.append(f"已拒绝通配符/目录级高风险路径: {rejected}")
+        return "\n".join(out_parts) or "未执行任何操作"
 
     tools_map = {
         "clean_conflicts": {
             "func": clean_conflicts,
             "declaration": {
                 "name": "clean_conflicts",
-                "description": "清理导致 Git 冲突的文件或目录。对于 yaml/yml 配置文件会自动备份以便后续合并配置，对于其他资源或代码文件会直接移除以允许 pull。",
+                "description": "安全处理导致 Git 冲突的文件。对 yaml/yml/json/人设 等配置文件会自动备份并在拉取后智能合并，对其他代码/资源文件会重置以允许 pull。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "file_paths": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "要清理的冲突文件或目录相对路径列表，例如 ['run/character_detection/config.yaml']"
+                            "description": "要清理的冲突文件相对路径列表，例如 ['run/character_detection/config.yaml']"
                         }
                     },
                     "required": ["file_paths"]
@@ -483,14 +892,14 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
             "func": git_checkout_file,
             "declaration": {
                 "name": "git_checkout_file",
-                "description": "放弃某些本地未提交文件的更改，将其还原为 HEAD 版本。",
+                "description": "仅用于放弃非配置代码文件的本地更改；配置文件请统一调用 clean_conflicts。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "file_paths": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "要放弃修改并还原的文件路径列表"
+                            "description": "要放弃修改并还原的具体文件路径列表（禁止目录或通配符）"
                         }
                     },
                     "required": ["file_paths"]
@@ -504,8 +913,8 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
         "请记住：用户是技术小白，你需要全自动调用工具解决问题，直至成功 pull 到最新代码。\n"
         "规则：\n"
         "1. 仔细阅读报错信息中冲突的文件列表。\n"
-        "2. 遇到 yaml, yml 配置文件冲突，必须调用 clean_conflicts（系统会自动安全备份，并在成功拉取后自动智能合并用户配置，绝不丢失配置）。\n"
-        "3. 遇到 gif, png, jpg, txt, py 等非 yaml 资源或代码冲突，调用 clean_conflicts 直接清理它们以排除阻碍。\n"
+        "2. 遇到任何 yaml, yml, json 配置文件或人设 txt 冲突，必须调用 clean_conflicts（系统会自动安全备份，并在成功拉取后自动智能合并用户配置，绝不丢失配置）。\n"
+        "3. 遇到 gif, png, jpg, py 等非配置资源或代码冲突，调用 clean_conflicts 清理它们以排除阻碍。\n"
         "4. 在清理完冲突文件后，必须调用 git_pull 重新尝试拉取代码。\n"
         "5. 如果 pull 成功或已经是最新代码 (already up to date)，向用户简要汇报拉取结果，无需再调用工具。\n"
         "6. 不要陷入死循环，目标是确保代码成功拉取完毕。"
@@ -518,11 +927,11 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
         if text and text.strip():
             logger.info(f"AI 提示: {text.strip()}")
 
+    cfg_snapshot = deepcopy(frozen_core_cfg) if isinstance(frozen_core_cfg, dict) else _load_frozen_core_reply_cfg()
+
     async def _run_ai():
-        from framework_common.framework_util.yamlLoader import YAMLManager
         from run.core_reply.service.llm_client import LLMClient
-        ym = YAMLManager.get_instance()
-        client = LLMClient(ym)
+        client = LLMClient(cfg_snapshot)
         try:
             return await client.chat(
                 messages=messages,
@@ -548,18 +957,31 @@ def ai_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: st
         detail = str(e)
 
     if not success and backed_up_yamls:
+        if _has_active_merge():
+            run_git_command(["merge", "--abort"])
         # AI 处理若清理了文件但未及时调用 git_pull，补做一次 pull 校验
         code, out, err = run_git_command(["pull", default_repo_url])
         if is_git_pull_success(code, out, err):
             success = True
             logger.info("补充执行 git_pull 成功！")
+        elif _has_active_merge():
+            run_git_command(["merge", "--abort"])
 
-    restore_or_merge_yamls(backed_up_yamls, pull_succeeded=success)
+    if owns_backup_dict:
+        restore_or_merge_yamls(backed_up_yamls, pull_succeeded=success)
     return success, detail
 
 
-def heuristic_solve_git_update(source_url: str, initial_stdout: str, initial_stderr: str) -> tuple:
-    backed_up_yamls = {}
+def heuristic_solve_git_update(
+    source_url: str,
+    initial_stdout: str,
+    initial_stderr: str,
+    backed_up_yamls: dict = None,
+    pre_snapshot_map: dict = None,
+) -> tuple:
+    owns_backup_dict = backed_up_yamls is None
+    if backed_up_yamls is None:
+        backed_up_yamls = {}
     last_stdout = initial_stdout
     last_stderr = initial_stderr
 
@@ -567,36 +989,78 @@ def heuristic_solve_git_update(source_url: str, initial_stdout: str, initial_std
         logger.info(f"正在使用启发式规则排查更新冲突（第 {round_idx + 1} 轮）...")
         conflict_files = parse_git_conflicts(last_stdout + "\n" + last_stderr)
         if not conflict_files:
-            code, status_out, status_err = run_git_command(["status", "--porcelain"])
+            code, status_out, _ = run_git_command(["status", "--porcelain"])
             for line in status_out.splitlines():
-                if line.startswith("UU ") or line.startswith("AA "):
-                    conflict_files.append(line[3:].strip())
+                if len(line) >= 4 and line[:2] in ("UU", "AA", "DU", "UD", "DD", "AU", "UA"):
+                    conflict_files.append(_normalize_rel_path(line[3:]))
+
+        if _has_active_merge():
+            run_git_command(["merge", "--abort"])
 
         if not conflict_files:
             logger.info("未识别出具体冲突文件，尝试直接重新拉取...")
             code, out, err = run_git_command(["pull", source_url])
             last_stdout, last_stderr = out, err
             if is_git_pull_success(code, out, err):
-                restore_or_merge_yamls(backed_up_yamls, pull_succeeded=True)
+                if owns_backup_dict:
+                    restore_or_merge_yamls(backed_up_yamls, pull_succeeded=True)
                 return True, "拉取成功"
+            if _has_active_merge():
+                run_git_command(["merge", "--abort"])
             break
 
         logger.warning(f"检测到以下引起冲突的文件/目录: {conflict_files}")
         for cf in conflict_files:
-            clean_and_backup_file(cf, backed_up_yamls)
+            clean_and_backup_file(cf, backed_up_yamls, pre_snapshot_map=pre_snapshot_map)
 
         code, out, err = run_git_command(["pull", source_url])
         last_stdout, last_stderr = out, err
         if is_git_pull_success(code, out, err):
             logger.info("清理冲突后重新拉取成功！")
-            restore_or_merge_yamls(backed_up_yamls, pull_succeeded=True)
+            if owns_backup_dict:
+                restore_or_merge_yamls(backed_up_yamls, pull_succeeded=True)
             return True, "拉取成功"
 
+    if _has_active_merge():
+        run_git_command(["merge", "--abort"])
     code, out, err = run_git_command(["pull", source_url])
     final_success = is_git_pull_success(code, out, err)
-    restore_or_merge_yamls(backed_up_yamls, pull_succeeded=final_success)
+    if not final_success and _has_active_merge():
+        run_git_command(["merge", "--abort"])
+    if owns_backup_dict:
+        restore_or_merge_yamls(backed_up_yamls, pull_succeeded=final_success)
     detail = (out + "\n" + err).strip()
     return final_success, detail
+
+
+def _audit_post_update_configs(pre_modified_configs: set, backed_up_yamls: dict, pre_snapshot_map: dict, pull_succeeded: bool):
+    """
+    更新后兜底审计：确保所有更新前用户改过的受保护配置既未丢失，也没有残留 Git 冲突标记。
+    """
+    for rel in sorted(pre_modified_configs):
+        if rel in backed_up_yamls:
+            continue
+        snap_path = pre_snapshot_map.get(rel)
+        if not snap_path or not os.path.isfile(snap_path):
+            continue
+        norm_lower = rel.lower()
+        if pull_succeeded and norm_lower.startswith("run/mai_reply/") and os.path.isfile(os.path.join("run", "core_reply", "config.yaml")):
+            continue
+        if not os.path.exists(rel):
+            try:
+                _restore_file_unconditionally(snap_path, rel, label="审计发现受保护配置丢失，已从更新前快照自动恢复")
+            except Exception as e:
+                logger.error(f"兜底恢复受保护配置失败 {rel}: {e}")
+            continue
+        # 若文件内被 git 写入冲突标记，立即用干净快照修复
+        try:
+            with open(rel, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            if "<<<<<<< " in content and ">>>>>>> " in content:
+                logger.warning(f"审计发现 {rel} 含 Git 冲突标记，正在从更新前干净快照恢复...")
+                _restore_file_unconditionally(snap_path, rel, label="已用干净快照替换冲突标记文件")
+        except Exception:
+            pass
 
 
 def execute_smart_update(source_idx: int = 0, non_interactive: bool = False) -> tuple:
@@ -604,42 +1068,100 @@ def execute_smart_update(source_idx: int = 0, non_interactive: bool = False) -> 
         source_idx = 0
     source_url = SOURCES[source_idx]
 
-    logger.info(f"开始从源 [{source_idx}] {source_url} 拉取更新...")
-    code, stdout, stderr = run_git_command(["pull", source_url])
+    # Step 0: 在执行任何 git 操作前，先创建带时间戳不可覆写的全量配置快照并冻结 LLM 配置
+    snapshot_dir, snapshot_map = create_pre_update_config_snapshot()
+    pre_modified_configs = get_modified_protected_configs()
+    frozen_core_cfg = _load_frozen_core_reply_cfg()
+    backed_up_yamls = {}
 
-    logger.info(stdout)
-    if stderr:
-        logger.warning(stderr)
+    if _has_active_merge():
+        logger.warning("检测到上次中断遗留的未完成合并状态 (MERGE_HEAD)，已先完成配置快照并执行 git merge --abort...")
+        run_git_command(["merge", "--abort"])
 
-    if is_git_up_to_date(stdout, stderr):
-        print_result_banner("UP_TO_DATE")
-        return "UP_TO_DATE", "当前已经是最新版本，无需更新。"
+    pull_succeeded = False
+    final_status = "FAILED"
+    final_msg = ""
 
-    if is_git_pull_success(code, stdout, stderr):
-        print_result_banner("SUCCESS")
-        return "SUCCESS", "更新成功，已拉取到最新代码。"
+    try:
+        logger.info(f"开始从源 [{source_idx}] {source_url} 拉取更新...")
+        code, stdout, stderr = run_git_command(["pull", source_url])
 
-    logger.warning("首轮 git pull 未直接成功，正在启动智能冲突处理机制...")
+        logger.info(stdout)
+        if stderr:
+            logger.warning(stderr)
 
-    if is_ai_configured():
-        logger.info("检测到 MaiReply 已配置可用 AI 大模型，优先交由 AI 自主分析与解决 Git 冲突...")
-        try:
-            ai_success, detail = ai_solve_git_update(source_url, stdout, stderr)
-            if ai_success:
-                print_result_banner("SUCCESS")
-                return "SUCCESS", "AI 成功协助解决更新冲突并拉取到最新版本。"
-            else:
-                logger.warning(f"AI 处理未完全成功 ({detail})，将自动回退到规则启发式处理...")
-        except Exception as e:
-            logger.error(f"AI 处理过程发生异常: {e}，回退到规则启发式处理...")
+        if is_git_up_to_date(stdout, stderr):
+            pull_succeeded = True
+            final_status = "UP_TO_DATE"
+            final_msg = "当前已经是最新版本，无需更新。"
+            print_result_banner("UP_TO_DATE")
+            return final_status, final_msg
 
-    heur_success, detail = heuristic_solve_git_update(source_url, stdout, stderr)
-    if heur_success:
-        print_result_banner("SUCCESS")
-        return "SUCCESS", "通过冲突文件自动清理与配置合并，已成功更新至最新代码。"
-    else:
-        print_result_banner("FAILED", detail)
-        return "FAILED", f"未能自动解决冲突更新失败: {detail}"
+        if is_git_pull_success(code, stdout, stderr):
+            pull_succeeded = True
+            final_status = "SUCCESS"
+            final_msg = "更新成功，已拉取到最新代码。"
+            print_result_banner("SUCCESS")
+            return final_status, final_msg
+
+        # 若首轮 pull 进入了半合并状态（写入了 <<< 冲突标记），记录冲突文件后立即 abort，保证后续备份全部取自干净快照
+        initial_conflicts_stdout = stdout
+        initial_conflicts_stderr = stderr
+        if _has_active_merge():
+            _, por_out, _ = run_git_command(["status", "--porcelain"])
+            initial_conflicts_stderr = (stderr or "") + "\n" + por_out
+            logger.warning("首轮 git pull 触发了三方合并冲突，已中止半合并状态，将使用更新前干净快照进行安全合并...")
+            run_git_command(["merge", "--abort"])
+
+        logger.warning("首轮 git pull 未直接成功，正在启动智能冲突处理机制...")
+
+        if is_ai_configured(frozen_core_cfg):
+            logger.info("检测到 CoreReply 已配置可用 AI 大模型，优先交由 AI 自主分析与解决 Git 冲突...")
+            try:
+                ai_success, detail = ai_solve_git_update(
+                    source_url,
+                    initial_conflicts_stdout,
+                    initial_conflicts_stderr,
+                    backed_up_yamls=backed_up_yamls,
+                    pre_snapshot_map=snapshot_map,
+                    frozen_core_cfg=frozen_core_cfg,
+                )
+                if ai_success:
+                    pull_succeeded = True
+                    final_status = "SUCCESS"
+                    final_msg = "AI 成功协助解决更新冲突并拉取到最新版本。"
+                    print_result_banner("SUCCESS")
+                    return final_status, final_msg
+                else:
+                    logger.warning(f"AI 处理未完全成功 ({detail})，将自动回退到规则启发式处理...")
+            except Exception as e:
+                logger.error(f"AI 处理过程发生异常: {e}，回退到规则启发式处理...")
+
+        heur_success, detail = heuristic_solve_git_update(
+            source_url,
+            initial_conflicts_stdout,
+            initial_conflicts_stderr,
+            backed_up_yamls=backed_up_yamls,
+            pre_snapshot_map=snapshot_map,
+        )
+        if heur_success:
+            pull_succeeded = True
+            final_status = "SUCCESS"
+            final_msg = "通过冲突文件自动清理与配置合并，已成功更新至最新代码。"
+            print_result_banner("SUCCESS")
+            return final_status, final_msg
+        else:
+            final_status = "FAILED"
+            final_msg = f"未能自动解决冲突更新失败: {detail}"
+            print_result_banner("FAILED", detail)
+            return final_status, final_msg
+    finally:
+        # 无论成功、失败、抛异常还是 Ctrl+C，都在 finally 中统一完成合并或无条件回滚
+        if not pull_succeeded and _has_active_merge():
+            run_git_command(["merge", "--abort"])
+        restore_or_merge_yamls(backed_up_yamls, pull_succeeded=pull_succeeded)
+        _audit_post_update_configs(pre_modified_configs, backed_up_yamls, snapshot_map, pull_succeeded=pull_succeeded)
+        logger.info(f"本次更新前完整配置快照已保留于: {snapshot_dir}")
 
 
 def restart_bot_process():
@@ -964,53 +1486,64 @@ def ai_req():
     logger.info("ai相关库安装成功完成")
     return
 def export_yaml(base_dir="run"):
-    if not os.path.exists("old_yamls"):
-        os.mkdir("old_yamls")
     """
-    导出yaml文件到old_yamls文件夹
+    导出 run 目录下所有 yaml/yml 以及 function_control.json 到 old_yamls 文件夹
     """
-
-    yaml_files = []
-    for root, _, files in os.walk(base_dir):
+    os.makedirs("old_yamls", exist_ok=True)
+    exported_files = []
+    for root, dirs, files in os.walk(base_dir):
+        dirs[:] = [d for d in dirs if d not in ("__pycache__", "node_modules", ".git")]
         for file in files:
-            if file.endswith(".yaml"):
+            if file.endswith((".yaml", ".yml")) or file == "function_control.json":
                 full_path = os.path.join(root, file)
                 relative_path = os.path.relpath(full_path, base_dir)
-                yaml_files.append(relative_path)
-    def copy_to_old_yamls(yaml_files, target_dir="old_yamls"):
-        for rel_path in yaml_files:
-            src_path = os.path.join(base_dir, rel_path)
-            dst_path = os.path.join(target_dir, rel_path)
+                exported_files.append(relative_path)
 
-            os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-            shutil.copy2(src_path, dst_path)
-            print(f"Copied: {src_path} -> {dst_path}")
+    for rel_path in exported_files:
+        src_path = os.path.join(base_dir, rel_path)
+        dst_path = os.path.join("old_yamls", rel_path)
+        os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+        shutil.copy2(src_path, dst_path)
+        print(f"Copied: {src_path} -> {dst_path}")
 
-    copy_to_old_yamls(yaml_files)
-    logger.info("导出yaml文件到old_yamls文件夹完成")
+    logger.info(f"导出配置文件到 old_yamls 文件夹完成（共 {len(exported_files)} 个）")
     logger.info("请将old_yamls文件夹复制到新的Eridanus目录下，放在run目录旁边。路径应当为：Eridanus/old_yamls")
     logger.info("在新目录下运行Eridanus/tool.py或更新脚本，选择导入旧配置即可。")
-    return yaml_files
+    return exported_files
+
+
 def import_yaml(base_dir="run"):
-    yaml_files = []
-    for root, _, files in os.walk(base_dir):
+    if not os.path.isdir("old_yamls"):
+        logger.error("未找到 old_yamls 目录，请先将导出的 old_yamls 放在项目根目录。")
+        return
+
+    old_files = []
+    for root, _, files in os.walk("old_yamls"):
         for file in files:
-            if file.endswith(".yaml"):
+            if file.endswith((".yaml", ".yml")) or file == "function_control.json":
                 full_path = os.path.join(root, file)
-                relative_path = os.path.relpath(full_path, base_dir)
-                yaml_files.append(relative_path)
+                relative_path = os.path.relpath(full_path, "old_yamls")
+                old_files.append(relative_path)
+
     failed_files = []
-    for files in yaml_files:
-        if os.path.exists(os.path.join(base_dir, files)):
-            logger.warning(f"开始处理冲突文件{files}...")
-            try:
-                conflict_file_dealter(os.path.join("old_yamls", files), os.path.join(base_dir, files))
-            except Exception as e:
-                logger.error(f"处理冲突文件{files}失败：{e}")
-                continue
-        else:
-            logger.warning(f"文件{files}在新配置中不存在，跳过")
+    for rel_path in old_files:
+        src_old = os.path.join("old_yamls", rel_path)
+        dst_new = os.path.join(base_dir, rel_path)
+        if not os.path.isfile(src_old):
             continue
+        if os.path.isfile(dst_new):
+            logger.info(f"正在合并配置文件: {rel_path}...")
+            try:
+                if rel_path.endswith(".json"):
+                    merge_json_config(src_old, dst_new)
+                else:
+                    conflict_file_dealter(src_old, dst_new)
+            except Exception as e:
+                logger.error(f"合并配置文件 {rel_path} 失败：{e}")
+                failed_files.append(rel_path)
+        else:
+            logger.warning(f"文件 {rel_path} 在新配置中不存在，跳过")
+
     if failed_files:
         logger.warning(f"以下文件处理失败：{failed_files}，建议手动处理")
 

@@ -6,12 +6,14 @@ Keep update-script imports out of this module: tool.py has interactive side effe
 from copy import deepcopy
 from pathlib import Path
 import os
+import re
 import tempfile
 
 from ruamel.yaml import YAML
 
 
 CORE_REPLY_MIGRATION_FLAG = "legacy_mai_reply_migrated"
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
 def _value_kind(value):
@@ -24,24 +26,62 @@ def _value_kind(value):
 
 
 def merge_config_values(template, previous):
-    """Merge only keys present in the new schema and with the same YAML type.
+    """Merge user values into the new schema while guarding against silent drops.
 
-    Mappings recurse to retain new defaults. Scalars and whole lists use the old
-    value, including empty lists; removed keys and changed types are discarded.
+    - Matching YAML types keep the user's previous value (mappings recurse).
+    - Empty dicts (`{}`) in template preserve dynamic user-keyed entries.
+    - `None` placeholders in template accept non-None user values.
+    - `int` <-> `float` (excluding `bool`) are treated as compatible numbers.
+    - Placeholder strings (`""`, `"default"`) accept unquoted numeric YAML values
+      (e.g. `redis_port: 6379`, numeric `api_user`), and numeric-string IDs
+      (`"1840094972"`) convert cleanly into `int` template fields.
+    - Removed keys and genuinely incompatible types (e.g. dict vs str, bool vs int)
+      continue to use the new template defaults.
     """
     for key, value in previous.items():
-        if key not in template or _value_kind(template[key]) is not _value_kind(value):
+        if key not in template:
             continue
-        if isinstance(template[key], dict):
-            merge_config_values(template[key], value)
-        else:
+        tpl_val = template[key]
+        tpl_kind = _value_kind(tpl_val)
+        prev_kind = _value_kind(value)
+
+        if tpl_val is None and value is not None:
             template[key] = deepcopy(value)
+            continue
+
+        if tpl_kind is prev_kind:
+            if isinstance(tpl_val, dict):
+                if len(tpl_val) == 0 and len(value) > 0:
+                    template[key] = deepcopy(value)
+                else:
+                    merge_config_values(tpl_val, value)
+            else:
+                template[key] = deepcopy(value)
+            continue
+
+        # Numeric equivalence: int <-> float (never conflate bool with numbers)
+        if tpl_kind in (int, float) and prev_kind in (int, float):
+            template[key] = deepcopy(value)
+            continue
+
+        # Template uses placeholder string ("", "default") while user wrote unquoted number
+        if tpl_kind is str and prev_kind in (int, float):
+            if str(tpl_val).strip().lower() in ("", "default"):
+                template[key] = deepcopy(value)
+            continue
+
+        # Template uses int (e.g. QQ/group/port) while user wrote quoted numeric string
+        if tpl_kind is int and prev_kind is str and _INT_STR_RE.match(str(value).strip()):
+            template[key] = int(str(value).strip())
+            continue
+
     return template
 
 
 def _load_mapping(path):
     yaml = YAML()
     yaml.preserve_quotes = True
+    yaml.allow_duplicate_keys = True
     with path.open(encoding="utf-8") as stream:
         data = yaml.load(stream)
     if not isinstance(data, dict):
