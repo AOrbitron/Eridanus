@@ -26,12 +26,8 @@ from run.ai_generated_art.service.config_helper import (
     is_prompt_optimize_enabled,
 )
 from run.ai_generated_art.service.prompt_optimizer import (
-    build_intent_text,
-    format_draw_context_block,
     get_llm_config,
     parse_llm_json_object,
-    resolve_draw_context,
-    select_relevant_outfits,
 )
 
 try:
@@ -106,10 +102,8 @@ def detect_gptimage2_style_mode(
 def build_gptimage2_wardrobe_context(
     is_about_bot: bool,
     outfit_override: Optional[Dict[str, Any]] = None,
-    intent_text: str = "",
-    max_candidates: int = 5,
 ) -> Dict[str, Any]:
-    """提取衣橱当前着装、按需精简匹配的可选服装候选（最多 max_candidates 套）或 QQ 空间当次选定穿搭。"""
+    """仅提取当前衣橱着装或 QQ 空间当次选定穿搭（不传入衣橱候选目录，换装由主回复模型负责）。"""
     ctx: Dict[str, Any] = {
         "outfit_name": "",
         "outfit_desc": "",
@@ -117,7 +111,6 @@ def build_gptimage2_wardrobe_context(
         "no_hat": False,
         "scene_tags": "",
         "native_hint_tags": "",
-        "catalog_summary": "",
         "has_override": False,
     }
     if not is_about_bot:
@@ -161,28 +154,12 @@ def build_gptimage2_wardrobe_context(
             ctx["outfit_tags"] = str(cur.get("clothing_tags") or "").strip()
             ctx["no_hat"] = bool(cur.get("no_hat", False))
 
-            outfits = wm.get_outfits() if hasattr(wm, "get_outfits") else {}
-            if not ctx["outfit_desc"] and ctx["outfit_name"] and isinstance(outfits, dict):
-                cur_entry = outfits.get(ctx["outfit_name"])
-                if isinstance(cur_entry, dict):
-                    ctx["outfit_desc"] = str(cur_entry.get("description") or "").strip()
-
-            matched = select_relevant_outfits(
-                outfits=outfits or {},
-                intent_text=intent_text,
-                current_outfit_name=ctx["outfit_name"],
-                max_candidates=max_candidates,
-            )
-            lines: List[str] = []
-            for key, obj in matched:
-                desc = str(obj.get("description") or "").strip()
-                tags = _clean_sd_weights(str(obj.get("clothing_tags") or "").strip())
-                cat = str(obj.get("category") or "").strip()
-                if desc and tags:
-                    lines.append(f"- {key} [{cat}]: {desc}（细节：{tags}）")
-                elif desc or tags:
-                    lines.append(f"- {key} [{cat}]: {desc or tags}")
-            ctx["catalog_summary"] = "\n".join(lines)
+            if not ctx["outfit_desc"] and ctx["outfit_name"] and hasattr(wm, "get_outfits"):
+                outfits = wm.get_outfits() or {}
+                if isinstance(outfits, dict):
+                    cur_entry = outfits.get(ctx["outfit_name"])
+                    if isinstance(cur_entry, dict):
+                        ctx["outfit_desc"] = str(cur_entry.get("description") or "").strip()
         except Exception as e:
             logger.debug(f"[GPTImage2 Optimizer] 读取当前衣橱穿搭异常: {e}")
 
@@ -307,14 +284,12 @@ async def optimize_prompt_for_gptimage2(
     outfit_override: Optional[Dict[str, Any]] = None,
     qzone_context: Optional[Dict[str, Any]] = None,
     aspect_ratio: Optional[str] = None,
-    draw_context: Optional[Dict[str, Any]] = None,
     backend: str = "gptimage2",
 ) -> Dict[str, Any]:
     """
     为自然语言图像生成后端（GPTImage2 / Nano Banana）构建结构化、专业级自然语言提示词。
     - 统一由顶层 `llm_config.enable` 控制是否调用 LLM 扩写优化（兼容旧配置回退）；
-    - 接收用户原始要求、Bot 伴随回复与近期对话上下文，确保优化有明确方向；
-    - 衣橱信息按需精简匹配（仅当前穿搭；提及服装/换装时最多附带 Top-5 候选）。
+    - 仅附带当前衣橱着装（不传入衣橱候选目录，换装由主回复模型负责）。
     返回 {"prompt": str, "aspect_ratio": Optional[str], "style_mode": str, "used_llm": bool}。
     """
     ai_cfg = get_ai_art_root_config(config)
@@ -331,15 +306,11 @@ async def optimize_prompt_for_gptimage2(
         engine_label = "GPTImage2（OpenAI 新一代强自然语言理解图像生成/编辑模型）"
 
     bot_display_name = getattr(getattr(config, "common_config", None), "basic_config", {}).get("bot", "Bot")
-    resolved_ctx = resolve_draw_context(explicit=draw_context)
-    intent_text = build_intent_text(resolved_ctx, user_prompt)
 
-    style_mode = detect_gptimage2_style_mode(f"{intent_text} {user_prompt}", qzone_context=qzone_context)
+    style_mode = detect_gptimage2_style_mode(user_prompt, qzone_context=qzone_context)
     w_ctx = build_gptimage2_wardrobe_context(
         is_about_bot=is_about_bot,
         outfit_override=outfit_override,
-        intent_text=intent_text,
-        max_candidates=5,
     )
 
     # 若未开启统一 llm_config.enable，直接走高质量结构化本地自然语言兜底
@@ -383,18 +354,10 @@ async def optimize_prompt_for_gptimage2(
                 "   请把这些服饰细节自然融合成一段具体、有材质感的中文着装描述（不要出现生硬英文 tag 拼接）。\n"
             )
         else:
-            if w_ctx.get("catalog_summary"):
-                ref_rule += (
-                    f"2. 【当前衣橱着装】：{outfit_text or '未指定'}\n"
-                    f"   【语义匹配到的衣橱候选套装】：\n{w_ctx['catalog_summary']}\n"
-                    "   - 若用户原始要求与 Bot 伴随回复均未指定新服装，沿用当前衣橱着装并转为自然中文材质/剪裁描述；\n"
-                    "   - 若上方候选或用户明确要求新服装，优先匹配对应服装或按要求设计，严禁与旧衣服混穿冲突。\n"
-                )
-            else:
-                ref_rule += (
-                    f"2. 【当前衣橱着装】：{outfit_text or '未指定'}\n"
-                    "   - 未要求换装时沿用当前衣橱着装并转为自然中文材质/剪裁描述；若用户或 Bot 明确指定全新服装，按新服装描写且不要与旧衣服混穿。\n"
-                )
+            ref_rule += (
+                f"2. 【当前衣橱着装】：{outfit_text or '未指定'}\n"
+                "   - 若绘图需求未指定其他服装，沿用当前衣橱着装并转为自然中文材质/剪裁描述；若已明确指定其他服装，直接按需求描写，不要与当前服装混穿。\n"
+            )
     else:
         ref_rule = "1. 本次为通用画面创作（非固定 Bot 角色），请忠实并极大丰富用户的画面构想。\n"
 
@@ -411,12 +374,11 @@ async def optimize_prompt_for_gptimage2(
         )
 
     system_prompt = f"""你是专精于 {engine_label} 的顶级摄影与画面提示词导演。
-你的任务是结合【用户原始要求】、【Bot 伴随回复】、【最近对话上下文】与初稿描述，扩写为结构清晰、细节极度饱满、可直接驱动自然语言生图模型出惊艳成片的中文自然语言提示词。
+你的任务是将简短的绘图需求扩写为结构清晰、细节极度饱满、可直接驱动自然语言生图模型出惊艳成片的中文自然语言提示词。
 
 【必须遵守的核心原则】：
 {ref_rule}
-3. 【优化方向与自然语言铁律（严禁 SD 八股词污染）】：
-   - 以【用户原始要求】和【Bot 伴随回复】作为最高优先级的优化方向，补全初稿中遗漏的情绪、动作、镜头机位、光照氛围与道具细节。
+3. 【自然语言铁律（严禁 SD 八股词污染）】：
    - **绝对禁止**输出 `masterpiece, best quality, absurdres, ultra detailed` 或 `(tag:1.2)` 这类 SD Danbooru 标签堆砌！全程使用流畅具体的自然语言。
    - 根据用户需求与语境灵活选择最出彩的视觉表现形式，**不要局限于某几种固定模式**：
      a) **实景背景 + 二次元/3D角色渲染融合（VRChat / 实景虚实融合风，强烈推荐用于外景与日常动态）**：
@@ -446,9 +408,8 @@ async def optimize_prompt_for_gptimage2(
   "suggested_aspect_ratio": "1:1 或 3:4 或 4:3 或 9:16 或 16:9（根据最合适的构图选择）"
 }}"""
 
-    ctx_block = format_draw_context_block(user_prompt, resolved_ctx, draft_label="主模型初稿描述")
     user_msg = (
-        f"{ctx_block}\n"
+        f"用户绘图需求：{user_prompt}\n"
         f"识别风格模式：{style_mode}\n"
         f"是否绘制 Bot 本人：{is_about_bot}\n"
         f"调用方指定宽高比：{aspect_ratio or '未指定（请自主推荐最佳构图比例）'}"
@@ -525,7 +486,6 @@ async def optimize_prompt_for_nano_banana(
     is_about_bot: bool = False,
     has_ref_image: bool = False,
     aspect_ratio: Optional[str] = None,
-    draw_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """为 Nano Banana (Gemini / OpenRouter) 构建自然语言提示词（共用统一 llm_config.enable 与自然语言链路）。"""
     return await optimize_prompt_for_gptimage2(
@@ -534,6 +494,5 @@ async def optimize_prompt_for_nano_banana(
         is_about_bot=is_about_bot,
         has_ref_image=has_ref_image,
         aspect_ratio=aspect_ratio,
-        draw_context=draw_context,
         backend="nano_banana",
     )

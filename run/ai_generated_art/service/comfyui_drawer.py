@@ -36,17 +36,13 @@ from run.ai_generated_art.service.config_helper import (
     is_prompt_optimize_enabled,
 )
 from run.ai_generated_art.service.prompt_optimizer import (
-    build_intent_text,
     build_wardrobe_context,
     clamp_resolution_to_bounds,
-    format_draw_context_block,
     get_llm_config,
     map_aspect_ratio_to_resolution,
     normalize_resolution_bounds,
     optimize_prompt_for_sd,
-    parse_aspect_ratio,
     parse_llm_json_object,
-    resolve_draw_context,
 )
 
 # 预设已知 Illustrious LoRA 映射列表（供 LLM 智能选取、提取与触发词自动注入）
@@ -256,18 +252,15 @@ async def optimize_prompt_with_llm(
     is_about_bot: bool = False,
     wardrobe_ctx: Optional[Dict[str, str]] = None,
     aspect_ratio: Optional[str] = None,
-    draw_context: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     调用统一 `llm_config` 配置的模型对 ComfyUI 生图提示词与节点参数进行智能优化：
-    - 结合用户原始要求、Bot 伴随回复、近期对话上下文与 Function Calling 初稿，输出纯英文 Danbooru tags；
-    - 衣橱信息按需精简注入（仅当前穿搭；仅在明确涉及换装/特定服装时附带 Top-5 候选，避免全量衣橱 Token 浪费）；
-    - 显式传入 aspect_ratio 时保比例锁定尺寸，未指定时由模型按语境合理选定。
+    - 将绘图请求转为纯英文 Danbooru tags，补全构图、光影与细节，输出合规节点参数；
+    - 仅附带角色外貌锚点与当前衣橱着装（不传入衣橱候选目录，换装由主回复模型负责）；
+    - 显式传入 aspect_ratio 时按比例锁定尺寸，未指定时由模型按构图合理选定。
     """
     comfy_cfg = config.ai_generated_art.config.get("comfyui", {})
     llm_cfg = get_llm_config(config)
-    resolved_ctx = resolve_draw_context(explicit=draw_context)
-    intent_text = build_intent_text(resolved_ctx, user_prompt)
 
     min_dim = int(comfy_cfg.get("resolution_min", 1100))
     max_dim = int(comfy_cfg.get("resolution_max", 1600))
@@ -282,7 +275,7 @@ async def optimize_prompt_with_llm(
         min_dim=min_dim,
         max_dim=max_dim,
     )
-    has_explicit_ar = bool(parse_aspect_ratio(aspect_ratio))
+    has_explicit_ar = bool(aspect_ratio and ":" in str(aspect_ratio))
     if has_explicit_ar:
         target_w, target_h = map_aspect_ratio_to_resolution(
             aspect_ratio, default_w=def_w, default_h=def_h, min_dim=min_dim, max_dim=max_dim
@@ -294,13 +287,7 @@ async def optimize_prompt_with_llm(
         try:
             wm = get_wardrobe_manager()
             if wm:
-                wardrobe_ctx = build_wardrobe_context(
-                    wm,
-                    is_about_bot=True,
-                    intent_text=intent_text,
-                    max_candidates=5,
-                    natural_language=False,
-                )
+                wardrobe_ctx = build_wardrobe_context(wm, is_about_bot=True)
         except Exception:
             wardrobe_ctx = None
 
@@ -319,18 +306,10 @@ async def optimize_prompt_with_llm(
     if is_about_bot and wardrobe_ctx:
         if wardrobe_ctx.get("char_anchor"):
             char_anchor_hint = f'\n   - 角色固定外貌锚点（必须原样保留在最前面）："{wardrobe_ctx.get("char_anchor")}"'
-        if wardrobe_ctx.get("wardrobe_catalog"):
-            wardrobe_rule = f"""
-   【智能选装与衣橱联动】：{char_anchor_hint}
+        wardrobe_rule = f"""
+   【当前衣橱着装】：{char_anchor_hint}
    - 当前衣橱着装（{wardrobe_ctx.get('current_outfit_name') or '默认'}）："{wardrobe_ctx.get('current_outfit_tags', '')}"
-   - 语义匹配到的衣橱候选套装：
-{wardrobe_ctx.get('wardrobe_catalog')}
-   - 规则：1) 未要求换装时完整保留当前着装；2) 若上方候选套装贴合用户要求，直接选用最匹配套装的 tags（严格区分 [daily] 日常装与 [sleepwear] 睡裙）；3) 指定了衣橱外全新服饰时忽略当前着装并输出精准英文服装 tags，切勿混拼冲突服饰。"""
-        else:
-            wardrobe_rule = f"""
-   【衣橱着装联动】：{char_anchor_hint}
-   - 当前衣橱着装（{wardrobe_ctx.get('current_outfit_name') or '默认'}）："{wardrobe_ctx.get('current_outfit_tags', '')}"
-   - 规则：未要求换装时完整保留当前着装；若用户或 Bot 明确指定了全新服饰，请忽略当前着装并输出精准英文服装 tags，切勿混拼冲突服饰。"""
+   - 规则：若请求未指定其他服装，完整保留当前着装；若请求已明确指定了其他服装，直接按请求中的服装输出精准英文服装 tags，切勿混拼当前着装。"""
 
     ratio_rule = (
         f"3. 画幅尺寸已按调用方指定比例 ({aspect_ratio}) 锁定为 width={target_w}, height={target_h}，请原样保持。"
@@ -343,10 +322,9 @@ async def optimize_prompt_with_llm(
         )
     )
 
-    system_instruction = f"""你是一个顶级的二次元动漫绘图与 ComfyUI 参数调控专家。你的任务是结合用户原始要求、Bot 伴随回复及初稿提示词，生成最完美的二次元插画节点参数。
+    system_instruction = f"""你是一个顶级的二次元动漫绘图与 ComfyUI 参数调控专家。你的任务是根据用户的中文或英文绘图要求，控制生成最完美的二次元插画节点参数。
 服务端当前搭载 **WAI-NSFW-Illustrious v17.0 (SDXL Illustrious)** 大模型。请遵循以下专业规则：
 1. positive_prompt 必须完全转化为纯正、流畅的 **Danbooru 风格英文逗号分隔 tags**（例如 masterpiece, best quality, extremely detailed, 1girl, ...），绝不可包含任何中文或自然语言长段落。
-   【优化方向】：若提供了【用户原始要求】、【Bot 伴随回复】和【最近对话上下文】，请以其为真实意图方向，补全初稿遗漏的表情、动作、镜头角度、场景氛围与光影标签，删除矛盾或冗余词条。
    【核心规范·角色与画风保护】：若输入或锚点中包含角色外貌锚点或画风设定，必须完整严密保留，绝不可丢弃或改写！{wardrobe_rule}
 2. negative_prompt 给出标准 SDXL/Illustrious 负面标签（需包含多指、多手、多腿、肢体畸形及低画质过滤，如 lowres, bad anatomy, bad hands, extra fingers, too many fingers, extra arms, extra legs, extra limbs, fused fingers, missing fingers, text, error, worst quality, low quality, jpeg artifacts, signature, watermark, blurry）。
 {ratio_rule}
@@ -371,11 +349,10 @@ async def optimize_prompt_with_llm(
   "lora_strength": 0.0
 }}"""
 
-    ctx_block = format_draw_context_block(user_prompt, resolved_ctx, draft_label="Function Calling 初稿提示词")
     user_content = (
-        f"{ctx_block}\n"
-        f"是否绘制 Bot 本人：{is_about_bot}\n"
-        f"指定画幅比例：{aspect_ratio or '未指定（请结合语境自主选择）'}"
+        f"用户绘图请求：{user_prompt}\n"
+        f"是否绘制 Bot 本人：{is_about_bot}"
+        + (f"\n指定画幅比例：{aspect_ratio}" if has_explicit_ar else "")
     )
     req_messages = [
         {"role": "system", "content": system_instruction},
@@ -1345,7 +1322,6 @@ async def comfyui_draw(
     groupid: Optional[int] = None,
     args: Optional[Dict[str, Any]] = None,
     is_about_bot: bool = False,
-    draw_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
     ComfyUI 生图核心入口：
@@ -1361,10 +1337,8 @@ async def comfyui_draw(
     base_url, apikey = parse_comfyui_connection(comfy_cfg)
     timeout = float(comfy_cfg.get("timeout", 300))
     llm_control = is_prompt_optimize_enabled(config, backend="comfyui")
-    resolved_ctx = resolve_draw_context(explicit=draw_context)
-    intent_text = build_intent_text(resolved_ctx, prompt)
 
-    # 尺寸与默认参数 (保比例映射)
+    # 尺寸与默认参数
     min_dim = int(comfy_cfg.get("resolution_min", 1100))
     max_dim = int(comfy_cfg.get("resolution_max", 1600))
     width, height = clamp_resolution_to_bounds(
@@ -1381,7 +1355,7 @@ async def comfyui_draw(
     if not ar and comfy_cfg.get("aspect_ratio"):
         ar = comfy_cfg.get("aspect_ratio")
 
-    has_explicit_ar = bool(parse_aspect_ratio(ar))
+    has_explicit_ar = bool(ar and ":" in str(ar))
     if ar:
         width, height = map_aspect_ratio_to_resolution(
             ar,
@@ -1442,20 +1416,10 @@ async def comfyui_draw(
             "jpeg artifacts, scan artifacts, film grain, chromatic aberration, signature, watermark, username, logo, dated, blurry, out of focus"
         )
 
-    # 2. 正向提示词装配与按需精简衣橱联动
+    # 2. 正向提示词装配与当前衣橱着装联动
     raw_draft_prompt = prompt
     positive_prompt = prompt
-    wm_ctx = (
-        build_wardrobe_context(
-            wm,
-            is_about_bot=is_about_bot,
-            intent_text=intent_text,
-            max_candidates=5,
-            natural_language=False,
-        )
-        if wm
-        else None
-    )
+    wm_ctx = build_wardrobe_context(wm, is_about_bot=is_about_bot) if wm else None
 
     char_anchor = ""
     art_anchor = None
@@ -1470,29 +1434,19 @@ async def comfyui_draw(
             outfit_tags = ""
             art_anchor = None
 
-        # 仅在未开启统一提示词优化时走本地快速拼接；开启优化时由 LLM 结合上下文与精简衣橱统一生成，避免重复拼接当前服装
+        # 未开启统一提示词优化时走本地快速拼接；开启优化时由 LLM 统一生成，避免重复拼接当前服装
         if not llm_control:
-            matched_catalog_tags = ""
-            if wm and hasattr(wm, "get_outfits"):
-                intent_cf = f"{intent_text} {positive_prompt}".casefold()
-                for o_key, o_obj in (wm.get_outfits() or {}).items():
-                    if o_key and o_key.casefold() in intent_cf and isinstance(o_obj, dict) and o_obj.get("clothing_tags"):
-                        matched_catalog_tags = o_obj["clothing_tags"]
-                        break
-            if matched_catalog_tags:
-                outfit_tags = matched_catalog_tags
-            else:
-                intent_low = f"{intent_text} {positive_prompt}".lower()
-                has_custom_clothing = any(
-                    kw in intent_low
-                    for kw in [
-                        "睡裙", "睡衣", "nightgown", "pajama", "sleepwear", "吊带裙", "泳装", "比基尼", "swimsuit",
-                        "bikini", "礼服", "dress", "旗袍", "汉服", "制服", "uniform", "cosplay", "lo裙", "lolita",
-                        "hoodie", "卫衣", "水手服", "汉元素", "洋装", "jacket", "skirt"
-                    ]
-                )
-                if has_custom_clothing:
-                    outfit_tags = ""
+            prompt_low = str(positive_prompt or "").lower()
+            has_custom_clothing = any(
+                kw in prompt_low
+                for kw in [
+                    "睡裙", "睡衣", "nightgown", "pajama", "sleepwear", "吊带裙", "泳装", "比基尼", "swimsuit",
+                    "bikini", "礼服", "dress", "旗袍", "汉服", "制服", "uniform", "cosplay", "lo裙", "lolita",
+                    "hoodie", "卫衣", "水手服", "汉元素", "洋装", "jacket", "skirt"
+                ]
+            )
+            if has_custom_clothing:
+                outfit_tags = ""
 
             components = []
             if char_anchor and char_anchor[:25].lower() not in positive_prompt.lower():
@@ -1556,7 +1510,6 @@ async def comfyui_draw(
                 is_about_bot=is_about_bot,
                 wardrobe_ctx=wm_ctx,
                 aspect_ratio=ar,
-                draw_context=resolved_ctx,
             )
             opt_pos = optimized.get("positive_prompt") or positive_prompt
             if is_about_bot and char_anchor and char_anchor[:25].lower() not in opt_pos.lower():
@@ -1611,7 +1564,6 @@ async def comfyui_draw(
                 config=config,
                 is_about_bot=is_about_bot,
                 aspect_ratio=ar,
-                draw_context=resolved_ctx,
             )
             trans_pos = (translated.get("positive_prompt") or "").strip()
             if trans_pos:
@@ -1868,7 +1820,6 @@ async def comfyui_img2img(
     args: Optional[Dict[str, Any]] = None,
     is_about_bot: bool = False,
     denoise: Optional[float] = None,
-    draw_context: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
     ComfyUI 以图生图 (img2img) 核心入口：
@@ -1908,7 +1859,6 @@ async def comfyui_img2img(
                 config,
                 is_about_bot=is_about_bot,
                 denoise=denoise,
-                draw_context=draw_context,
             )
             positive_prompt = opt_info.get("positive_prompt", prompt)
             negative_prompt = opt_info.get("negative_prompt", "")

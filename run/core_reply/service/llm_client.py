@@ -274,12 +274,7 @@ class LLMClient:
                         if not any(k in tc for k in ("thought_signature", "signature", "thoughtSignature")):
                             tc["thought_signature"] = DUMMY_THOUGHT_SIGNATURE
                 full_messages.append({"role": "assistant", "content": cleaned_round_text or None, "tool_calls": tool_calls_list})
-                tool_results, should_continue = await self._execute_openai_tool_calls(
-                    tool_calls_list, tools, bot, event,
-                    continue_on_none=not cleaned_round_text,
-                    context_messages=full_messages[:-1],
-                    assistant_text=cleaned_round_text,
-                )
+                tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls_list, tools, bot, event, continue_on_none=not cleaned_round_text)
 
                 if not should_continue:
                     return
@@ -351,12 +346,7 @@ class LLMClient:
                     model_parts.append({"text": cleaned_round_text})
                 model_parts.extend(func_call_parts_accum)
                 contents.append({"role": "model", "parts": model_parts})
-                response_parts, should_continue = await self._execute_gemini_function_calls(
-                    func_call_parts_accum, tools, bot, event,
-                    continue_on_none=not cleaned_round_text,
-                    context_messages=contents[:-1],
-                    assistant_text=cleaned_round_text,
-                )
+                response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts_accum, tools, bot, event, continue_on_none=not cleaned_round_text)
 
                 if not should_continue:
                     return
@@ -437,12 +427,7 @@ class LLMClient:
             assistant_msg = dict(message)
             assistant_msg["content"] = text_before_tool or None
             full_messages.append(assistant_msg)
-            tool_results, should_continue = await self._execute_openai_tool_calls(
-                tool_calls, tools, bot, event,
-                continue_on_none=not text_before_tool,
-                context_messages=full_messages[:-1],
-                assistant_text=text_before_tool,
-            )
+            tool_results, should_continue = await self._execute_openai_tool_calls(tool_calls, tools, bot, event, continue_on_none=not text_before_tool)
 
             if not should_continue:
                 return strip_thinking(accumulated_text) or None
@@ -490,12 +475,7 @@ class LLMClient:
 
             cleaned_text_parts = [{"text": text_before_tool}] if text_before_tool else []
             contents.append({"role": "model", "parts": cleaned_text_parts + func_call_parts})
-            response_parts, should_continue = await self._execute_gemini_function_calls(
-                func_call_parts, tools, bot, event,
-                continue_on_none=not text_before_tool,
-                context_messages=contents[:-1],
-                assistant_text=text_before_tool,
-            )
+            response_parts, should_continue = await self._execute_gemini_function_calls(func_call_parts, tools, bot, event, continue_on_none=not text_before_tool)
 
             if not should_continue:
                 return strip_thinking(accumulated_text) or None
@@ -710,147 +690,100 @@ class LLMClient:
                     declarations.append({"name": name, "description": getattr(val, "__doc__", f"调用 {name}") or "", "parameters": {"type": "object", "properties": {}}})
         return [{"functionDeclarations": declarations}] if declarations else[]
 
-    @staticmethod
-    def _enter_draw_context(context_messages=None, assistant_text: str = "", event=None):
-        """将当前轮次的用户原始要求、Bot 伴随回复与近期对话注入异步上下文，供绘图工具优化器读取。"""
-        try:
-            from run.ai_generated_art.service.prompt_optimizer import (
-                build_draw_context_from_messages,
-                reset_draw_context,
-                set_draw_context,
-            )
-            ctx = build_draw_context_from_messages(
-                messages=context_messages,
-                assistant_text=assistant_text or "",
-                event=event,
-            )
-            token = set_draw_context(ctx)
-            return token, reset_draw_context
-        except Exception:
-            return None, None
-
-    async def _execute_openai_tool_calls(
-        self,
-        tool_calls: List[Dict],
-        tools,
-        bot=None,
-        event=None,
-        continue_on_none: bool = False,
-        context_messages=None,
-        assistant_text: str = "",
-    ) -> Tuple[List[Dict], bool]:
+    async def _execute_openai_tool_calls(self, tool_calls: List[Dict], tools, bot=None, event=None, continue_on_none: bool = False) -> Tuple[List[Dict], bool]:
         """执行工具，动态注入上下文。若发生异常，自动终止下一轮调用防止死循环。"""
         func_map = {name: val["func"] if isinstance(val, dict) and "func" in val else val for name, val in tools.items()} if isinstance(tools, dict) else {}
         results =[]
         should_continue = True
-        ctx_token, reset_ctx_fn = self._enter_draw_context(context_messages, assistant_text, event)
 
-        try:
-            for tc in tool_calls:
-                call_id, func_name = tc.get("id", ""), tc.get("function", {}).get("name", "")
-                try: args = json.loads(tc.get("function", {}).get("arguments", "{}") or "{}")
-                except: args = {}
+        for tc in tool_calls:
+            call_id, func_name = tc.get("id", ""), tc.get("function", {}).get("name", "")
+            try: args = json.loads(tc.get("function", {}).get("arguments", "{}") or "{}")
+            except: args = {}
 
-                func = func_map.get(func_name)
-                if not func:
-                    content = json.dumps({"error": f"未找到工具 {func_name}"}, ensure_ascii=False)
-                else:
-                    try:
-                        # 【核心修复】动态注入框架所需的对象
-                        sig = inspect.signature(func)
-                        if 'bot' in sig.parameters and bot is not None:
-                            args['bot'] = bot
-                        if 'event' in sig.parameters and event is not None:
-                            args['event'] = event
-                        if 'config' in sig.parameters:
-                            # 【更新】通过单例获取全局 config
-                            args['config'] = YAMLManager.get_instance()
-                        logger.info(f"[MaiReply] 正在执行工具 {func_name}，参数: {args.keys()}")
-                        ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
+            func = func_map.get(func_name)
+            if not func:
+                content = json.dumps({"error": f"未找到工具 {func_name}"}, ensure_ascii=False)
+            else:
+                try:
+                    # 【核心修复】动态注入框架所需的对象
+                    sig = inspect.signature(func)
+                    if 'bot' in sig.parameters and bot is not None:
+                        args['bot'] = bot
+                    if 'event' in sig.parameters and event is not None:
+                        args['event'] = event
+                    if 'config' in sig.parameters:
+                        # 【更新】通过单例获取全局 config
+                        args['config'] = YAMLManager.get_instance()
+                    logger.info(f"[MaiReply] 正在执行工具 {func_name}，参数: {args.keys()}")
+                    ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
 
-                        if ret is None:
-                            # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
-                            if continue_on_none:
-                                ret = {"success": True}
-                            else:
-                                should_continue = False
+                    if ret is None:
+                        # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
+                        if continue_on_none:
+                            ret = {"success": True}
+                        else:
+                            should_continue = False
 
-                        content = json.dumps(ret, ensure_ascii=False) if not isinstance(ret, str) else ret
-                    except Exception as e:
-                        traceback.print_exc()
-                        logger.error(
-                            f"[MaiReply] 执行工具 {func_name} 时发生系统异常: {e!r}",
-                            exc_info=True,
-                        )
-                        content = json.dumps({"error": str(e)}, ensure_ascii=False)
-                        # 【防刷屏死循环机制】遇到崩溃级别的异常，直接强制中断
-                        should_continue = False
+                    content = json.dumps(ret, ensure_ascii=False) if not isinstance(ret, str) else ret
+                except Exception as e:
+                    traceback.print_exc()
+                    logger.error(
+                        f"[MaiReply] 执行工具 {func_name} 时发生系统异常: {e!r}",
+                        exc_info=True,
+                    )
+                    content = json.dumps({"error": str(e)}, ensure_ascii=False)
+                    # 【防刷屏死循环机制】遇到崩溃级别的异常，直接强制中断
+                    should_continue = False
 
-                results.append({"role": "tool", "tool_call_id": call_id, "content": content})
-        finally:
-            if ctx_token is not None and reset_ctx_fn is not None:
-                reset_ctx_fn(ctx_token)
+            results.append({"role": "tool", "tool_call_id": call_id, "content": content})
 
         return results, should_continue
 
-    async def _execute_gemini_function_calls(
-        self,
-        func_call_parts: List[Dict],
-        tools,
-        bot=None,
-        event=None,
-        continue_on_none: bool = False,
-        context_messages=None,
-        assistant_text: str = "",
-    ) -> Tuple[List[Dict], bool]:
+    async def _execute_gemini_function_calls(self, func_call_parts: List[Dict], tools, bot=None, event=None, continue_on_none: bool = False) -> Tuple[List[Dict], bool]:
         func_map = {name: val["func"] if isinstance(val, dict) and "func" in val else val for name, val in tools.items()} if isinstance(tools, dict) else {}
         response_parts =[]
         should_continue = True
-        ctx_token, reset_ctx_fn = self._enter_draw_context(context_messages, assistant_text, event)
 
-        try:
-            for part in func_call_parts:
-                fc = part["functionCall"]
-                func_name, args = fc.get("name", ""), fc.get("args", {})
+        for part in func_call_parts:
+            fc = part["functionCall"]
+            func_name, args = fc.get("name", ""), fc.get("args", {})
 
-                func = func_map.get(func_name)
-                if not func:
-                    result = {"error": f"未找到工具 {func_name}"}
-                else:
-                    try:
-                        # 【核心修复】动态注入框架所需的对象
-                        sig = inspect.signature(func)
-                        if 'bot' in sig.parameters and bot is not None:
-                            args['bot'] = bot
-                        if 'event' in sig.parameters and event is not None:
-                            args['event'] = event
-                        if 'config' in sig.parameters:
-                            # 【更新】通过单例获取全局 config
-                            args['config'] = YAMLManager.get_instance()
+            func = func_map.get(func_name)
+            if not func:
+                result = {"error": f"未找到工具 {func_name}"}
+            else:
+                try:
+                    # 【核心修复】动态注入框架所需的对象
+                    sig = inspect.signature(func)
+                    if 'bot' in sig.parameters and bot is not None:
+                        args['bot'] = bot
+                    if 'event' in sig.parameters and event is not None:
+                        args['event'] = event
+                    if 'config' in sig.parameters:
+                        # 【更新】通过单例获取全局 config
+                        args['config'] = YAMLManager.get_instance()
 
-                        ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
+                    ret = await func(**args) if asyncio.iscoroutinefunction(func) else await asyncio.to_thread(func, **args)
 
-                        if ret is None:
-                            # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
-                            if continue_on_none:
-                                ret = {"success": True}
-                            else:
-                                should_continue = False
+                    if ret is None:
+                        # 仅在本轮没有文本时，为成功执行的无返回值工具补结果并续聊。
+                        if continue_on_none:
+                            ret = {"success": True}
+                        else:
+                            should_continue = False
 
-                        result = ret if isinstance(ret, dict) else {"result": str(ret)}
-                    except Exception as e:
-                        logger.error(
-                            f"[MaiReply] 执行工具 {func_name} 时发生系统异常: {e!r}",
-                            exc_info=True,
-                        )
-                        result = {"error": str(e)}
-                        # 【防刷屏死循环机制】遇到崩溃级别的异常，直接强制中断
-                        should_continue = False
+                    result = ret if isinstance(ret, dict) else {"result": str(ret)}
+                except Exception as e:
+                    logger.error(
+                        f"[MaiReply] 执行工具 {func_name} 时发生系统异常: {e!r}",
+                        exc_info=True,
+                    )
+                    result = {"error": str(e)}
+                    # 【防刷屏死循环机制】遇到崩溃级别的异常，直接强制中断
+                    should_continue = False
 
-                response_parts.append({"functionResponse": {"name": func_name, "response": result}})
-        finally:
-            if ctx_token is not None and reset_ctx_fn is not None:
-                reset_ctx_fn(ctx_token)
+            response_parts.append({"functionResponse": {"name": func_name, "response": result}})
 
         return response_parts, should_continue
 

@@ -269,7 +269,6 @@ async def call_text2img1(bot, event, config, tag):
                         config=config,
                         is_about_bot=False,
                         aspect_ratio=ar_hint,
-                        draw_context={"user_request": clean_for_opt, "bot_reply": "", "recent_dialogue": ""},
                     )
                     effective_tag = optimized.get("positive_prompt") or effective_tag
                     args.setdefault("w", optimized.get("width"))

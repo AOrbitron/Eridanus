@@ -397,7 +397,6 @@ async def gptimage2_draw(
     args: Optional[Dict[str, Any]] = None,
     outfit_override: Optional[Dict[str, Any]] = None,
     qzone_context: Optional[Dict[str, Any]] = None,
-    draw_context: Optional[Dict[str, Any]] = None,
 ) -> str:
     """
     与 comfyui_draw / SdDraw0 同级的统一 GPTImage2 文生图/Bot自拍入口：
@@ -428,7 +427,6 @@ async def gptimage2_draw(
         outfit_override=outfit_override,
         qzone_context=qzone_context,
         aspect_ratio=ar,
-        draw_context=draw_context,
     )
     full_prompt = opt["prompt"]
     effective_ar = ar or opt.get("aspect_ratio")
