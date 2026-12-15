@@ -21,6 +21,14 @@ from framework_common.database_util.User import get_user, User
 from framework_common.utils.random_str import random_str
 from run.ai_generated_art.service.aiDraw import n4, n3, SdDraw0, getloras, getcheckpoints, ckpt2, n4re0, n3re0, \
     SdmaskDraw, getsampler, getscheduler, interrupt, skipsd, SdOutpaint, get_img_info, aiArtModerate
+from run.ai_generated_art.service.config_helper import (
+    get_ai_draw_config,
+    get_sd_audit_api,
+    get_sd_default_ckpt,
+    get_sd_queue_limit,
+    get_sd_urls,
+    is_prompt_optimize_enabled,
+)
 from run.ai_generated_art.service.wildcard import get_available_wildcards, replace_wildcards
 from framework_common.utils.utils import download_img, url_to_base64, parse_arguments, get_img, delay_recall
 
@@ -42,8 +50,8 @@ from framework_common.framework_util.yamlLoader import YAMLManager
 
 config = YAMLManager.get_instance()
 
-aiDrawController = config.ai_generated_art.config.get("ai绘画")
-ckpt = aiDrawController.get("sd默认启动模型") if aiDrawController else None
+aiDrawController = get_ai_draw_config(config)
+ckpt = get_sd_default_ckpt(config)
 
 
 async def call_comfyui(bot, event, config, prompt):
@@ -215,8 +223,7 @@ async def call_text2img1(bot, event, config, tag):
             msg = await bot.send(event, f"GPTImage2 接管生图失败：{e}", True)
             await delay_recall(bot, msg)
             return
-    if config.ai_generated_art.config["ai绘画"]["sd画图"] and config.ai_generated_art.config["ai绘画"][
-        "sdUrl"] != "" and config.ai_generated_art.config["ai绘画"]["sdUrl"] != '':
+    if get_ai_draw_config(config).get("sd画图", False) and get_sd_urls(config):
         global turn
         global sd_user_args
         tag, log = await replace_wildcards(tag)
@@ -225,7 +232,7 @@ async def call_text2img1(bot, event, config, tag):
         path = f"data/pictures/cache/{random_str()}.png"
         bot.logger.info(f"调用sd api: path:{path}|prompt:{tag} 当前队列人数：{turn}")
         if turn != 0:
-            if turn > config.ai_generated_art.config["ai绘画"]["sd队列长度限制"] and event.user_id != \
+            if turn > get_sd_queue_limit(config) and event.user_id != \
                     config.common_config.basic_config["master"]["id"]:
                 msg = await bot.send(event, "服务端任务队列已满，稍后再试")
                 await delay_recall(bot, msg)
@@ -237,20 +244,51 @@ async def call_text2img1(bot, event, config, tag):
             await delay_recall(bot, msg)
         turn += 1
         try:
-            args = sd_user_args.get(event.sender.user_id, {})
+            args = dict(sd_user_args.get(event.sender.user_id, {}))
             if hasattr(event, "group_id"):
                 id_ = event.group_id
             else:
                 id_ = event.user_id
+            effective_tag = tag
+            if is_prompt_optimize_enabled(config, backend="sd"):
+                try:
+                    from run.ai_generated_art.service.prompt_optimizer import optimize_prompt_for_sd
+                    ar_hint = None
+                    clean_for_opt = effective_tag
+                    if "方" in clean_for_opt:
+                        ar_hint = "1:1"
+                        clean_for_opt = clean_for_opt.replace("方", "").strip()
+                    elif "横" in clean_for_opt:
+                        ar_hint = "16:9"
+                        clean_for_opt = clean_for_opt.replace("横", "").strip()
+                    elif "竖" in clean_for_opt:
+                        ar_hint = "3:4"
+                        clean_for_opt = clean_for_opt.replace("竖", "").strip()
+                    optimized = await optimize_prompt_for_sd(
+                        user_prompt=clean_for_opt,
+                        config=config,
+                        is_about_bot=False,
+                        aspect_ratio=ar_hint,
+                        draw_context={"user_request": clean_for_opt, "bot_reply": "", "recent_dialogue": ""},
+                    )
+                    effective_tag = optimized.get("positive_prompt") or effective_tag
+                    args.setdefault("w", optimized.get("width"))
+                    args.setdefault("h", optimized.get("height"))
+                    args.setdefault("steps", optimized.get("steps"))
+                    args.setdefault("cfg", optimized.get("cfg"))
+                    if optimized.get("negative_prompt"):
+                        args.setdefault("n", optimized.get("negative_prompt"))
+                except Exception as opt_err:
+                    bot.logger.warning(f"[SD] 指令提示词优化失败，回退原始提示词: {opt_err}")
             try:
-                p = await SdDraw0(tag, path, config, id_, args)
+                p = await SdDraw0(effective_tag, path, config, id_, args)
             except httpx.TimeoutException as e:
                 bot.logger.error(f"sd api调用超时: {e}")
                 raise
             except Exception as e:
                 bot.logger.error(e)
                 bot.logger.error("sd自动重试")
-                p = await SdDraw0(tag, path, config, id_, args)
+                p = await SdDraw0(effective_tag, path, config, id_, args)
             if not p:
                 bot.logger.info("色图已屏蔽")
                 msg = await bot.send(event, "杂鱼，色图不给你喵~", True)
@@ -555,10 +593,10 @@ def main(bot, config):
                     try:
                         base64_image, bytes_image = await download_img1(image_url)
                         if requires_nsfw_audit(config.ai_generated_art.config['ai绘画'], event.group_id):
-                            if config.ai_generated_art.config['ai绘画']['sd审核和反推api']:
+                            audit_api = get_sd_audit_api(config)
+                            if audit_api:
                                 try:
-                                    audit_result = await pic_audit_standalone(base64_image, return_none=True, url=
-                                    config.ai_generated_art.config["ai绘画"]["sd审核和反推api"])
+                                    audit_result = await pic_audit_standalone(base64_image, return_none=True, url=audit_api)
                                     if audit_result:
                                         bot.logger.info(
                                             f"Image at URL {image_url} was flagged by audit: {audit_result}")
@@ -614,8 +652,7 @@ def main(bot, config):
 
         if str(event.pure_text) == "tag":
             if not await get_img(event,bot):
-                if config.ai_generated_art.config['ai绘画']['sd审核和反推api'] == "" or \
-                        config.ai_generated_art.config['ai绘画']['sd审核和反推api'] is None:
+                if not get_sd_audit_api(config):
                     msg = await bot.send(event, "未配置审核和反推api")
                     await delay_recall(bot, msg)
                     return
@@ -628,8 +665,8 @@ def main(bot, config):
         if str(event.pure_text) == "tag" or event.sender.user_id in tag_user:
             #print(event.processed_message)
             if await get_img(event,bot):
-                if config.ai_generated_art.config['ai绘画']['sd审核和反推api'] == "" or \
-                        config.ai_generated_art.config['ai绘画']['sd审核和反推api'] is None:
+                audit_api = get_sd_audit_api(config)
+                if not audit_api:
                     msg = await bot.send(event, "未配置审核和反推api")
                     await delay_recall(bot, msg)
                     return
@@ -650,8 +687,7 @@ def main(bot, config):
                     msg = await bot.send(event, "tag反推中", True)
                     await delay_recall(bot, msg)
                     message, tags, tags_str = await pic_audit_standalone(b64_in, is_return_tags=True,
-                                                                         url=config.ai_generated_art.config["ai绘画"][
-                                                                             "sd审核和反推api"])
+                                                                         url=audit_api)
                     tags_str = tags_str.replace("_", " ")
                     await bot.send(event, Text(tags_str), True)
                 except Exception as e:
@@ -739,7 +775,7 @@ def main(bot, config):
                 bot.logger.info(f"发起SDai重绘请求，path:{path}|prompt:{prompts}")
                 prompts_str = ' '.join(UserGet[event.sender.user_id]) + ' '
                 UserGet.pop(event.sender.user_id)
-                if turn > config.ai_generated_art.config["ai绘画"]["sd队列长度限制"] and event.user_id != \
+                if turn > get_sd_queue_limit(config) and event.user_id != \
                         config.common_config.basic_config["master"]["id"]:
                     msg = await bot.send(event, "服务端任务队列已满，稍后再试")
                     await delay_recall(bot, msg)
@@ -1108,7 +1144,7 @@ def main(bot, config):
                 UserGetm.pop(event.sender.user_id)
                 mask.pop(event.sender.user_id)
 
-                if turn > config.ai_generated_art.config["ai绘画"]["sd队列长度限制"] and event.user_id != \
+                if turn > get_sd_queue_limit(config) and event.user_id != \
                         config.common_config.basic_config["master"]["id"]:
                     msg = await bot.send(event, "服务端任务队列已满，稍后再试")
                     await delay_recall(bot, msg, 20)
@@ -1191,8 +1227,7 @@ def main(bot, config):
 
         if str(event.pure_text) == "imginfo":
             if not await get_img(event,bot):
-                if config.ai_generated_art.config["ai绘画"]["sdUrl"][0] == "" or \
-                        config.ai_generated_art.config["ai绘画"]["sdUrl"][0] is None:
+                if not get_sd_urls(config):
                     msg = await bot.send(event, "sd api未配置，无法读图")
                     await delay_recall(bot, msg)
                     return
@@ -1203,8 +1238,8 @@ def main(bot, config):
 
         if str(event.pure_text) == "imginfo" or event.sender.user_id in info_user:
             if await get_img(event,bot):
-                if config.ai_generated_art.config["ai绘画"]["sdUrl"][0] == "" or \
-                        config.ai_generated_art.config["ai绘画"]["sdUrl"][0] is None:
+                sd_urls = get_sd_urls(config)
+                if not sd_urls:
                     msg = await bot.send(event, "sd api未配置，无法读图")
                     await delay_recall(bot, msg)
                     return
@@ -1222,7 +1257,7 @@ def main(bot, config):
                     msg = await bot.send(event, "正在读图", True)
                     await delay_recall(bot, msg, 20)
                     b64_in = await url_to_base64(img_url)
-                    tags_str = await get_img_info(b64_in, config.ai_generated_art.config["ai绘画"]["sdUrl"][0])
+                    tags_str = await get_img_info(b64_in, sd_urls[0])
                     sendMes = [Node(content=[Text(str(event.sender.nickname) + "的图片信息：")]),
                                Node(content=[Text(tags_str)])]
                     await bot.send(event, sendMes)

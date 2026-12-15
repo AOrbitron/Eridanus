@@ -3,16 +3,24 @@ import os
 import random
 import traceback
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Tuple
 
 import httpx
 
+from run.ai_generated_art.service.config_helper import (
+    get_nano_banana_config,
+    get_nano_banana_keys,
+)
 from run.ai_generated_art.service.nano_banana.apikey_iterator import RoundRobinSelector
 
 api_key_selector = None
+_api_keys_snapshot: Tuple[str, ...] = ()
+
+
 async def call_openrouter_api(contents, config) -> Dict[str, Any]:
-    model_selected=config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["model"]
-    base_url= config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["quest_url"]
+    nb_cfg = get_nano_banana_config(config)
+    model_selected = nb_cfg.get("model") or "gemini-3-pro-image-preview"
+    base_url = str(nb_cfg.get("quest_url") or "").strip()
     url = f"{base_url}"
     proxy = config.common_config.basic_config["proxy"]["http_proxy"] if config.common_config.basic_config["proxy"][
         "http_proxy"] else None
@@ -35,19 +43,22 @@ async def call_openrouter_api(contents, config) -> Dict[str, Any]:
          "content": "You are a capable drawing assistant. For every conversation with the user, you must output an image. It is crucial to ensure that you generate an image and not return only text."},
         {"role": "user", "content": user_content}
     ]
-    payload = {"model": model_selected, "messages": messages,"temperature": config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["temperature"]}
+    payload = {"model": model_selected, "messages": messages, "temperature": nb_cfg.get("temperature", 1)}
 
     try:
-        # 修正了您之前指出的笔误
-        global api_key_selector
-        api_keys = config.ai_generated_art.config["ai绘画"]["nano_banana_key"]
+        global api_key_selector, _api_keys_snapshot
+        api_keys = get_nano_banana_keys(config)
+        if not api_keys:
+            raise KeyError("nano_banana_key")
 
-        if api_key_selector is None:
+        keys_tuple = tuple(api_keys)
+        if api_key_selector is None or _api_keys_snapshot != keys_tuple:
             api_key_selector = RoundRobinSelector(api_keys)
+            _api_keys_snapshot = keys_tuple
 
         api_key = api_key_selector.get_next()
-    except KeyError:
-        error_msg = "未在配置文件中找到 nano_banana_key。请在 config.ai_generated_art.config['ai绘画']['nano_banana_key'] 中配置您的OpenRouter Key。"
+    except (KeyError, ValueError):
+        error_msg = "未在配置文件中找到 nano_banana_key。请在 nano_banana_config.nano_banana_key 中配置您的 API Key。"
         print(error_msg)
         return {"success": False, "error": "配置错误", "details": error_msg}
 

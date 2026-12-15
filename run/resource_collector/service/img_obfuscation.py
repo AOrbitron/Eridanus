@@ -216,9 +216,9 @@ def download_cover_bw(
     下载封面并执行反 NSFW 混淆处理，返回本地图片路径。
     失败时返回 None，便于调用方优雅降级。
     """
-    from jmcomic import JmOption
     try:
-        client = JmOption.default().new_jm_client()
+        from run.resource_collector.service.jmComic.jmComic import _new_jm_client
+        client = _new_jm_client()
         raw_path = f'data/pictures/cache/cover_raw_{comic_id}_{random_str()}.jpg'
 
         # 确保缓存目录存在

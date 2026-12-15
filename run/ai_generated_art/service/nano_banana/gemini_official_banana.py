@@ -3,23 +3,39 @@ import os
 import random
 import traceback
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Tuple
 
 import httpx
 from framework_common.framework_util.reply_config import active_llm_config
 
+from run.ai_generated_art.service.config_helper import (
+    get_nano_banana_config,
+    get_nano_banana_keys,
+)
 from run.ai_generated_art.service.nano_banana.apikey_iterator import RoundRobinSelector
 
 api_key_selector = None
-async def call_gemini_api(contents, config) -> Dict[str, Any]:
-    model_selected=config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["model"]
-    if config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["base_url"]:
-        url = f"{config.ai_generated_art.config['ai绘画']['nano_banana_config']['base_url']}/v1beta/models/{model_selected}:generateContent"
+_api_keys_snapshot: Tuple[str, ...] = ()
+
+_GEMINI_SUPPORTED_RATIOS = frozenset({"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"})
+
+
+async def call_gemini_api(contents, config, aspect_ratio: Optional[str] = None) -> Dict[str, Any]:
+    nb_cfg = get_nano_banana_config(config)
+    model_selected = nb_cfg.get("model") or "gemini-3-pro-image-preview"
+    nb_base_url = str(nb_cfg.get("base_url") or "").strip().rstrip("/")
+    if nb_base_url:
+        url = f"{nb_base_url}/v1beta/models/{model_selected}:generateContent"
     else:
-        url = f"{active_llm_config(config)['gemini']['base_url']}/v1beta/models/{model_selected}:generateContent"
+        url = f"{active_llm_config(config)['gemini']['base_url'].rstrip('/')}/v1beta/models/{model_selected}:generateContent"
     proxy = config.common_config.basic_config["proxy"]["http_proxy"] if config.common_config.basic_config["proxy"][
         "http_proxy"] else None
     proxies = {"http://": proxy, "https://": proxy} if proxy else None
+
+    image_config: Dict[str, Any] = {"imageSize": "2K"}
+    ar_clean = str(aspect_ratio or "").strip()
+    if ar_clean in _GEMINI_SUPPORTED_RATIOS:
+        image_config["aspectRatio"] = ar_clean
 
     payload = {
         "system_instruction": {
@@ -37,13 +53,19 @@ async def call_gemini_api(contents, config) -> Dict[str, Any]:
         ],
         "tools": [{"google_search": {}}],
         "generationConfig":
-            {"temperature": config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["temperature"],"responseModalities": ["IMAGE"], "imageConfig": {"imageSize": "2K"}}
+            {"temperature": nb_cfg.get("temperature", 1), "responseModalities": ["IMAGE"], "imageConfig": image_config}
     }
-    global api_key_selector
-    api_keys = config.ai_generated_art.config["ai绘画"]["nano_banana_key"]
+    global api_key_selector, _api_keys_snapshot
+    api_keys = get_nano_banana_keys(config)
+    if not api_keys:
+        error_msg = "未在配置文件中找到 nano_banana_key。请在 nano_banana_config.nano_banana_key 中配置您的 API Key。"
+        print(error_msg)
+        return {"success": False, "error": "配置错误", "details": error_msg}
 
-    if api_key_selector is None:
+    keys_tuple = tuple(api_keys)
+    if api_key_selector is None or _api_keys_snapshot != keys_tuple:
         api_key_selector = RoundRobinSelector(api_keys)
+        _api_keys_snapshot = keys_tuple
 
     api_key = api_key_selector.get_next()
     headers = {

@@ -220,6 +220,10 @@ def conflict_file_dealter(file_old, file_new):
         return
     if not isinstance(old_data, dict) or not isinstance(new_data, dict):
         raise ValueError("Config merge requires YAML mappings in both files")
+    norm_target = str(file_new).replace("\\", "/").lower()
+    if norm_target.endswith("ai_generated_art/config.yaml"):
+        from framework_common.framework_util.config_migrations import remap_legacy_ai_art_previous
+        old_data = remap_legacy_ai_art_previous(old_data)
     merge_dicts(old_data, new_data)
     from pathlib import Path
     from framework_common.framework_util.config_migrations import _atomic_save

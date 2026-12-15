@@ -73,10 +73,11 @@ async def call_simple_draw(bot, event, config, prompt): # 主调用逻辑和@bot
         image_data = image_file.read()
     if requires_nsfw_audit(config.ai_generated_art.config['ai绘画'], event.group_id): # 审核逻辑开始
         try:
+            from run.ai_generated_art.service.config_helper import get_sd_audit_api
             check = await pic_audit_standalone(
                 base64.b64encode(image_data).decode('utf-8'),
                 return_none=True,
-                url=config.ai_generated_art.config['ai绘画']['sd审核和反推api']
+                url=get_sd_audit_api(config)
             )
         except:
             msg = await bot.send(event, "未配置审核api或api故障，为保证安全已禁止发送", True)

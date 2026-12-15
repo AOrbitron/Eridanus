@@ -1,16 +1,12 @@
 import base64
 import httpx
 from framework_common.framework_util.yamlLoader import YAMLManager
+from run.ai_generated_art.service.config_helper import get_sd_apikey, get_sd_tag_model
 
 same_manager = YAMLManager.get_instance()
-apikey = str(same_manager.ai_generated_art.config["ai绘画"].get("apikey") or "").strip().strip('"\'“”‘’`')
-if apikey.lower().startswith("bearer "):
-    apikey = apikey[7:].strip().strip('"\'“”‘’`')
+apikey = get_sd_apikey(same_manager)
 eridanus_headers = {"Authorization": f"Bearer {apikey}"} if apikey and apikey.isascii() else {}
-
-same_manager = YAMLManager.get_instance()
-aiDrawController = same_manager.ai_generated_art.config.get("ai绘画")
-tag_model = aiDrawController.get("反推和审核使用模型") if aiDrawController else "wd14-vit-v2-git"
+tag_model = get_sd_tag_model(same_manager)
 
 '''
 反推和审核使用模型可选:'wd14-vit-v2-git'，'wd14-convnext-v2-git'，'wd14-swinv2-v2-git'，'wd-vit-v3-git'，'wd14-convnext-v3-git'，
@@ -41,14 +37,17 @@ async def pic_audit_standalone(
         url = "http://server.20020026.xyz:7865"
 ):
     url, auth_header = parse_custom_url_auth(url)
+    live_apikey = get_sd_apikey(same_manager)
+    live_tag_model = get_sd_tag_model(same_manager)
 
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
-        "Authorization": auth_header
     }
-    if apikey:
-        headers=eridanus_headers
+    if live_apikey and live_apikey.isascii():
+        headers["Authorization"] = f"Bearer {live_apikey}"
+    elif auth_header:
+        headers["Authorization"] = auth_header
     async def get_caption(payload):
         async with httpx.AsyncClient(timeout=1000) as client:
             try:
@@ -63,7 +62,7 @@ async def pic_audit_standalone(
                 print(f"API失败，错误信息: {e.response.status_code}, {e.response.text}")
                 return None
 
-    payload = {"image": img_base64, "model": tag_model, "threshold": 0.35}
+    payload = {"image": img_base64, "model": live_tag_model, "threshold": 0.35}
 
     resp_dict = await get_caption(payload)
 

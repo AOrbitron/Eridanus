@@ -19,14 +19,18 @@ negatives = 'lowres, bad anatomy, bad hands, text, error, missing finger, extra 
 #positives = '{},masterpiece,best quality,amazing quality,very aesthetic,absurdres,newest,'
 
 
+from run.ai_generated_art.service.config_helper import (
+    get_ai_draw_config,
+    get_sd_default_ckpt,
+    get_sd_default_resolution,
+    get_sd_save_images,
+)
 same_manager = YAMLManager.get_instance()
-#print(same_manager.ai_generated_art.config,type(same_manager.ai_generated_art.config))
-aiDrawController = same_manager.ai_generated_art.config.get("ai绘画")
-ckpt = aiDrawController.get("sd默认启动模型") if aiDrawController else None
-if_save = aiDrawController.get("sd图片是否保存到生图端") if aiDrawController else False
-sd_w = int(aiDrawController.get("sd画图默认分辨率", "1024,1536").split(",")[0]) if aiDrawController else 1064
-sd_h = int(aiDrawController.get("sd画图默认分辨率", "1024,1536").split(",")[1]) if aiDrawController else 1600
-configs = aiDrawController.get("其他默认绘图参数",[])
+aiDrawController = get_ai_draw_config(same_manager)
+ckpt = get_sd_default_ckpt(same_manager)
+if_save = get_sd_save_images(same_manager)
+sd_w, sd_h = get_sd_default_resolution(same_manager, fallback=(1064, 1600))
+configs = aiDrawController.get("其他默认绘图参数", [])
 default_args = {}
 for config in configs:
     default_args = parse_arguments(config, default_args)

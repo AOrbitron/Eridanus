@@ -2,13 +2,13 @@ from loguru import logger
 
 from framework_common.utils.random_str import random_str
 from run.ai_generated_art.service.aiDraw import SdDraw0
+from run.ai_generated_art.service.config_helper import get_ai_draw_config, get_sd_urls
 from run.ai_generated_art.service.wildcard import replace_wildcards
 
 
 async def simple_call_text2img1( config, tag):
 
-    if config.ai_generated_art.config["ai绘画"]["sd画图"] and config.ai_generated_art.config["ai绘画"][
-        "sdUrl"] != "" and config.ai_generated_art.config["ai绘画"]["sdUrl"] != '':
+    if get_ai_draw_config(config).get("sd画图", False) and get_sd_urls(config):
         global turn
 
         tag, log = await replace_wildcards(tag)

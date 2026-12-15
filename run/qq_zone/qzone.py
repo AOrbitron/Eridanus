@@ -603,19 +603,23 @@ def main(bot: ExtendBot, config: YAMLManager):
         neg_prompt = manager.get_negative_prompt() if manager else FIXED_NEGATIVE_PROMPT
 
         # 统一从 ai_generated_art 模块读取绘画后端与参数配置，不再依赖 qq_zone 冗余配置
+        from run.ai_generated_art.service.config_helper import (
+            get_ai_draw_config,
+            get_sd_apikey,
+            get_sd_default_resolution,
+            get_sd_timeout_value,
+            get_sd_urls,
+        )
         ai_art_wrapper = getattr(config, "ai_generated_art", None)
         ai_art_cfg = (getattr(ai_art_wrapper, "config", None) or {}) if ai_art_wrapper else {}
-        draw_cfg = ai_art_cfg.get("ai绘画", {})
+        draw_cfg = get_ai_draw_config(config)
         comfy_cfg = ai_art_cfg.get("comfyui", {})
         gpt2_cfg = ai_art_cfg.get("gptimage2", {})
 
         backend = str(ai_art_cfg.get("文生图function_calling后端", "comfyui")).strip().lower()
 
-        raw_sd_urls = draw_cfg.get("sdUrl", [])
-        if isinstance(raw_sd_urls, list):
-            sd_url_val = next((str(u).strip() for u in raw_sd_urls if str(u).strip()), "")
-        else:
-            sd_url_val = str(raw_sd_urls or "").strip()
+        sd_urls = get_sd_urls(config)
+        sd_url_val = sd_urls[0] if sd_urls else ""
 
         # 1. 若配置 gptimage2 为主后端或开启了 接管sd / gptimage2画图，则作为同级后端调用 gptimage2_draw
         if backend in ("gptimage2", "gpt_official", "openai", "dalle") or gpt2_cfg.get("接管sd", False):
@@ -670,13 +674,10 @@ def main(bot: ExtendBot, config: YAMLManager):
         txt2img_url = f"{base_url}/sdapi/v1/txt2img"
 
         # 从 ai_generated_art 解析分辨率与默认采样参数
-        default_res = str(draw_cfg.get("sd画图默认分辨率", "1024,1024"))
-        try:
-            res_parts = [int(p.strip()) for p in default_res.replace("x", ",").split(",")]
-            width, height = res_parts[0], res_parts[1]
-        except Exception:
-            width = int(comfy_cfg.get("default_width", 1024))
-            height = int(comfy_cfg.get("default_height", 1024))
+        width, height = get_sd_default_resolution(
+            config,
+            fallback=(int(comfy_cfg.get("default_width", 1024)), int(comfy_cfg.get("default_height", 1024))),
+        )
 
         steps = int(comfy_cfg.get("default_steps", 28))
         cfg_scale = float(comfy_cfg.get("default_cfg", 5.5))
@@ -717,10 +718,10 @@ def main(bot: ExtendBot, config: YAMLManager):
             "Accept-Encoding": "identity",
             "Content-Type": "application/json",
         }
-        apikey = str(draw_cfg.get("apikey", "") or "").strip()
+        apikey = get_sd_apikey(config)
         if apikey:
             headers["Authorization"] = f"Bearer {apikey}"
-        timeout_val = int(draw_cfg.get("sd超时时间", comfy_cfg.get("timeout", 120)))
+        timeout_val = int(get_sd_timeout_value(config, fallback=float(comfy_cfg.get("timeout", 120))))
 
         # 重试机制（默认最多重试3次，间隔600秒）
         max_retries = 3

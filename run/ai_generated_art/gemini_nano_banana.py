@@ -18,6 +18,7 @@ from developTools.message.message_components import Image, Text
 from framework_common.database_util.User import get_user
 from framework_common.framework_util.websocket_fix import ExtendBot
 from framework_common.utils.utils import get_img, delay_recall
+from run.ai_generated_art.service.config_helper import get_nano_banana_config
 from run.ai_generated_art.service.nano_banana.gemini_official_banana import call_gemini_api
 from run.ai_generated_art.service.nano_banana.unofficial_banana import call_openrouter_api
 
@@ -80,13 +81,15 @@ def main(bot: ExtendBot, config):
                 msg = await bot.send(event, [Text("已处于监听状态，可直接发送消息或图片")], True)
                 await bot.delay_recall(msg,20)
             else:
-                user_info=await get_user(event.user_id)
-                if user_info.permission < config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["nano_banana不限制次数所需权限"]:
+                user_info = await get_user(event.user_id)
+                nb_cfg = get_nano_banana_config(config)
+                unlimited_perm = nb_cfg.get("nano_banana不限制次数所需权限", 1)
+                default_limit = nb_cfg.get("nano_banana默认权限用户可用次数", 10)
+                if user_info.permission < unlimited_perm:
                     usage_data = load_or_reset_usage_data()
                     user_uses = usage_data.get("usage_data", {}).get(str(user_id), 0)
-                    if user_uses >= config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["nano_banana默认权限用户可用次数"]:
-                        use_times=config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["nano_banana默认权限用户可用次数"]
-                        await bot.send(event, [Text(f"你今天已经达到 {use_times} 次调用上限，请明天再来吧！")], True)
+                    if user_uses >= default_limit:
+                        await bot.send(event, [Text(f"你今天已经达到 {default_limit} 次调用上限，请明天再来吧！")], True)
                         return
                 
                 current_cache["active"] = True
@@ -155,14 +158,15 @@ def main(bot: ExtendBot, config):
                 return
             
             processing_msg = await bot.send(event, [Text("已提交nano banana请求，正在处理...")], True)
-            isNative = config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["原生gemini接口"]
+            nb_cfg = get_nano_banana_config(config)
+            isNative = nb_cfg.get("原生gemini接口", False)
             if not isNative:
                 bot.logger.warning("当前nano banana使用第三方中转")
                 try:
                     api_result = await call_openrouter_api(api_contents, config)
                 except Exception as e:
                     traceback.print_exc()
-                    api_contents=None
+                    api_result = {"success": False, "error": str(e)}
             else:
                 api_result = await call_gemini_api(api_contents, config)
             
@@ -194,15 +198,17 @@ def main(bot: ExtendBot, config):
                                 b64_url = img_url
 
                 # 仅当返回图片时才更新计数
-                user_info=await get_user(event.user_id)
-                if user_info.permission < config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["nano_banana不限制次数所需权限"] and hasImage:
+                user_info = await get_user(event.user_id)
+                unlimited_perm = nb_cfg.get("nano_banana不限制次数所需权限", 1)
+                default_limit = nb_cfg.get("nano_banana默认权限用户可用次数", 10)
+                if user_info.permission < unlimited_perm and hasImage:
 
                     usage_data = load_or_reset_usage_data()
                     current_uses = usage_data.get("usage_data", {}).get(str(user_id), 0)
                     new_uses = current_uses + 1
                     usage_data["usage_data"][str(user_id)] = new_uses
                     save_usage_data(usage_data)
-                    remaining = config.ai_generated_art.config["ai绘画"]["nano_banana_config"]["nano_banana默认权限用户可用次数"] - new_uses
+                    remaining = default_limit - new_uses
                     if remaining > 0:
                         remaining_uses_text = f"调用成功！你今天还剩下 {remaining} 次调用机会"
                     else:

@@ -404,7 +404,7 @@ class WardrobeManager:
         danbooru_rule = (
             "\n- 调用 text2img 时，prompt 必须全部使用纯英文逗号分隔的 Danbooru tags（含情绪、动作、场景与视角），严禁混入中文或自然语言句子。"
             if use_danbooru_tags
-            else ""
+            else "\n- 调用 text2img 时，prompt 请使用清晰具体的自然语言画面描述（动作、服装、镜头、场景与氛围），不要堆砌 SD 英文 Danbooru tags。"
         )
 
         section = f"""# ️ 视觉与绘图触发规则

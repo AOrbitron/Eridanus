@@ -17,39 +17,76 @@ from framework_common.utils.utils import parse_arguments
 from run.ai_generated_art.service.wildcard import replace_wildcards
 from .setu_moderate import pic_audit_standalone
 from .audit_policy import requires_nsfw_audit
+from .config_helper import (
+    get_ai_draw_config,
+    get_sd_apikey,
+    get_sd_audit_api,
+    get_sd_config,
+    get_sd_default_ckpt,
+    get_sd_default_resolution,
+    get_sd_max_area,
+    get_sd_resolution_bounds,
+    get_sd_save_images,
+    get_sd_timeout_value,
+    get_sd_urls,
+    set_sd_default_ckpt,
+)
 from run.wardrobe.sd_prompt import ensure_art_anchor
 
 same_manager = YAMLManager.get_instance()
-apikey=same_manager.ai_generated_art.config["ai绘画"]["apikey"]
-eridanus_headers={"Authorization": f"Bearer {apikey}"}
-#print(same_manager.ai_generated_art.config,type(same_manager.ai_generated_art.config))
-aiDrawController = same_manager.ai_generated_art.config.get("ai绘画")
-ckpt = aiDrawController.get("sd默认启动模型") if aiDrawController else None
-if_save = aiDrawController.get("sd图片是否保存到生图端") if aiDrawController else False
-sd_w = int(aiDrawController.get("sd画图默认分辨率", "1024,1536").split(",")[0]) if aiDrawController else 1024
-sd_h = int(aiDrawController.get("sd画图默认分辨率", "1024,1536").split(",")[1]) if aiDrawController else 1536
-try:
-    resolution_str = aiDrawController.get("sd最大分辨率", "1600,1600") if aiDrawController else "1600,1600"
-    separator = next((s for s in [",", "*", "x"] if s in resolution_str), None)
-    if separator:
-        width, height = resolution_str.split(separator)
-        sd_max_size = int(width) * int(height)
-    else:
-        sd_max_size = int(resolution_str)
-except (ValueError, IndexError, TypeError):
-    sd_max_size = 1600 * 1600
-sd_timeout = float(aiDrawController.get("sd超时时间", 600) or 600) if aiDrawController else 600.0
+apikey = get_sd_apikey(same_manager)
+eridanus_headers = {"Authorization": f"Bearer {apikey}"} if apikey else {}
+aiDrawController = get_ai_draw_config(same_manager)
+ckpt = get_sd_default_ckpt(same_manager)
+if_save = get_sd_save_images(same_manager)
+sd_w, sd_h = get_sd_default_resolution(same_manager, fallback=(1024, 1536))
+sd_max_size = get_sd_max_area(same_manager, fallback=1600 * 1600)
+sd_timeout = get_sd_timeout_value(same_manager, fallback=600.0)
+
 
 def get_sd_timeout(config=None) -> float:
     if config is not None:
-        try:
-            cfg = config.ai_generated_art.config.get("ai绘画", {})
-            val = cfg.get("sd超时时间")
-            if val is not None:
-                return float(val)
-        except Exception:
-            pass
-    return sd_timeout
+        return get_sd_timeout_value(config, fallback=sd_timeout)
+    return get_sd_timeout_value(same_manager, fallback=sd_timeout)
+
+
+def _get_live_default_args(config=None) -> dict:
+    draw_cfg = get_ai_draw_config(config or same_manager)
+    raw_params = draw_cfg.get("其他默认绘图参数", [])
+    parsed: dict = {}
+    if isinstance(raw_params, list):
+        for item in raw_params:
+            parsed = parse_arguments(item, parsed)
+    return parsed
+
+
+def _pick_sd_url(config, advance: bool = False, previous: bool = False) -> str:
+    global round_sd
+    sd_urls = get_sd_urls(config)
+    if not sd_urls:
+        raise ValueError("未配置 SD 服务地址 (sd.sdUrl)")
+    if previous:
+        idx = (int(round_sd) - 1) % len(sd_urls)
+    else:
+        idx = int(round_sd) % len(sd_urls)
+    url = sd_urls[idx]
+    if advance:
+        round_sd = (idx + 1) % len(sd_urls)
+    return url
+
+
+def _build_sd_headers(url: str, config=None) -> tuple[str, dict]:
+    live_apikey = get_sd_apikey(config or same_manager)
+    clean_url, auth_header = parse_custom_url_auth(url, live_apikey=live_apikey)
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if live_apikey:
+        headers["Authorization"] = f"Bearer {live_apikey}"
+    elif auth_header:
+        headers["Authorization"] = auth_header
+    return clean_url, headers
 censored_words = ["nsfw", "nipple", "pussy", "areola", "dick", "cameltoe", "ass", "boob", "arse", "penis", "porn", "sex", "bitch", "fuck", "arse", "blowjob", "handjob", "anal", "nude", "vagina", "boner"]
 positives = '{},rating:general, best quality, very aesthetic, absurdres'
 negatives = 'lowres, bad anatomy, bad proportions, bad hands, poorly drawn hands, mutated hands, malformed hands, extra fingers, too many fingers, extra digit, fewer digits, missing fingers, fused fingers, extra arms, extra legs, extra limbs, missing arms, missing legs, fused limbs, malformed limbs, disconnected limbs, floating limbs, long neck, poorly drawn face, asymmetric eyes, cross-eyed, duplicate, clone, multiple views, blurry, out of focus, error, film grain, scan artifacts, worst quality, bad quality, low quality, jpeg artifacts, very displeasing, chromatic aberration, logo, dated, signature, watermark, username, text, gigantic breasts'
@@ -150,26 +187,34 @@ def process_image_dimensions(width, height, max_area=None, min_area=None, resolu
     except Exception as e:
         raise Exception(f"处理尺寸时发生错误: {str(e)}")
     
-def parse_custom_url_auth(input_string: str):
+def parse_custom_url_auth(input_string: str, live_apikey: str = ""):
     parts = input_string.split(' ', 1)
     clean_url = parts[0]
     auth_header = ''
 
+    effective_key = live_apikey or get_sd_apikey(same_manager)
     if len(parts) == 2 and parts[1]:
         credentials_string = parts[1]
         credentials_bytes = credentials_string.encode('utf-8')
         encoded_credentials_bytes = base64.b64encode(credentials_bytes)
         encoded_credentials_string = encoded_credentials_bytes.decode('utf-8')
-        if apikey:
-            auth_header = f"Bearer {apikey}"
+        if effective_key:
+            auth_header = f"Bearer {effective_key}"
         else:
             auth_header = f"Basic {encoded_credentials_string}"
+    elif effective_key:
+        auth_header = f"Bearer {effective_key}"
 
     return clean_url, auth_header
 
 async def n4(prompt, path, groupid, config, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
     global round_nai
     width = 832
     height = 1216
@@ -268,7 +313,8 @@ async def n4(prompt, path, groupid, config, args):
         "x-correlation-id": "89SHW4",
         "x-initiated-at": "2025-01-27T16:40:54.521Z"
     }
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    audit_api = get_sd_audit_api(config)
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
     if config.common_config.basic_config["proxy"]["http_proxy"]:
@@ -292,9 +338,9 @@ async def n4(prompt, path, groupid, config, args):
             if not file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
                 raise ValueError("The zip archive does not contain an image file.")
             image_data = zf.read(file_name)
-            if audit_required and draw_config.get("sd审核和反推api"):
+            if audit_required and audit_api:
                 try:
-                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=draw_config.get("sd审核和反推api"))
+                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=audit_api)
                     if check:
                         return False
                 except Exception as e:
@@ -306,8 +352,13 @@ async def n4(prompt, path, groupid, config, args):
 
 
 async def n3(prompt, path, groupid, config, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
     global round_nai
     width = 832
     height = 1216
@@ -391,7 +442,8 @@ async def n3(prompt, path, groupid, config, args):
         "x-correlation-id": "89SHW4",
         "x-initiated-at": "2025-01-27T16:40:54.521Z"
     }
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    audit_api = get_sd_audit_api(config)
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
     if config.common_config.basic_config["proxy"]["http_proxy"]:
@@ -415,9 +467,9 @@ async def n3(prompt, path, groupid, config, args):
             if not file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
                 raise ValueError("The zip archive does not contain an image file.")
             image_data = zf.read(file_name)
-            if audit_required and draw_config.get("sd审核和反推api"):
+            if audit_required and audit_api:
                 try:
-                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=draw_config.get("sd审核和反推api"))
+                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=audit_api)
                     if check:
                         return False
                 except Exception as e:
@@ -429,21 +481,23 @@ async def n3(prompt, path, groupid, config, args):
 
 
 async def SdreDraw(prompt, path, config, groupid, b64_in, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    args = args
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
+    url = _pick_sd_url(config, advance=False)
+    args = args if isinstance(args, dict) else {}
     super_width, super_height = await get_image_dimensions(b64_in)
-    super_width, super_height = process_image_dimensions(super_width, super_height, max_area=sd_max_size, min_area=768*768, divisible_by=8)
-    width = int(args.get('w', super_width) if args.get('w', super_width) > 0 else super_width) if isinstance(args, dict) else super_width
-    height = int(args.get('h', super_height) if args.get('h', super_height) > 0 else super_height) if isinstance(args, dict) else super_height
-    denoising_strength = float(
-        args.get('d', default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7) 
-        if isinstance(args, dict) else 
-        (default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7)
-    )
-    steps = min(int(args.get('steps', default_args.get('steps', 28)) if isinstance(args, dict) else default_args.get('steps', 28)) if isinstance(default_args, dict) else 28, 60)
+    super_width, super_height = process_image_dimensions(super_width, super_height, max_area=live_max_area, min_area=768*768, divisible_by=8)
+    raw_w = args.get('w', args.get('width', super_width))
+    raw_h = args.get('h', args.get('height', super_height))
+    width = int(raw_w) if raw_w and int(raw_w) > 0 else super_width
+    height = int(raw_h) if raw_h and int(raw_h) > 0 else super_height
+    denoising_strength = float(args.get('d', live_default_args.get('d', 0.7)))
+    steps = min(int(args.get('steps', live_default_args.get('steps', 28))), 60)
 
     if "方" in prompt:
         prompt = prompt.replace("方", "")
@@ -458,15 +512,15 @@ async def SdreDraw(prompt, path, config, groupid, b64_in, args):
         width = 1024
         height = 1536
     
-    width, height = process_image_dimensions(width, height, max_area=sd_max_size, divisible_by=8)
+    width, height = process_image_dimensions(width, height, max_area=live_max_area, divisible_by=8)
 
-    positive = str(args.get('p', default_args.get('p', positives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('p', positives) if isinstance(args, dict) else default_args.get('p', positives) if isinstance(default_args, dict) else positives)
-    negative = str(args.get('n', default_args.get('n', negatives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('n', negatives) if isinstance(args, dict) else default_args.get('n', negatives) if isinstance(default_args, dict) else negatives)
+    positive = str(args.get('p', live_default_args.get('p', positives)))
+    negative = str(args.get('n', live_default_args.get('n', negatives)))
     positive = (("{}," + positive) if "{}" not in positive else positive).replace("{}", prompt) if isinstance(positive, str) else str(prompt)
     positive, _ = await replace_wildcards(positive)
-    sampler = str(args.get('sampler', default_args.get('sampler', 'Restart')) if isinstance(args, dict) else default_args.get('sampler', 'Restart') if isinstance(default_args, dict) else 'Restart')
-    scheduler = str(args.get('scheduler', default_args.get('scheduler', 'Align Your Steps')) if isinstance(args, dict) else default_args.get('scheduler', 'Align Your Steps') if isinstance(default_args, dict) else 'Align Your Steps')
-    cfg = float(args.get('cfg', default_args.get('cfg', 6.5)) if isinstance(args, dict) else default_args.get('cfg', 6.5) if isinstance(default_args, dict) else 6.5)
+    sampler = str(args.get('sampler', live_default_args.get('sampler', 'Restart')))
+    scheduler = str(args.get('scheduler', live_default_args.get('scheduler', 'Align Your Steps')))
+    cfg = float(args.get('cfg', live_default_args.get('cfg', 6.5)))
 
     if audit_required:
         if check_censored(positive, censored_words):
@@ -485,7 +539,7 @@ async def SdreDraw(prompt, path, config, groupid, b64_in, args):
         "batch_size": 1,
         "n_iter": 1,
         "steps": steps,
-        "save_images": if_save,
+        "save_images": live_save,
         "cfg_scale": cfg,
         "width": width,
         "height": height,
@@ -496,24 +550,15 @@ async def SdreDraw(prompt, path, config, groupid, b64_in, args):
         "clip_skip_steps": 2,
         "override_settings": {
             "CLIP_stop_at_last_layers": 2,
-            "sd_model_checkpoint": ckpt,  # 指定大模型
+            "sd_model_checkpoint": live_ckpt,  # 指定大模型
         },
         "override_settings_restore_afterwards": False,
     }  # manba out
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
-    round_sd += 1
-    list_length = len(config.ai_generated_art.config['ai绘画']['sdUrl'])
-    if round_sd >= list_length:
-        round_sd = 0
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=True)
+    url, headers = _build_sd_headers(url, config)
     
     sd_t = get_sd_timeout(config)
     timeout_client = httpx.Timeout(sd_t, connect=min(60.0, sd_t))
@@ -525,58 +570,78 @@ async def SdreDraw(prompt, path, config, groupid, b64_in, args):
         return None
     # 我的建议是，直接返回base64，让它去审查
     b64 = r['images'][0]
-    if audit_required and draw_config.get("sd审核和反推api"):
+    if audit_required and audit_api:
         try:
-            check = await pic_audit_standalone(b64, return_none=True, url=draw_config.get("sd审核和反推api"))
+            check = await pic_audit_standalone(b64, return_none=True, url=audit_api)
             if check:
                 return False
         except Exception as e:
             print(f"审核api失效,为保证安全已禁止画图请求: {e}")
             return f"审核api失效,为保证安全已禁止画图请求: {e}"
     image = Image.open(io.BytesIO(base64.b64decode(r['images'][0])))
-    # image = Image.open(io.BytesIO(base64.b64decode(p)))
     image.save(f'{path}')
-    # image.save(f'{path}')
     return path
 
 
 async def SdDraw0(prompt, path, config, groupid, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    args = args
-    width = int(args.get('w', sd_w) if args.get('w', sd_w) > 0 else sd_w) if isinstance(args, dict) else sd_w
-    height = int(args.get('h', sd_h) if args.get('h', sd_h) > 0 else sd_h) if isinstance(args, dict) else sd_h
-    denoising_strength = float(
-        args.get('d', default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7) 
-        if isinstance(args, dict) else 
-        (default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7)
-    )
-    steps = min(int(args.get('steps', default_args.get('steps', 28)) if isinstance(args, dict) else default_args.get('steps', 28)) if isinstance(default_args, dict) else 28, 60)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_sd_w, live_sd_h = get_sd_default_resolution(config, fallback=(sd_w, sd_h))
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
 
-    if "方" in prompt:
-        prompt = prompt.replace("方", "")
-        width = 1064
-        height = 1064
-    if "横" in prompt:
-        prompt = prompt.replace("横", "")
-        width = 1536
-        height = 1024
-    if "竖" in prompt:
-        prompt = prompt.replace("竖", "")
-        width = 1024
-        height = 1536
+    args = args if isinstance(args, dict) else {}
+    has_explicit_dim = False
+    raw_w = args.get('w', args.get('width'))
+    raw_h = args.get('h', args.get('height'))
+    if raw_w is not None and raw_h is not None and int(raw_w) > 0 and int(raw_h) > 0:
+        width, height = int(raw_w), int(raw_h)
+        has_explicit_dim = True
+    elif args.get('aspect_ratio') or args.get('ar'):
+        from run.ai_generated_art.service.prompt_optimizer import map_aspect_ratio_to_resolution
+        min_dim, max_dim = get_sd_resolution_bounds(config)
+        width, height = map_aspect_ratio_to_resolution(
+            args.get('aspect_ratio') or args.get('ar'),
+            default_w=live_sd_w,
+            default_h=live_sd_h,
+            min_dim=min_dim,
+            max_dim=max_dim,
+        )
+        has_explicit_dim = True
+    else:
+        width = int(raw_w) if raw_w is not None and int(raw_w) > 0 else live_sd_w
+        height = int(raw_h) if raw_h is not None and int(raw_h) > 0 else live_sd_h
+        has_explicit_dim = bool((raw_w is not None and int(raw_w) > 0) or (raw_h is not None and int(raw_h) > 0))
+
+    denoising_strength = float(args.get('d', live_default_args.get('d', 0.7)))
+    steps = min(int(args.get('steps', live_default_args.get('steps', 28))), 60)
+
+    if not has_explicit_dim:
+        if "方" in prompt:
+            prompt = prompt.replace("方", "")
+            width = 1064
+            height = 1064
+        if "横" in prompt:
+            prompt = prompt.replace("横", "")
+            width = 1536
+            height = 1024
+        if "竖" in prompt:
+            prompt = prompt.replace("竖", "")
+            width = 1024
+            height = 1536
     
-    width, height = process_image_dimensions(width, height, max_area=sd_max_size, divisible_by=8)
+    width, height = process_image_dimensions(width, height, max_area=live_max_area, divisible_by=8)
 
-    positive = str(args.get('p', default_args.get('p', positives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('p', positives) if isinstance(args, dict) else default_args.get('p', positives) if isinstance(default_args, dict) else positives)
-    negative = str(args.get('n', default_args.get('n', negatives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('n', negatives) if isinstance(args, dict) else default_args.get('n', negatives) if isinstance(default_args, dict) else negatives)
+    positive = str(args.get('p', live_default_args.get('p', positives)))
+    negative = str(args.get('n', live_default_args.get('n', negatives)))
     positive = (("{}," + positive) if "{}" not in positive else positive).replace("{}", prompt) if isinstance(positive, str) else str(prompt)
     positive, _ = await replace_wildcards(positive)
-    sampler = str(args.get('sampler', default_args.get('sampler', 'Restart')) if isinstance(args, dict) else default_args.get('sampler', 'Restart') if isinstance(default_args, dict) else 'Restart')
-    scheduler = str(args.get('scheduler', default_args.get('scheduler', 'Align Your Steps')) if isinstance(args, dict) else default_args.get('scheduler', 'Align Your Steps') if isinstance(default_args, dict) else 'Align Your Steps')
-    cfg = float(args.get('cfg', default_args.get('cfg', 6.5)) if isinstance(args, dict) else default_args.get('cfg', 6.5) if isinstance(default_args, dict) else 6.5)
+    sampler = str(args.get('sampler', live_default_args.get('sampler', 'Restart')))
+    scheduler = str(args.get('scheduler', live_default_args.get('scheduler', 'Align Your Steps')))
+    cfg = float(args.get('cfg', live_default_args.get('cfg', 6.5)))
 
     if audit_required:
         if check_censored(positive, censored_words):
@@ -594,7 +659,7 @@ async def SdDraw0(prompt, path, config, groupid, args):
         "batch_size": 1,
         "n_iter": 1,
         "steps": steps,
-        "save_images": if_save,
+        "save_images": live_save,
         "cfg_scale": cfg,
         "width": width,
         "height": height,
@@ -605,29 +670,16 @@ async def SdDraw0(prompt, path, config, groupid, args):
         "clip_skip_steps": 2,
         "override_settings": {
             "CLIP_stop_at_last_layers": 2,
-            "sd_model_checkpoint": ckpt,  # 指定大模型
+            "sd_model_checkpoint": live_ckpt,  # 指定大模型
         },
         "override_settings_restore_afterwards": False,
     }  # manba out
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
-    round_sd += 1
-    list_length = len(config.ai_generated_art.config['ai绘画']['sdUrl'])
-    if round_sd >= list_length:
-        round_sd = 0
-        
-    url, auth_header = parse_custom_url_auth(url)
+    url = _pick_sd_url(config, advance=True)
+    url, headers = _build_sd_headers(url, config)
 
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
-    if apikey:
-        headers=eridanus_headers
-    #print(payload)
-    #print(headers)
     sd_t = get_sd_timeout(config)
     timeout_client = httpx.Timeout(sd_t, connect=min(60.0, sd_t))
     async with httpx.AsyncClient(timeout=timeout_client, trust_env=False, headers={'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'identity'}) as client:
@@ -636,31 +688,22 @@ async def SdDraw0(prompt, path, config, groupid, args):
     r = response.json()
 
     b64 = r['images'][0]
-    if audit_required and draw_config.get("sd审核和反推api"):
+    if audit_required and audit_api:
         try:
-            check = await pic_audit_standalone(b64, return_none=True, url=draw_config.get("sd审核和反推api"))
+            check = await pic_audit_standalone(b64, return_none=True, url=audit_api)
             if check:
                 return False
         except Exception as e:
             print(f"审核api失效,为保证安全已禁止画图请求: {e}")
             return f"审核api失效,为保证安全已禁止画图请求: {e}"
     image = Image.open(io.BytesIO(base64.b64decode(r['images'][0])))
-    # image = Image.open(io.BytesIO(base64.b64decode(p)))
     image.save(f'{path}')
-    # image.save(f'{path}')
     return path
 
 
 async def getloras(config):
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=False)
+    url, headers = _build_sd_headers(url, config)
 
     url = f'{url}/sdapi/v1/loras'
     sd_t = min(60.0, get_sd_timeout(config))
@@ -677,20 +720,14 @@ async def getloras(config):
 async def ckpt2(model, config):
     global ckpt
     ckpt = model
-    config.ai_generated_art.config["ai绘画"]["sd默认启动模型"] = model
-    config.save_yaml("config",plugin_name="ai_generated_art")
+    set_sd_default_ckpt(config, model)
+    config.save_yaml("config", plugin_name="ai_generated_art")
 
 
 async def getcheckpoints(config):
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=False)
+    url, headers = _build_sd_headers(url, config)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
     url = f'{url}/sdapi/v1/sd-models'
     sd_t = min(60.0, get_sd_timeout(config))
     timeout_client = httpx.Timeout(sd_t, connect=10.0)
@@ -699,12 +736,17 @@ async def getcheckpoints(config):
         response.raise_for_status()
         r = response.json()
         model_lines = [f'{model.get("model_name", "未知")}.safetensors' for model in r]
-        result = f'当前底模: {ckpt}\n以下是可用的底模：\n' + '\n'.join(model_lines)
+        result = f'当前底模: {live_ckpt}\n以下是可用的底模：\n' + '\n'.join(model_lines)
         return result
 
 async def n4re0(prompt, path, groupid, config, b64_in, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
     global round_nai
     super_width, super_height = await get_image_dimensions(b64_in)
     super_width, super_height = process_image_dimensions(super_width, super_height, resolution_options=((1024,1024), (1216,832), (832,1216)))
@@ -820,7 +862,8 @@ async def n4re0(prompt, path, groupid, config, b64_in, args):
         proxies = {"http://": config.common_config.basic_config["proxy"]["http_proxy"], "https://": config.common_config.basic_config["proxy"]["http_proxy"]}
     else:
         proxies = None
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    audit_api = get_sd_audit_api(config)
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
     round_nai += 1
@@ -840,9 +883,9 @@ async def n4re0(prompt, path, groupid, config, b64_in, args):
             if not file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
                 raise ValueError("The zip archive does not contain an image file.")
             image_data = zf.read(file_name)
-            if audit_required and draw_config.get("sd审核和反推api"):
+            if audit_required and audit_api:
                 try:
-                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=draw_config.get("sd审核和反推api"))
+                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=audit_api)
                     if check:
                         return False
                 except Exception as e:
@@ -853,8 +896,13 @@ async def n4re0(prompt, path, groupid, config, b64_in, args):
     return path
 
 async def n3re0(prompt, path, groupid, config, b64_in, args):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
     global round_nai
     super_width, super_height = await get_image_dimensions(b64_in)
     super_width, super_height = process_image_dimensions(super_width, super_height, resolution_options=((1024,1024), (1216,832), (832,1216)))
@@ -955,7 +1003,8 @@ async def n3re0(prompt, path, groupid, config, b64_in, args):
         proxies = {"http://": config.common_config.basic_config["proxy"]["http_proxy"], "https://": config.common_config.basic_config["proxy"]["http_proxy"]}
     else:
         proxies = None
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    audit_api = get_sd_audit_api(config)
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
     round_nai += 1
@@ -975,9 +1024,9 @@ async def n3re0(prompt, path, groupid, config, b64_in, args):
             if not file_name.lower().endswith(('.png', '.jpg', '.jpeg', '.gif', '.bmp')):
                 raise ValueError("The zip archive does not contain an image file.")
             image_data = zf.read(file_name)
-            if audit_required and draw_config.get("sd审核和反推api"):
+            if audit_required and audit_api:
                 try:
-                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=draw_config.get("sd审核和反推api"))
+                    check = await pic_audit_standalone(base64.b64encode(image_data).decode('utf-8'), return_none=True,url=audit_api)
                     if check:
                         return False
                 except Exception as e:
@@ -988,21 +1037,23 @@ async def n3re0(prompt, path, groupid, config, b64_in, args):
     return path
 
 async def SdmaskDraw(prompt, path, config, groupid, b64_in, args, mask_base64):
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    args = args
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
+    url = _pick_sd_url(config, advance=False)
+    args = args if isinstance(args, dict) else {}
     super_width, super_height = await get_image_dimensions(b64_in)
-    super_width, super_height = process_image_dimensions(super_width, super_height, max_area=sd_max_size, min_area=768*768, divisible_by=8)
-    width = int(args.get('w', super_width) if args.get('w', super_width) > 0 else super_width) if isinstance(args, dict) else super_width
-    height = int(args.get('h', super_height) if args.get('h', super_height) > 0 else super_height) if isinstance(args, dict) else super_height
-    denoising_strength = float(
-        args.get('d', default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7) 
-        if isinstance(args, dict) else 
-        (default_args.get('d', 0.7) if isinstance(default_args, dict) else 0.7)
-    )
-    steps = min(int(args.get('steps', default_args.get('steps', 28)) if isinstance(args, dict) else default_args.get('steps', 28)) if isinstance(default_args, dict) else 28, 60)
+    super_width, super_height = process_image_dimensions(super_width, super_height, max_area=live_max_area, min_area=768*768, divisible_by=8)
+    raw_w = args.get('w', args.get('width', super_width))
+    raw_h = args.get('h', args.get('height', super_height))
+    width = int(raw_w) if raw_w and int(raw_w) > 0 else super_width
+    height = int(raw_h) if raw_h and int(raw_h) > 0 else super_height
+    denoising_strength = float(args.get('d', live_default_args.get('d', 0.7)))
+    steps = min(int(args.get('steps', live_default_args.get('steps', 28))), 60)
 
     if "方" in prompt:
         prompt = prompt.replace("方", "")
@@ -1017,15 +1068,15 @@ async def SdmaskDraw(prompt, path, config, groupid, b64_in, args, mask_base64):
         width = 1024
         height = 1536
     
-    width, height = process_image_dimensions(width, height, max_area=sd_max_size, divisible_by=8)
+    width, height = process_image_dimensions(width, height, max_area=live_max_area, divisible_by=8)
 
-    positive = str(args.get('p', default_args.get('p', positives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('p', positives) if isinstance(args, dict) else default_args.get('p', positives) if isinstance(default_args, dict) else positives)
-    negative = str(args.get('n', default_args.get('n', negatives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('n', negatives) if isinstance(args, dict) else default_args.get('n', negatives) if isinstance(default_args, dict) else negatives)
+    positive = str(args.get('p', live_default_args.get('p', positives)))
+    negative = str(args.get('n', live_default_args.get('n', negatives)))
     positive = (("{}," + positive) if "{}" not in positive else positive).replace("{}", prompt) if isinstance(positive, str) else str(prompt)
     positive, _ = await replace_wildcards(positive)
-    sampler = str(args.get('sampler', default_args.get('sampler', 'Restart')) if isinstance(args, dict) else default_args.get('sampler', 'Restart') if isinstance(default_args, dict) else 'Restart')
-    scheduler = str(args.get('scheduler', default_args.get('scheduler', 'Align Your Steps')) if isinstance(args, dict) else default_args.get('scheduler', 'Align Your Steps') if isinstance(default_args, dict) else 'Align Your Steps')
-    cfg = float(args.get('cfg', default_args.get('cfg', 6.5)) if isinstance(args, dict) else default_args.get('cfg', 6.5) if isinstance(default_args, dict) else 6.5)
+    sampler = str(args.get('sampler', live_default_args.get('sampler', 'Restart')))
+    scheduler = str(args.get('scheduler', live_default_args.get('scheduler', 'Align Your Steps')))
+    cfg = float(args.get('cfg', live_default_args.get('cfg', 6.5)))
 
     if audit_required:
         if check_censored(positive, censored_words):
@@ -1049,7 +1100,7 @@ async def SdmaskDraw(prompt, path, config, groupid, b64_in, args, mask_base64):
         "batch_size": 1,
         "n_iter": 1,
         "steps": steps,
-        "save_images": if_save,
+        "save_images": live_save,
         "cfg_scale": cfg,
         "width": width,
         "height": height,
@@ -1060,24 +1111,15 @@ async def SdmaskDraw(prompt, path, config, groupid, b64_in, args, mask_base64):
         "clip_skip_steps": 2,
         "override_settings": {
             "CLIP_stop_at_last_layers": 2,
-            "sd_model_checkpoint": ckpt,  # 指定大模型
+            "sd_model_checkpoint": live_ckpt,  # 指定大模型
         },
         "override_settings_restore_afterwards": False,
     }  # manba out
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
-    round_sd += 1
-    list_length = len(config.ai_generated_art.config['ai绘画']['sdUrl'])
-    if round_sd >= list_length:
-        round_sd = 0
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=True)
+    url, headers = _build_sd_headers(url, config)
     sd_t = get_sd_timeout(config)
     timeout_client = httpx.Timeout(sd_t, connect=min(60.0, sd_t))
     async with httpx.AsyncClient(timeout=timeout_client, trust_env=False, headers={'User-Agent': 'Mozilla/5.0', 'Accept-Encoding': 'identity'}) as client:
@@ -1086,32 +1128,22 @@ async def SdmaskDraw(prompt, path, config, groupid, b64_in, args, mask_base64):
     r = response.json()
     if 'images' not in r or len(r['images']) == 0:
         return None
-    # 我的建议是，直接返回base64，让它去审查
     b64 = r['images'][0]
-    if audit_required and draw_config.get("sd审核和反推api"):
+    if audit_required and audit_api:
         try:
-            check = await pic_audit_standalone(b64, return_none=True, url=draw_config.get("sd审核和反推api"))
+            check = await pic_audit_standalone(b64, return_none=True, url=audit_api)
             if check:
                 return False
         except Exception as e:
             print(f"审核api失效,为保证安全已禁止画图请求: {e}")
             return f"审核api失效,为保证安全已禁止画图请求: {e}"
     image = Image.open(io.BytesIO(base64.b64decode(r['images'][0])))
-    # image = Image.open(io.BytesIO(base64.b64decode(p)))
     image.save(f'{path}')
-    # image.save(f'{path}')
     return path
 
 async def getsampler(config):
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=False)
+    url, headers = _build_sd_headers(url, config)
     url = f'{url}/sdapi/v1/samplers'
     sd_t = min(60.0, get_sd_timeout(config))
     timeout_client = httpx.Timeout(sd_t, connect=10.0)
@@ -1130,15 +1162,8 @@ async def getsampler(config):
             return f'\n'.join(names_list)
     
 async def getscheduler(config):
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=False)
+    url, headers = _build_sd_headers(url, config)
     url = f'{url}/sdapi/v1/schedulers'
     sd_t = min(60.0, get_sd_timeout(config))
     timeout_client = httpx.Timeout(sd_t, connect=10.0)
@@ -1151,20 +1176,12 @@ async def getscheduler(config):
         return result
 
 async def interrupt(config):
-    global round_sd
     try:
-        sdUrls = config.ai_generated_art.config["ai绘画"]["sdUrl"]
+        sdUrls = get_sd_urls(config)
         if not sdUrls:
             return None
-        adjusted_index = (int(round_sd) - 1) % len(sdUrls)
-        url = sdUrls[adjusted_index]
-        url, auth_header = parse_custom_url_auth(url)
-
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": auth_header
-        }
+        url = _pick_sd_url(config, previous=True)
+        url, headers = _build_sd_headers(url, config)
         post_data = {
             "114514": "1919810"
         }
@@ -1181,20 +1198,12 @@ async def interrupt(config):
         return None
     
 async def skipsd(config):
-    global round_sd
     try:
-        sdUrls = config.ai_generated_art.config["ai绘画"]["sdUrl"]
+        sdUrls = get_sd_urls(config)
         if not sdUrls:
             return None
-        adjusted_index = (int(round_sd) - 1) % len(sdUrls)
-        url = sdUrls[adjusted_index]
-        url, auth_header = parse_custom_url_auth(url)
-
-        headers = {
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "Authorization": auth_header
-        }
+        url = _pick_sd_url(config, previous=True)
+        url, headers = _build_sd_headers(url, config)
         post_data = {
             "114514": "1919810"
         }
@@ -1221,8 +1230,13 @@ async def SdOutpaint(prompt, path, config, groupid, b64_in, args):
     如果prompt中包含--full且处于扩图模式,直接将扩展后的图像调用SdreDraw进行全图重绘
     --overmask参数代表扩图对原图的覆盖长度,默认64
     """
-    draw_config = dict(config.ai_generated_art.config.get("ai绘画", {}))
+    draw_config = dict(get_ai_draw_config(config))
     audit_required = requires_nsfw_audit(draw_config, groupid)
+    audit_api = get_sd_audit_api(config)
+    live_default_args = _get_live_default_args(config)
+    live_max_area = get_sd_max_area(config, fallback=sd_max_size)
+    live_ckpt = get_sd_default_ckpt(config) or ckpt
+    live_save = get_sd_save_images(config)
     def extract_outpaint_params(prompt):
         patterns = {
             "left": r"--left\s*(\d*)",
@@ -1247,26 +1261,26 @@ async def SdOutpaint(prompt, path, config, groupid, b64_in, args):
     if all(value == 0 for value in list(outpaint_params.values())[:4]):  # 检查 left, right, up, down
         return await SdreDraw(cleaned_prompt, path, config, groupid, b64_in, args)
 
-    global round_sd
-    url = config.ai_generated_art.config["ai绘画"]["sdUrl"][int(round_sd)]
-    OVERMASK = int(args.get('overmask', default_args.get('overmask', 64)) if isinstance(args, dict) else default_args.get('overmask', 64)) if isinstance(default_args, dict) else 64
+    url = _pick_sd_url(config, advance=False)
+    args = args if isinstance(args, dict) else {}
+    OVERMASK = int(args.get('overmask', live_default_args.get('overmask', 64)))
 
     orig_width, orig_height = await get_image_dimensions(b64_in)
     canvas_width = orig_width + outpaint_params["left"] + outpaint_params["right"]
     canvas_height = orig_height + outpaint_params["up"] + outpaint_params["down"]
 
     # 参数配置
-    denoising_strength = float(args.get('d', 0.75) if isinstance(args, dict) else 0.75)
-    steps = min(int(args.get('steps', default_args.get('steps', 28)) if isinstance(args, dict) else default_args.get('steps', 28)) if isinstance(default_args, dict) else 28, 60)
-    positive = str(args.get('p', default_args.get('p', positives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('p', positives) if isinstance(args, dict) else default_args.get('p', positives) if isinstance(default_args, dict) else positives)
-    negative = str(args.get('n', default_args.get('n', negatives)) if isinstance(args, dict) and isinstance(default_args, dict) else args.get('n', negatives) if isinstance(args, dict) else default_args.get('n', negatives) if isinstance(default_args, dict) else negatives)
+    denoising_strength = float(args.get('d', 0.75))
+    steps = min(int(args.get('steps', live_default_args.get('steps', 28))), 60)
+    positive = str(args.get('p', live_default_args.get('p', positives)))
+    negative = str(args.get('n', live_default_args.get('n', negatives)))
     positive = (("{}," + positive) if "{}" not in positive else positive).replace("{}", cleaned_prompt) if isinstance(positive, str) else str(cleaned_prompt)
     positive, _ = await replace_wildcards(positive)
-    sampler = str(args.get('sampler', default_args.get('sampler', 'Restart')) if isinstance(args, dict) else default_args.get('sampler', 'Restart') if isinstance(default_args, dict) else 'Restart')
-    scheduler = str(args.get('scheduler', default_args.get('scheduler', 'Align Your Steps')) if isinstance(args, dict) else default_args.get('scheduler', 'Align Your Steps') if isinstance(default_args, dict) else 'Align Your Steps')
-    cfg = float(args.get('cfg', default_args.get('cfg', 6.5)) if isinstance(args, dict) else default_args.get('cfg', 6.5) if isinstance(default_args, dict) else 6.5)
-    noise_start = float(args.get('ns', default_args.get('ns', 5)) if isinstance(args, dict) else default_args.get('ns', 5)) if isinstance(default_args, dict) else 5
-    noise_fact = float(args.get('nf', default_args.get('nf', 20)) if isinstance(args, dict) else default_args.get('nf', 20)) if isinstance(default_args, dict) else 20
+    sampler = str(args.get('sampler', live_default_args.get('sampler', 'Restart')))
+    scheduler = str(args.get('scheduler', live_default_args.get('scheduler', 'Align Your Steps')))
+    cfg = float(args.get('cfg', live_default_args.get('cfg', 6.5)))
+    noise_start = float(args.get('ns', live_default_args.get('ns', 5)))
+    noise_fact = float(args.get('nf', live_default_args.get('nf', 20)))
     
     if audit_required and check_censored(positive, censored_words):
         return False
@@ -1420,9 +1434,11 @@ async def SdOutpaint(prompt, path, config, groupid, b64_in, args):
     mask.save(buffered, format="PNG")
     mask_data = base64.b64encode(buffered.getvalue()).decode("utf-8")
 
-    super_width, super_height = process_image_dimensions(canvas_width, canvas_height, max_area=sd_max_size, min_area=768*768, divisible_by=8)
-    super_width1 = int(args.get('w', super_width) if args.get('w', super_width) > 0 else super_width) if isinstance(args, dict) else super_width
-    super_height1 = int(args.get('h', super_height) if args.get('h', super_height) > 0 else super_height) if isinstance(args, dict) else super_height
+    super_width, super_height = process_image_dimensions(canvas_width, canvas_height, max_area=live_max_area, min_area=768*768, divisible_by=8)
+    raw_sw = args.get('w', args.get('width', super_width))
+    raw_sh = args.get('h', args.get('height', super_height))
+    super_width1 = int(raw_sw) if raw_sw and int(raw_sw) > 0 else super_width
+    super_height1 = int(raw_sh) if raw_sh and int(raw_sh) > 0 else super_height
 
     payload = {
         "init_images": [canvas_data],
@@ -1445,34 +1461,24 @@ async def SdOutpaint(prompt, path, config, groupid, b64_in, args):
         "seed": -1,
         "batch_size": 1,
         "n_iter": 1,
-        "save_images": if_save,
+        "save_images": live_save,
         "restore_faces": False,
         "tiling": False,
         "scheduler": scheduler,
         "clip_skip_steps": 2,
         "override_settings": {
             "CLIP_stop_at_last_layers": 2,
-            "sd_model_checkpoint": ckpt,
+            "sd_model_checkpoint": live_ckpt,
         },
         "override_settings_restore_afterwards": False,
     }
 
-    if audit_required and not draw_config.get("sd审核和反推api"):
+    if audit_required and not audit_api:
         print("审核api未配置,为保证安全已禁止画图请求")
         return "审核api未配置,为保证安全已禁止画图请求"
 
-    round_sd += 1
-    list_length = len(config.ai_generated_art.config["ai绘画"]["sdUrl"])
-    if round_sd >= list_length:
-        round_sd = 0
-        
-    url, auth_header = parse_custom_url_auth(url)
-
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Authorization": auth_header
-    }
+    url = _pick_sd_url(config, advance=True)
+    url, headers = _build_sd_headers(url, config)
 
     sd_t = get_sd_timeout(config)
     timeout_client = httpx.Timeout(sd_t, connect=min(60.0, sd_t))
@@ -1486,9 +1492,9 @@ async def SdOutpaint(prompt, path, config, groupid, b64_in, args):
 
     b64 = r['images'][0]
 
-    if audit_required and draw_config.get("sd审核和反推api"):
+    if audit_required and audit_api:
         try:
-            check = await pic_audit_standalone(b64, return_none=True, url=draw_config.get("sd审核和反推api"))
+            check = await pic_audit_standalone(b64, return_none=True, url=audit_api)
             if check:
                 return False
         except Exception as e:

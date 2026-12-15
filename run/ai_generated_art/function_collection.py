@@ -220,7 +220,7 @@ async def image_edit(bot, event, config, img_url: str = "", prompt: str = ""):
     )
 
 
-async def _call_gptimage2(bot, event, config, prompt, is_about_bot=False, **kwargs):
+async def _call_gptimage2(bot, event, config, prompt, is_about_bot=False, draw_context=None, **kwargs):
     """统一调用符合 OpenAI Images API 标准的 gptimage2 后端（已合并原 gpt_official 与 gptimage2）"""
     from run.ai_generated_art.service.gptimage2_client import gptimage2_draw
     res_path = await gptimage2_draw(
@@ -229,22 +229,65 @@ async def _call_gptimage2(bot, event, config, prompt, is_about_bot=False, **kwar
         is_about_bot=is_about_bot,
         aspect_ratio=kwargs.get("aspect_ratio") or kwargs.get("ar"),
         args=kwargs,
+        draw_context=draw_context,
     )
     await bot.send(event, [Image(file=res_path)], True)
 
 
-async def _call_nano_banana(bot, event, config, prompt):
-    """调用 Google 官方/第三方 nano_banana (Imagen / Gemini preview)"""
-    nano_cfg = config.ai_generated_art.config.get("ai绘画", {}).get("nano_banana_config", {})
-    is_native = nano_cfg.get("原生gemini接口", False)
-    contents = [{"text": prompt}]
+async def _call_nano_banana(bot, event, config, prompt, is_about_bot=False, draw_context=None, **kwargs):
+    """调用 Google 官方/第三方 nano_banana (Imagen / Gemini preview)，采用自然语言提示词并支持 Bot 参考图与画幅比例"""
+    from run.ai_generated_art.service.config_helper import get_nano_banana_config
+    from run.ai_generated_art.service.gptimage2_prompt_optimizer import (
+        optimize_prompt_for_nano_banana,
+        resolve_bot_oc_path,
+    )
+
+    nano_cfg = get_nano_banana_config(config)
+    gpt_cfg = config.ai_generated_art.config.get("gptimage2", {})
+    is_native = bool(nano_cfg.get("原生gemini接口", False))
+    ar = kwargs.get("aspect_ratio") or kwargs.get("ar")
+
+    merged_oc_cfg = dict(gpt_cfg) if isinstance(gpt_cfg, dict) else {}
+    if nano_cfg.get("bot_oc"):
+        merged_oc_cfg["bot_oc"] = nano_cfg["bot_oc"]
+    bot_oc = resolve_bot_oc_path(merged_oc_cfg) if is_about_bot else None
+    has_oc = bool(bot_oc and os.path.exists(bot_oc))
+
+    opt = await optimize_prompt_for_nano_banana(
+        user_prompt=prompt,
+        config=config,
+        is_about_bot=is_about_bot,
+        has_ref_image=has_oc,
+        aspect_ratio=ar,
+        draw_context=draw_context,
+    )
+    final_prompt = opt.get("prompt") or prompt
+    effective_ar = ar or opt.get("aspect_ratio")
+    if effective_ar and not is_native and str(effective_ar) not in final_prompt:
+        final_prompt = f"{final_prompt}\n画面比例：{effective_ar}"
+
+    contents = [{"text": final_prompt}]
+    if is_about_bot and has_oc and bot_oc:
+        try:
+            async with aiofiles.open(bot_oc, "rb") as f:
+                raw_oc = await f.read()
+            ext = os.path.splitext(bot_oc)[1].lower()
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            contents.append({
+                "inlineData": {
+                    "mime_type": mime,
+                    "data": base64.b64encode(raw_oc).decode("ascii"),
+                }
+            })
+        except Exception as e:
+            bot.logger.warning(f"[nano_banana] 读取 Bot 参考图 {bot_oc} 失败，跳过附带参考图: {e}")
 
     if not is_native:
         from run.ai_generated_art.service.nano_banana.unofficial_banana import call_openrouter_api
         api_result = await call_openrouter_api(contents, config)
     else:
         from run.ai_generated_art.service.nano_banana.gemini_official_banana import call_gemini_api
-        api_result = await call_gemini_api(contents, config)
+        api_result = await call_gemini_api(contents, config, aspect_ratio=effective_ar)
 
     if not api_result.get("success"):
         raise RuntimeError(f"nano_banana生图失败: {api_result.get('error', '未知错误')}")
@@ -263,11 +306,18 @@ async def _call_nano_banana(bot, event, config, prompt):
             await bot.send(event, [Text(api_result["text"])], True)
 
 
-async def _call_comfyui(bot, event, config, prompt, is_about_bot=False, **kwargs):
+async def _call_comfyui(bot, event, config, prompt, is_about_bot=False, draw_context=None, **kwargs):
     """调用 ComfyUI 后端生图"""
     from run.ai_generated_art.service.comfyui_drawer import comfyui_draw
     group_id = getattr(event, "group_id", getattr(event, "user_id", None))
-    img_path = await comfyui_draw(prompt, config, groupid=group_id, args=kwargs, is_about_bot=is_about_bot)
+    img_path = await comfyui_draw(
+        prompt,
+        config,
+        groupid=group_id,
+        args=kwargs,
+        is_about_bot=is_about_bot,
+        draw_context=draw_context,
+    )
     if img_path:
         if img_path.startswith("审核api"):
             msg = await bot.send(event, img_path, True)
@@ -278,10 +328,16 @@ async def _call_comfyui(bot, event, config, prompt, is_about_bot=False, **kwargs
         raise RuntimeError("ComfyUI 未生成有效图像")
 
 
-async def _call_sd(bot, event, config, prompt, is_about_bot=False, **kwargs):
-    """调用 Stable Diffusion WebUI 后端生图（可选 LLM 词条优化，默认直连衣橱与 1100-1600 尺寸约束）"""
+async def _call_sd(bot, event, config, prompt, is_about_bot=False, draw_context=None, **kwargs):
+    """调用 Stable Diffusion WebUI 后端生图（遵循统一 llm_config.enable 提示词优化开关，输出纯英文 Danbooru tags）"""
+    from run.ai_generated_art.service.config_helper import (
+        get_sd_default_resolution,
+        get_sd_resolution_bounds,
+        is_prompt_optimize_enabled,
+    )
     from run.ai_generated_art.service.prompt_optimizer import (
         DEFAULT_NEGATIVE_PROMPT_FALLBACK,
+        build_intent_text,
         map_aspect_ratio_to_resolution,
         optimize_prompt_for_sd,
     )
@@ -291,18 +347,19 @@ async def _call_sd(bot, event, config, prompt, is_about_bot=False, **kwargs):
     group_id = getattr(event, "group_id", getattr(event, "user_id", None))
     path = f"data/pictures/cache/{random_str()}.png"
 
-    ai_cfg = config.ai_generated_art.config.get("ai绘画", {})
     ar = kwargs.get("aspect_ratio") or kwargs.get("ar")
+    opt_enabled = is_prompt_optimize_enabled(config, backend="sd")
 
     has_chinese = bool(re.search(r"[\u4e00-\u9fff]", re.sub(r"<wd[^>]*>", "", prompt or "")))
-    if ai_cfg.get("sd提示词优化", False) or has_chinese:
-        if has_chinese and not ai_cfg.get("sd提示词优化", False):
+    if opt_enabled or has_chinese:
+        if has_chinese and not opt_enabled:
             bot.logger.warning(f"[SD] 检测到 prompt 包含中文，自动转为英文 Danbooru tags: {prompt[:80]}")
         optimized = await optimize_prompt_for_sd(
             user_prompt=prompt,
             config=config,
             is_about_bot=is_about_bot,
             aspect_ratio=ar,
+            draw_context=draw_context,
         )
         opt_prompt = optimized.get("positive_prompt") or prompt
         sd_args = {
@@ -313,22 +370,15 @@ async def _call_sd(bot, event, config, prompt, is_about_bot=False, **kwargs):
             "n": optimized.get("negative_prompt", DEFAULT_NEGATIVE_PROMPT_FALLBACK),
         }
     else:
-        min_dim = int(ai_cfg.get("sd分辨率映射最小边长", 1100))
-        max_dim = int(ai_cfg.get("sd分辨率映射最大边长", 1600))
-        default_w, default_h = 1152, 1536
-        raw_default_res = str(ai_cfg.get("sd画图默认分辨率", "")).strip()
-        if "," in raw_default_res:
-            try:
-                dw_s, dh_s = raw_default_res.split(",", 1)
-                default_w, default_h = int(dw_s.strip()), int(dh_s.strip())
-            except Exception:
-                pass
+        min_dim, max_dim = get_sd_resolution_bounds(config)
+        default_w, default_h = get_sd_default_resolution(config, fallback=(1152, 1536))
         w, h = map_aspect_ratio_to_resolution(
             ar, default_w=default_w, default_h=default_h, min_dim=min_dim, max_dim=max_dim
         )
 
         opt_prompt = prompt
         neg_prompt = DEFAULT_NEGATIVE_PROMPT_FALLBACK
+        intent_text = build_intent_text(draw_context, prompt)
         try:
             from run.wardrobe.wardrobe_manager import get_wardrobe_manager
             wm = get_wardrobe_manager() if get_wardrobe_manager else None
@@ -338,6 +388,26 @@ async def _call_sd(bot, event, config, prompt, is_about_bot=False, **kwargs):
                     char_anchor = wm.get_character_anchor() or ""
                     outfit_info = wm.get_current_outfit() or {}
                     outfit_tags = outfit_info.get("clothing_tags", "") or ""
+                    intent_cf = f"{intent_text} {prompt}".casefold()
+                    # 若用户指定了衣橱套装名，直接切换为该套装；若指定了新服饰词，避免强拼当前服装冲突
+                    matched_tags = ""
+                    if hasattr(wm, "get_outfits"):
+                        for o_key, o_obj in (wm.get_outfits() or {}).items():
+                            if o_key and o_key.casefold() in intent_cf and isinstance(o_obj, dict) and o_obj.get("clothing_tags"):
+                                matched_tags = o_obj["clothing_tags"]
+                                break
+                    if matched_tags:
+                        outfit_tags = matched_tags
+                    elif any(
+                        kw in intent_cf
+                        for kw in (
+                            "睡裙", "睡衣", "nightgown", "pajama", "sleepwear", "泳装", "比基尼", "swimsuit",
+                            "bikini", "礼服", "旗袍", "汉服", "制服", "uniform", "cosplay", "lo裙", "lolita",
+                            "女仆", "maid", "水手服", "sailor",
+                        )
+                    ):
+                        outfit_tags = ""
+
                     parts = []
                     if char_anchor and char_anchor[:25].lower() not in prompt.lower():
                         parts.append(char_anchor)
@@ -429,6 +499,11 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
     }
     display_backend = backend_names.get(backend, backend)
 
+    # 在创建后台异步任务前立即固化本轮对话语境（用户原始要求 + Bot 伴随回复 + 近期上下文）
+    from run.ai_generated_art.service.prompt_optimizer import resolve_draw_context
+    explicit_ctx = kwargs.pop("draw_context", None)
+    draw_context = resolve_draw_context(event=event, explicit=explicit_ctx)
+
     async def _execute_draw():
         try:
             wait_msg = await bot.send(event, f"正在使用 {display_backend} 进行绘制，请稍候...", True)
@@ -438,18 +513,18 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
 
         try:
             if backend == "comfyui":
-                await _call_comfyui(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
+                await _call_comfyui(bot, event, config, prompt, is_about_bot=is_about_bot, draw_context=draw_context, **kwargs)
             elif backend == "sd":
-                await _call_sd(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
+                await _call_sd(bot, event, config, prompt, is_about_bot=is_about_bot, draw_context=draw_context, **kwargs)
             elif backend in ("gptimage2", "gpt_official", "openai", "dalle"):
-                await _call_gptimage2(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
+                await _call_gptimage2(bot, event, config, prompt, is_about_bot=is_about_bot, draw_context=draw_context, **kwargs)
             elif backend in ("nano_banana", "google官方nano_banana"):
-                await _call_nano_banana(bot, event, config, prompt)
+                await _call_nano_banana(bot, event, config, prompt, is_about_bot=is_about_bot, draw_context=draw_context, **kwargs)
             elif backend in ("novelai", "novel_ai", "nai"):
                 await _call_novelai(bot, event, config, prompt)
             else:
                 bot.logger.warning(f"未知文生图后端: {backend}，自动回退到 comfyui")
-                await _call_comfyui(bot, event, config, prompt, is_about_bot=is_about_bot, **kwargs)
+                await _call_comfyui(bot, event, config, prompt, is_about_bot=is_about_bot, draw_context=draw_context, **kwargs)
         except Exception as e:
             bot.logger.error(f"文生图后端 ({display_backend}) 执行失败: {e}\n{traceback.format_exc()}")
             err_msg = await bot.send(event, f"绘制失败 ({display_backend}): {e}", True)
