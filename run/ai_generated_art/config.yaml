@@ -10,8 +10,7 @@ llm_config:   # AI 提示词优化与参数控制总开关及模型配置（作�
   model: ""
   temperature: 0.7
 
-# Stable Diffusion WebUI (A1111 / Forge) 绘图配置
-sd:
+sd:  # Stable Diffusion WebUI (A1111 / Forge) 绘图配置
   sdUrl:
     - ''
   apikey: '' # SD 网关/接口 API Key
@@ -26,8 +25,7 @@ sd:
   sd队列长度限制: 6
   sd超时时间: 600
 
-# ComfyUI 绘图配置 (默认 Illustrious / WAI-NSFW-Illustrious v17.0 SDXL 架构)
-comfyui:
+comfyui:  # ComfyUI 绘图配置 (默认 Illustrious / WAI-NSFW-Illustrious v17.0 SDXL 架构)
   url: "" # ComfyUI 服务地址或网关地址（支持网关地址、直连地址 http://ip:port，或 ComfyUI-Login 带 token 链接 http://ip:port/?token=xxx，兼容 base_url 字段）
   apikey: "" # 网关 API Key 或 ComfyUI-Login 插件的 API Token（直接填纯文本，请勿携带中文引号“”；无鉴权直连可留空）
   comfyui画图: true # 是否开启 ComfyUI 后端
@@ -36,8 +34,7 @@ comfyui:
   clip_skip: -2 # Illustrious/SDXL 推荐 Clip Skip 2 (-2)
   default_lora: "DeniaV1-Nuclear1811-IL.safetensors" # 默认/兜底 LoRA 模型（支持自动匹配子目录路径；若服务端未安装会自动跳过）
   default_lora_strength: 0.3 # 默认 LoRA 权重
-  # 固定链式加载的 LoRA 列表（默认留空，由衣橱 art_anchor 中的 <lora:DeniaV1-Nuclear1811-IL:0.3> 自动提取串联，避免重复叠加）
-  fixed_loras: []
+  fixed_loras: [] # 固定链式加载的 LoRA 列表（默认留空，由衣橱 art_anchor 中的 <lora:...> 自动提取串联，避免重复叠加）
   default_steps: 28 # 默认采样步数 (28-60)
   default_cfg: 5.5 # 默认CFG (Illustrious 推荐 5.0~7.0)
   default_sampler: "euler_ancestral" # 默认采样器 (Illustrious 推荐 euler_ancestral)
@@ -57,12 +54,11 @@ comfyui:
   hires_steps: 15
   default_img2img_denoise: 0.65 # 以图生图默认重绘幅度 (0.2~0.85)
 
-sightengine:       #ai创作图片鉴别，自己去申请https://dashboard.sightengine.com/api-credentials
+sightengine:  # ai创作图片鉴别，自己去申请https://dashboard.sightengine.com/api-credentials
   api_user: ''
   api_secret: ''
 
-# 统一遵循 OpenAI Images API 标准的图像生成/编辑配置
-gptimage2:
+gptimage2:  # 统一遵循 OpenAI Images API 标准的图像生成/编辑配置
   base_url: "" # OpenAI 标准或网关 API 基础地址 (例如 https://api.openai.com/v1 或网关 /v1)
   权限要求: 0   #使用gptimage2功能所需的权限等级，超过此等级不受次数限制
   model: "gpt-image-2.6-sunburst"   # OpenAI 标准图像模型 (例如 gptfree-pool/gpt-image-2.6-sunburst / gpt-image-1 / dall-e-3)
@@ -80,8 +76,7 @@ gptimage2:
   extra_prompt: "赛璐璐风格。不必绘制过于繁复的服饰细节和发丝，不用完全还原参考图细节，保持角色可识别即可。允许简化。保持图片清晰"
   character_anchor: "的固定外貌特征如下：银白色长发及肩以下且发尾带淡蓝微光，单根呆毛，耳侧小发髻别着两朵淡粉樱花发饰，雾霾蓝与浅粉色渐变双色瞳带纤细精致睫毛，圆润可爱少女脸型；标志性服装为白色不对称吊带礼裙，腰间系蓝色细带蝴蝶结，裙摆呈不规则燕尾形；白色过膝袜配白色高跟鞋"
 
-# Google Nano Banana (Gemini / OpenRouter 图像生成) 配置
-nano_banana_config:
+nano_banana_config:  # Google Nano Banana (Gemini / OpenRouter 图像生成) 配置
   nano_banana_key:
     - ""
   model: gemini-3-pro-image-preview
@@ -92,8 +87,7 @@ nano_banana_config:
   nano_banana默认权限用户可用次数: 10
   temperature: 1
 
-ai绘画:
-  # 并发指令触发绘图开关（同一级别独立控制）
+ai绘画:  # 通用并发绘图开关、权限等级与共享默认参数
   sd画图: true # SD接口开关 (目前暂无服务端，保留配置以便配置后使用)
   comfyui画图: true # ComfyUI绘图开关
   novel_ai画图: false # NovelAI (nai4) 绘图开关

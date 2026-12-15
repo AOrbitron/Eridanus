@@ -500,11 +500,13 @@ async def text2img(bot, event, config, prompt: str, is_about_bot: bool = False, 
     display_backend = backend_names.get(backend, backend)
 
     # 在创建后台异步任务前立即固化本轮对话语境（用户原始要求 + Bot 伴随回复 + 近期上下文）
-    from run.ai_generated_art.service.prompt_optimizer import resolve_draw_context
+    from run.ai_generated_art.service.prompt_optimizer import resolve_draw_context, set_draw_context
     explicit_ctx = kwargs.pop("draw_context", None)
     draw_context = resolve_draw_context(event=event, explicit=explicit_ctx)
 
     async def _execute_draw():
+        # 后台任务已通过参数持有 draw_context，立即清空本任务 ContextVar 槽位，避免在长耗时出图期间保留多余引用
+        set_draw_context(None)
         try:
             wait_msg = await bot.send(event, f"正在使用 {display_backend} 进行绘制，请稍候...", True)
             await delay_recall(bot, wait_msg)

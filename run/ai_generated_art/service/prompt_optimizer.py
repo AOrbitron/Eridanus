@@ -277,6 +277,144 @@ def get_llm_config(config: Any) -> Dict[str, Any]:
     }
 
 
+_THINK_TAG_RE = re.compile(r"<(?:think|thought|reasoning)\b[^>]*>.*?</(?:think|thought|reasoning)>", re.IGNORECASE | re.DOTALL)
+_WRAPPER_TAG_RE = re.compile(r"</?(?:escape|output|json|answer|response|result)\b[^>]*>", re.IGNORECASE)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+
+
+def parse_llm_json_object(text: str, preferred_keys: Tuple[str, ...] = ("positive_prompt", "prompt")) -> Dict[str, Any]:
+    """
+    从 LLM 返回文本中健壮提取 JSON 对象：
+    - 自动剥离 <think>/<thought>/<reasoning> 思考段；
+    - 自动剥离部分中转/模型（如 gptfree-pool）包裹的 <escape>...</escape> 等 XML 外壳标签；
+    - 兼容 Markdown ```json``` 代码块及前后解释文字。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("LLM 返回内容为空")
+
+    cleaned = _THINK_TAG_RE.sub("", raw)
+    cleaned = _WRAPPER_TAG_RE.sub("", cleaned).strip()
+
+    candidates_text: List[str] = [cleaned]
+    for m in _CODE_FENCE_RE.finditer(cleaned):
+        inner = m.group(1).strip()
+        if inner:
+            candidates_text.insert(0, inner)
+
+    for cand in candidates_text:
+        try:
+            obj = json.loads(cand)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    found_dicts: List[Dict[str, Any]] = []
+    for cand in candidates_text:
+        idx = 0
+        while idx < len(cand):
+            pos = cand.find("{", idx)
+            if pos == -1:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(cand, pos)
+                if isinstance(obj, dict):
+                    if preferred_keys and any(k in obj for k in preferred_keys):
+                        return obj
+                    found_dicts.append(obj)
+                idx = max(pos + 1, end_idx)
+            except json.JSONDecodeError:
+                idx = pos + 1
+
+    if found_dicts:
+        return found_dicts[0]
+
+    preview = cleaned[:160].replace("\n", " ")
+    raise ValueError(f"LLM 返回中未解析到合法 JSON 对象，原始预览: {preview!r}")
+
+
+def _extract_chat_message_text(data: Any) -> str:
+    if not isinstance(data, dict):
+        raise ValueError(f"LLM 响应非 JSON 对象: {type(data).__name__}")
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ValueError(f"LLM 响应缺少 choices: {str(data)[:200]}")
+    msg = (choices[0] or {}).get("message") or {}
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        return "".join(parts).strip()
+    return str(content or "").strip()
+
+
+async def request_optimizer_chat_json(
+    llm: Dict[str, Any],
+    messages: List[Dict[str, Any]],
+    timeout: float = 60.0,
+    preferred_keys: Tuple[str, ...] = ("positive_prompt", "prompt"),
+) -> Dict[str, Any]:
+    """
+    统一调用生图提示词优化 LLM 并解析 JSON：
+    - 自动兼容 base_url 未带 /v1 的情况（遇到 404/405 自动补 /v1 重试）；
+    - 自动处理 <escape>/<think>/```json``` 等模型外壳包裹；
+    - 失败时抛出可读错误信息（含 HTTP 状态码与响应片段）。
+    """
+    base_url = str(llm.get("base_url") or "").strip().rstrip("/")
+    api_key = str(llm.get("apikey") or "").strip()
+    model = str(llm.get("model") or "").strip()
+    temperature = float(llm.get("temperature", 0.7))
+
+    if not (base_url and api_key and model):
+        raise ValueError("未配置生图 LLM base_url/apikey/model")
+
+    urls = [f"{base_url}/chat/completions"]
+    if not base_url.lower().endswith("/v1") and "/v1/" not in base_url.lower():
+        urls.append(f"{base_url}/v1/chat/completions")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+    }
+
+    last_resp = None
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        for idx, url in enumerate(urls):
+            resp = await client.post(url, headers=headers, json=payload)
+            last_resp = resp
+            if resp.status_code == 200:
+                break
+            if resp.status_code in (404, 405) and idx + 1 < len(urls):
+                continue
+            break
+
+    if last_resp is None:
+        raise RuntimeError("未收到 LLM 响应")
+    if last_resp.status_code != 200:
+        snippet = str(getattr(last_resp, "text", "") or "")[:240].replace("\n", " ")
+        raise RuntimeError(f"LLM 接口返回 HTTP {last_resp.status_code}: {snippet}")
+
+    try:
+        data = last_resp.json()
+    except Exception as je:
+        snippet = str(getattr(last_resp, "text", "") or "")[:200].replace("\n", " ")
+        raise ValueError(f"LLM 响应不是有效 JSON ({je}), 响应预览: {snippet!r}") from je
+
+    content = _extract_chat_message_text(data)
+    return parse_llm_json_object(content, preferred_keys=preferred_keys)
+
+
 # ---------------------------------------------------------------------------
 # 分辨率与画幅比例映射（保比例，不把 16:9 / 9:16 挤压变形为 4:3 / 3:4）
 # ---------------------------------------------------------------------------
@@ -712,64 +850,49 @@ async def optimize_prompt_for_sd(
     )
 
     try:
-        if not (llm["base_url"] and llm["apikey"] and llm["model"]):
-            raise ValueError("未配置生图 LLM base_url/apikey/model")
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(
-                f"{llm['base_url']}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {llm['apikey']}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": llm["model"],
-                    "messages": [
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": user_msg}
-                    ],
-                    "temperature": llm["temperature"]
-                }
+        parsed = await request_optimizer_chat_json(
+            llm,
+            messages=[
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_msg},
+            ],
+            timeout=60.0,
+            preferred_keys=("positive_prompt",),
+        )
+
+        if has_explicit_ar:
+            res_w, res_h = width, height
+        else:
+            res_w, res_h = clamp_resolution_to_bounds(
+                int(parsed.get("width", width)),
+                int(parsed.get("height", height)),
+                min_dim=min_dim,
+                max_dim=max_dim,
             )
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"].strip()
-                clean_json = re.sub(r"^```(?:json)?\s*", "", content)
-                clean_json = re.sub(r"\s*```$", "", clean_json).strip()
-                parsed = json.loads(clean_json)
 
-                if has_explicit_ar:
-                    res_w, res_h = width, height
-                else:
-                    res_w, res_h = clamp_resolution_to_bounds(
-                        int(parsed.get("width", width)),
-                        int(parsed.get("height", height)),
-                        min_dim=min_dim,
-                        max_dim=max_dim,
-                    )
+        res_steps = max(28, min(60, int(parsed.get("steps", 32))))
 
-                res_steps = max(28, min(60, int(parsed.get("steps", 32))))
+        pos = parsed.get("positive_prompt", "")
+        opt_neg = parsed.get("negative_prompt", "")
+        if opt_neg and negative_prompt:
+            existing = {t.strip().casefold() for t in negative_prompt.split(",") if t.strip()}
+            extra_neg = [t.strip() for t in opt_neg.split(",") if t.strip() and t.strip().casefold() not in existing]
+            neg = f"{negative_prompt}, {', '.join(extra_neg)}" if extra_neg else negative_prompt
+        else:
+            neg = opt_neg or negative_prompt
 
-                pos = parsed.get("positive_prompt", "")
-                opt_neg = parsed.get("negative_prompt", "")
-                if opt_neg and negative_prompt:
-                    existing = {t.strip().casefold() for t in negative_prompt.split(",") if t.strip()}
-                    extra_neg = [t.strip() for t in opt_neg.split(",") if t.strip() and t.strip().casefold() not in existing]
-                    neg = f"{negative_prompt}, {', '.join(extra_neg)}" if extra_neg else negative_prompt
-                else:
-                    neg = opt_neg or negative_prompt
+        # 确保无中文遗留
+        pos_cleaned = re.sub(r"[\u4e00-\u9fff]+", "", pos)
+        pos_cleaned = re.sub(r",\s*,+", ",", pos_cleaned).strip(" ,")
 
-                # 确保无中文遗留
-                pos_cleaned = re.sub(r"[\u4e00-\u9fff]+", "", pos)
-                pos_cleaned = re.sub(r",\s*,+", ",", pos_cleaned).strip(" ,")
-
-                return {
-                    "positive_prompt": pos_cleaned or pos,
-                    "negative_prompt": neg,
-                    "width": res_w,
-                    "height": res_h,
-                    "steps": res_steps,
-                    "cfg": float(parsed.get("cfg", 5.5))
-                }
+        return {
+            "positive_prompt": pos_cleaned or pos,
+            "negative_prompt": neg,
+            "width": res_w,
+            "height": res_h,
+            "steps": res_steps,
+            "cfg": float(parsed.get("cfg", 5.5))
+        }
     except Exception as e:
         logger.warning(f"[SD Optimizer] LLM 提示词优化失败，执行规则兜底: {e}")
 
@@ -858,41 +981,27 @@ async def optimize_prompt_for_img2img(
     user_content = format_draw_context_block(user_prompt, resolved_ctx, draft_label="以图生图修改需求")
 
     try:
-        if not (llm["base_url"] and llm["apikey"] and llm["model"]):
-            raise ValueError("未配置生图 LLM base_url/apikey/model")
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.post(
-                f"{llm['base_url']}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {llm['apikey']}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": llm["model"],
-                    "messages": [
-                        {"role": "system", "content": system_instruction},
-                        {"role": "user", "content": user_content}
-                    ],
-                    "temperature": llm["temperature"]
-                }
-            )
-            if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"].strip()
-                clean_json = re.sub(r"^```(?:json)?\s*", "", content)
-                clean_json = re.sub(r"\s*```$", "", clean_json).strip()
-                parsed = json.loads(clean_json)
-                parsed_denoise = float(parsed.get("denoise", denoise))
-                parsed_steps = int(parsed.get("steps", 32))
-                return {
-                    "positive_prompt": parsed.get("positive_prompt", user_prompt),
-                    "negative_prompt": parsed.get(
-                        "negative_prompt",
-                        "lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, extra limbs, fused fingers, blurry, messy hair"
-                    ),
-                    "denoise": max(0.2, min(0.85, parsed_denoise)),
-                    "steps": max(28, min(60, parsed_steps)),
-                    "cfg": float(parsed.get("cfg", 5.5))
-                }
+        parsed = await request_optimizer_chat_json(
+            llm,
+            messages=[
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": user_content},
+            ],
+            timeout=60.0,
+            preferred_keys=("positive_prompt",),
+        )
+        parsed_denoise = float(parsed.get("denoise", denoise))
+        parsed_steps = int(parsed.get("steps", 32))
+        return {
+            "positive_prompt": parsed.get("positive_prompt", user_prompt),
+            "negative_prompt": parsed.get(
+                "negative_prompt",
+                "lowres, bad anatomy, bad hands, extra fingers, extra arms, extra legs, extra limbs, fused fingers, blurry, messy hair"
+            ),
+            "denoise": max(0.2, min(0.85, parsed_denoise)),
+            "steps": max(28, min(60, parsed_steps)),
+            "cfg": float(parsed.get("cfg", 5.5))
+        }
     except Exception as e:
         logger.warning(f"[Img2Img Optimizer] LLM 提示词指导失败，使用默认规则: {e}")
 

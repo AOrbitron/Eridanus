@@ -45,6 +45,7 @@ from run.ai_generated_art.service.prompt_optimizer import (
     normalize_resolution_bounds,
     optimize_prompt_for_sd,
     parse_aspect_ratio,
+    parse_llm_json_object,
     resolve_draw_context,
 )
 
@@ -384,48 +385,64 @@ async def optimize_prompt_with_llm(
     try:
         if not (base_url and api_key and model):
             raise ValueError("未配置 ComfyUI LLM base_url/apikey/model")
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            resp = await client.post(
-                f"{base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": model,
-                    "messages": req_messages,
-                    "temperature": temperature
-                }
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"].strip()
-                # 去除可能的 markdown 代码块标记
-                json_str = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)
-                json_str = re.sub(r"\s*```$", "", json_str, flags=re.MULTILINE).strip()
-                parsed = json.loads(json_str)
+        urls = [f"{base_url}/chat/completions"]
+        if not base_url.lower().endswith("/v1") and "/v1/" not in base_url.lower():
+            urls.append(f"{base_url}/v1/chat/completions")
+        resp = None
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            for idx, req_url in enumerate(urls):
+                resp = await client.post(
+                    req_url,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json"
+                    },
+                    json={
+                        "model": model,
+                        "messages": req_messages,
+                        "temperature": temperature
+                    }
+                )
+                if resp.status_code == 200:
+                    break
+                if resp.status_code in (404, 405) and idx + 1 < len(urls):
+                    continue
+                break
+        if resp is not None and resp.status_code == 200:
+            data = resp.json()
+            raw_content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content")
+            if isinstance(raw_content, list):
+                content = "".join(
+                    str(item.get("text", "")) if isinstance(item, dict) else str(item)
+                    for item in raw_content
+                ).strip()
+            else:
+                content = str(raw_content or "").strip()
+            parsed = parse_llm_json_object(content, preferred_keys=("positive_prompt",))
 
-                # 约束 steps 在 28 - 60
-                if "steps" in parsed:
-                    parsed["steps"] = max(28, min(60, int(parsed["steps"])))
-                # 约束尺寸：显式指定 aspect_ratio 时保比例锁定，否则保比例规范化
-                if has_explicit_ar:
-                    parsed["width"], parsed["height"] = target_w, target_h
-                elif "width" in parsed and "height" in parsed:
-                    parsed["width"], parsed["height"] = clamp_resolution_to_bounds(
-                        int(parsed["width"]),
-                        int(parsed["height"]),
-                        min_dim=min_dim,
-                        max_dim=max_dim,
-                    )
+            # 约束 steps 在 28 - 60
+            if "steps" in parsed:
+                parsed["steps"] = max(28, min(60, int(parsed["steps"])))
+            # 约束尺寸：显式指定 aspect_ratio 时保比例锁定，否则保比例规范化
+            if has_explicit_ar:
+                parsed["width"], parsed["height"] = target_w, target_h
+            elif "width" in parsed and "height" in parsed:
+                parsed["width"], parsed["height"] = clamp_resolution_to_bounds(
+                    int(parsed["width"]),
+                    int(parsed["height"]),
+                    min_dim=min_dim,
+                    max_dim=max_dim,
+                )
 
-                if isinstance(parsed.get("positive_prompt"), str):
-                    pos_cleaned = re.sub(r"[\u4e00-\u9fff]+", "", parsed["positive_prompt"])
-                    pos_cleaned = re.sub(r",\s*,+", ",", pos_cleaned).strip(" ,")
-                    if pos_cleaned:
-                        parsed["positive_prompt"] = pos_cleaned
+            if isinstance(parsed.get("positive_prompt"), str):
+                pos_cleaned = re.sub(r"[\u4e00-\u9fff]+", "", parsed["positive_prompt"])
+                pos_cleaned = re.sub(r",\s*,+", ",", pos_cleaned).strip(" ,")
+                if pos_cleaned:
+                    parsed["positive_prompt"] = pos_cleaned
 
-                return parsed
+            return parsed
+        elif resp is not None:
+            raise RuntimeError(f"HTTP {resp.status_code}: {str(getattr(resp, 'text', '') or '')[:200]}")
     except Exception as e:
         print(f"[ComfyUI LLM Control] LLM 智能优化参数失败，回退到默认参数: {e}")
 

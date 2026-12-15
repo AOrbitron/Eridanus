@@ -29,6 +29,7 @@ from run.ai_generated_art.service.prompt_optimizer import (
     build_intent_text,
     format_draw_context_block,
     get_llm_config,
+    parse_llm_json_object,
     resolve_draw_context,
     select_relevant_outfits,
 )
@@ -295,27 +296,7 @@ def build_fallback_gptimage2_prompt(
 
 
 def _parse_json_object(text: str) -> Dict[str, Any]:
-    cleaned = text.strip()
-    if cleaned.startswith("```"):
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    try:
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(cleaned):
-        if ch != "{":
-            continue
-        try:
-            candidate, _ = decoder.raw_decode(cleaned[idx:])
-            if isinstance(candidate, dict):
-                return candidate
-        except json.JSONDecodeError:
-            continue
-    raise ValueError("LLM response contains no valid JSON object")
+    return parse_llm_json_object(text, preferred_keys=("prompt",))
 
 
 async def optimize_prompt_for_gptimage2(
@@ -474,24 +455,43 @@ async def optimize_prompt_for_gptimage2(
     )
 
     try:
+        base_u = str(llm["base_url"]).rstrip("/")
+        req_urls = [f"{base_u}/chat/completions"]
+        if not base_u.lower().endswith("/v1") and "/v1/" not in base_u.lower():
+            req_urls.append(f"{base_u}/v1/chat/completions")
+        resp = None
         async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(
-                f"{llm['base_url']}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {llm['apikey']}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": llm["model"],
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "temperature": float(llm.get("temperature", 0.7)),
-                },
-            )
-        if resp.status_code == 200:
-            raw = resp.json()["choices"][0]["message"]["content"]
+            for idx, req_url in enumerate(req_urls):
+                resp = await client.post(
+                    req_url,
+                    headers={
+                        "Authorization": f"Bearer {llm['apikey']}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": llm["model"],
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_msg},
+                        ],
+                        "temperature": float(llm.get("temperature", 0.7)),
+                    },
+                )
+                if resp.status_code == 200:
+                    break
+                if resp.status_code in (404, 405) and idx + 1 < len(req_urls):
+                    continue
+                break
+        if resp is not None and resp.status_code == 200:
+            resp_data = resp.json()
+            raw_content = ((resp_data.get("choices") or [{}])[0].get("message") or {}).get("content")
+            if isinstance(raw_content, list):
+                raw = "".join(
+                    str(item.get("text", "")) if isinstance(item, dict) else str(item)
+                    for item in raw_content
+                ).strip()
+            else:
+                raw = str(raw_content or "").strip()
             parsed = _parse_json_object(raw)
             final_prompt = str(parsed.get("prompt") or "").strip()
             suggested_ar = str(parsed.get("suggested_aspect_ratio") or "").strip()
