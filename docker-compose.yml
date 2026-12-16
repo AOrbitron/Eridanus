@@ -26,7 +26,8 @@ services:
       TZ: Asia/Shanghai
 
   eridanus:
-    image: crpi-3gef5glpjhp2r3tx.cn-hangzhou.personal.cr.aliyuncs.com/sorahub/eridanus-docker:latest
+    # 官方 Docker Hub 镜像；国内网络拉取缓慢时可替换为镜像加速地址（如 docker.1ms.run/laisizhe112/eridanus:latest）
+    image: laisizhe112/eridanus:latest
     container_name: eridanus
     ports:
       - "5007:5007"
