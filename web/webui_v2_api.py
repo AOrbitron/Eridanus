@@ -58,6 +58,15 @@ WEBQQ_CACHE_DB = os.path.join(DB_DIR, "webqq_cache.db")
 GROUP_MSG_DB = os.path.join(DB_DIR, "group_messages.db")
 DYNAMIC_SCHEDULES_DB = os.path.join(DB_DIR, "dynamic_schedules.db")
 USER_MGMT_DB = os.path.join(DB_DIR, "user_management.db")
+IMPRESSION_DB = os.path.join(DB_DIR, "impression_store.db")
+RAG_MEMORY_DB = os.path.join(DB_DIR, "mai_rag_memory.db")
+REPO_FONT_DIR = os.path.join(REPO_ROOT, "framework_common", "manshuo_draw", "data", "fort")
+ALLOWED_REPO_FONTS = {
+    "LXGWWenKai-Regular.ttf",
+    "LXGWWenKai-Medium.ttf",
+    "LXGWWenKai-Bold.ttf",
+    "LXGWWenKaiMono-Medium.ttf",
+}
 
 VIRTUAL_GROUP_IDS = {879886836, 222222, 111111}
 ALLOWED_MFACE_EXTS = {".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
@@ -3120,6 +3129,9 @@ def register_webui_v2_routes(
     def api_ops_update():
         body = request.get_json(silent=True) or {}
         source_idx = int(body.get("source_idx", 0))
+        if source_idx < 0 or source_idx >= len(repo_sources):
+            source_idx = 0
+        source_url = repo_sources[source_idx] if repo_sources else ""
         auto_restart = bool(body.get("auto_restart", False))
 
         with _update_state_lock:
@@ -3129,7 +3141,9 @@ def register_webui_v2_routes(
                 {
                     "running": True,
                     "status": "running",
-                    "logs": [f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 开始智能拉取更新（源 #{source_idx}）..."],
+                    "logs": [
+                        f"[{datetime.datetime.now().strftime('%H:%M:%S')}] 开始智能拉取更新（源 #{source_idx + 1} · {source_url}）..."
+                    ],
                     "started_at": time.time(),
                     "finished_at": None,
                     "detail": "",
@@ -3141,14 +3155,17 @@ def register_webui_v2_routes(
                 sys.path.insert(0, REPO_ROOT)
                 from tool import execute_smart_update
 
-                ok, detail = execute_smart_update(source_idx=source_idx, non_interactive=True)
+                status_code, detail = execute_smart_update(source_idx=source_idx, non_interactive=True)
+                ok = str(status_code).upper() in ("SUCCESS", "UP_TO_DATE", "TRUE")
                 with _update_state_lock:
-                    _update_state["logs"].append(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {detail}")
+                    _update_state["logs"].append(
+                        f"[{datetime.datetime.now().strftime('%H:%M:%S')}] [{status_code}] {detail}"
+                    )
                     _update_state["running"] = False
                     _update_state["status"] = "success" if ok else "failed"
                     _update_state["finished_at"] = time.time()
                     _update_state["detail"] = str(detail)
-                if ok and auto_restart:
+                if str(status_code).upper() == "SUCCESS" and auto_restart:
                     time.sleep(2.0)
                     from tool import restart_bot_process
                     restart_bot_process()
@@ -3330,5 +3347,435 @@ def register_webui_v2_routes(
             return jsonify({"message": f"已批量更新 {len(ids)} 位用户的权限等级为 {permission}"})
         except Exception as e:
             return jsonify({"error": f"批量修改失败: {e}"}), 500
+
+    # ==========================================
+    # O. Repository Font Serving (LXGW WenKai — Zero Auth, Long Browser Cache)
+    # ==========================================
+    @app.route("/api/fonts/<path:filename>", methods=["GET"])
+    def api_repo_font(filename):
+        base = os.path.basename(str(filename or "").strip())
+        if base not in ALLOWED_REPO_FONTS:
+            return jsonify({"error": "Font not found"}), 404
+        fpath = os.path.join(REPO_FONT_DIR, base)
+        if not os.path.isfile(fpath):
+            return jsonify({"error": "Font file missing"}), 404
+        resp = send_file(fpath, mimetype="font/ttf")
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return resp
+
+    # ==========================================
+    # P. Core Reply User Profile ("我的信息": Slots + Impression + RAG Facts)
+    # ==========================================
+    def _read_core_profile_flags() -> Dict[str, bool]:
+        flags = {"core_enabled": True, "enable_memory_slots": True, "enable_impression": True, "enable_rag": True}
+        try:
+            core_path = os.path.join(REPO_ROOT, "run", "core_reply", "config.yaml")
+            if os.path.isfile(core_path):
+                with open(core_path, "r", encoding="utf-8") as f:
+                    cc = _make_yaml().load(f) or {}
+                flags["core_enabled"] = bool(cc.get("enable", True))
+                ctx = cc.get("context") or {}
+                flags["enable_memory_slots"] = bool(ctx.get("enable_memory_slots", True))
+                flags["enable_impression"] = bool(ctx.get("enable_impression", True))
+            rag_path = os.path.join(REPO_ROOT, "run", "core_reply", "rag.yaml")
+            if os.path.isfile(rag_path):
+                with open(rag_path, "r", encoding="utf-8") as f:
+                    rc = _make_yaml().load(f) or {}
+                flags["enable_rag"] = bool((rc.get("rag") or rc).get("enable", True))
+        except Exception:
+            pass
+        return flags
+
+    @app.route("/api/usermgr/core_list", methods=["GET"])
+    @auth_decorator
+    def api_usermgr_core_list():
+        current = max(1, int(request.args.get("current", 1)))
+        page_size = max(1, min(int(request.args.get("pageSize", 20)), 100))
+        q = str(request.args.get("q") or request.args.get("user_id") or "").strip().lower()
+        sort_by = str(request.args.get("sortBy") or "permission")
+        sort_order = "asc" if str(request.args.get("sortOrder") or "desc").lower() == "asc" else "desc"
+
+        users_map: Dict[str, Dict[str, Any]] = {}
+        # 1. 基础档案（user_management.db）
+        if os.path.isfile(USER_MGMT_DB):
+            try:
+                conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                for r in conn.execute("SELECT * FROM users").fetchall():
+                    uid = str(r["user_id"])
+                    signed_raw = r["signed_days"] or "[]"
+                    try:
+                        s_arr = json.loads(signed_raw) if isinstance(signed_raw, str) else []
+                        signed_cnt = len(s_arr) if isinstance(s_arr, list) else 0
+                    except Exception:
+                        signed_cnt = 0
+                    users_map[uid] = {
+                        "user_id": int(r["user_id"]),
+                        "nickname": str(r["nickname"] or ""),
+                        "card": str(r["card"] or ""),
+                        "sex": str(r["sex"] or "0"),
+                        "age": int(r["age"] or 0),
+                        "city": str(r["city"] or ""),
+                        "permission": int(r["permission"] or 0),
+                        "signed_days_count": signed_cnt,
+                        "registration_date": str(r["registration_date"] or ""),
+                        "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=100",
+                        "slots_count": 0,
+                        "has_impression": False,
+                        "impression_preview": "",
+                        "rag_facts_count": 0,
+                        "in_user_db": True,
+                    }
+                conn.close()
+            except Exception:
+                pass
+
+        # 2. Slots 记忆槽位 + Impression 用户印象（impression_store.db）
+        if os.path.isfile(IMPRESSION_DB):
+            try:
+                conn = sqlite3.connect(f"file:{IMPRESSION_DB}?mode=ro", uri=True, timeout=3.0)
+                for owner_id, cnt in conn.execute(
+                    "SELECT owner_id, COUNT(*) FROM memory_slots WHERE owner_type='user' AND TRIM(content) != '' GROUP BY owner_id"
+                ).fetchall():
+                    uid = str(owner_id)
+                    if not uid.isdigit():
+                        continue
+                    if uid not in users_map:
+                        users_map[uid] = {
+                            "user_id": int(uid),
+                            "nickname": f"用户{uid}",
+                            "card": "",
+                            "sex": "0",
+                            "age": 0,
+                            "city": "",
+                            "permission": 0,
+                            "signed_days_count": 0,
+                            "registration_date": "",
+                            "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=100",
+                            "slots_count": 0,
+                            "has_impression": False,
+                            "impression_preview": "",
+                            "rag_facts_count": 0,
+                            "in_user_db": False,
+                        }
+                    users_map[uid]["slots_count"] = int(cnt or 0)
+
+                for k, v in conn.execute("SELECT key, value FROM kv_store WHERE key LIKE 'imp:%' AND key NOT LIKE 'imp:group:%'").fetchall():
+                    uid = str(k)[4:].strip()
+                    val = str(v or "").strip()
+                    if not uid.isdigit() or not val:
+                        continue
+                    if uid not in users_map:
+                        users_map[uid] = {
+                            "user_id": int(uid),
+                            "nickname": f"用户{uid}",
+                            "card": "",
+                            "sex": "0",
+                            "age": 0,
+                            "city": "",
+                            "permission": 0,
+                            "signed_days_count": 0,
+                            "registration_date": "",
+                            "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=100",
+                            "slots_count": 0,
+                            "has_impression": False,
+                            "impression_preview": "",
+                            "rag_facts_count": 0,
+                            "in_user_db": False,
+                        }
+                    users_map[uid]["has_impression"] = True
+                    users_map[uid]["impression_preview"] = val[:80]
+                conn.close()
+            except Exception:
+                pass
+
+        # 3. RAG 活跃用户事实计数（mai_rag_memory.db）
+        if os.path.isfile(RAG_MEMORY_DB):
+            try:
+                conn = sqlite3.connect(f"file:{RAG_MEMORY_DB}?mode=ro", uri=True, timeout=3.0)
+                for tid, cnt in conn.execute(
+                    "SELECT target_id, COUNT(*) FROM memories WHERE fact_type='fact' AND ended IS NULL AND target_id IS NOT NULL AND TRIM(target_id) != '' GROUP BY target_id"
+                ).fetchall():
+                    uid = str(tid).strip()
+                    if not uid.isdigit():
+                        continue
+                    if uid not in users_map:
+                        users_map[uid] = {
+                            "user_id": int(uid),
+                            "nickname": f"用户{uid}",
+                            "card": "",
+                            "sex": "0",
+                            "age": 0,
+                            "city": "",
+                            "permission": 0,
+                            "signed_days_count": 0,
+                            "registration_date": "",
+                            "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=100",
+                            "slots_count": 0,
+                            "has_impression": False,
+                            "impression_preview": "",
+                            "rag_facts_count": 0,
+                            "in_user_db": False,
+                        }
+                    users_map[uid]["rag_facts_count"] = int(cnt or 0)
+                conn.close()
+            except Exception:
+                pass
+
+        items = list(users_map.values())
+        if q:
+            items = [
+                u for u in items
+                if q in str(u["user_id"])
+                or q in u["nickname"].lower()
+                or q in u["card"].lower()
+                or q in u["city"].lower()
+                or q in u["impression_preview"].lower()
+            ]
+
+        key_map = {
+            "permission": lambda u: (u["permission"], u["slots_count"] + u["rag_facts_count"], u["signed_days_count"]),
+            "signed_days": lambda u: (u["signed_days_count"], u["permission"]),
+            "slots_count": lambda u: (u["slots_count"], 1 if u["has_impression"] else 0, u["rag_facts_count"]),
+            "rag_facts_count": lambda u: (u["rag_facts_count"], u["slots_count"]),
+            "user_id": lambda u: u["user_id"],
+        }
+        sort_fn = key_map.get(sort_by, key_map["permission"])
+        items.sort(key=sort_fn, reverse=(sort_order == "desc"))
+
+        total = len(items)
+        start = (current - 1) * page_size
+        page_items = items[start:start + page_size]
+
+        return jsonify({
+            "data": page_items,
+            "total": total,
+            "current": current,
+            "pageSize": page_size,
+            "core_flags": _read_core_profile_flags(),
+            "stats": {
+                "total_users": total,
+                "with_slots": sum(1 for u in users_map.values() if u["slots_count"] > 0),
+                "with_impression": sum(1 for u in users_map.values() if u["has_impression"]),
+                "with_rag": sum(1 for u in users_map.values() if u["rag_facts_count"] > 0),
+            },
+        })
+
+    @app.route("/api/usermgr/profile_detail", methods=["GET"])
+    @auth_decorator
+    def api_usermgr_profile_detail():
+        uid_str = str(request.args.get("user_id") or "").strip()
+        if not uid_str.isdigit():
+            return jsonify({"error": "无效的 user_id"}), 400
+        uid_int = int(uid_str)
+
+        basic: Dict[str, Any] = {
+            "user_id": uid_int,
+            "nickname": f"用户{uid_str}",
+            "card": "",
+            "sex": "0",
+            "age": 0,
+            "city": "",
+            "permission": 0,
+            "signed_days_count": 0,
+            "registration_date": "",
+            "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid_str}&s=100",
+            "legacy_portrait": "",
+            "legacy_portrait_time": "",
+            "legacy_token_record": 0,
+            "in_user_db": False,
+        }
+        if os.path.isfile(USER_MGMT_DB):
+            try:
+                conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                r = conn.execute("SELECT * FROM users WHERE user_id=?", (uid_int,)).fetchone()
+                if r:
+                    try:
+                        s_arr = json.loads(r["signed_days"] or "[]")
+                        s_cnt = len(s_arr) if isinstance(s_arr, list) else 0
+                    except Exception:
+                        s_cnt = 0
+                    basic.update({
+                        "nickname": str(r["nickname"] or ""),
+                        "card": str(r["card"] or ""),
+                        "sex": str(r["sex"] or "0"),
+                        "age": int(r["age"] or 0),
+                        "city": str(r["city"] or ""),
+                        "permission": int(r["permission"] or 0),
+                        "signed_days_count": s_cnt,
+                        "registration_date": str(r["registration_date"] or ""),
+                        "legacy_portrait": str(r["user_portrait"] or ""),
+                        "legacy_portrait_time": str(r["portrait_update_time"] or ""),
+                        "legacy_token_record": int(r["ai_token_record"] or 0),
+                        "in_user_db": True,
+                    })
+                conn.close()
+            except Exception:
+                pass
+
+        slots: List[Dict[str, Any]] = []
+        impression = {"content": "", "updated_at": 0}
+        if os.path.isfile(IMPRESSION_DB):
+            try:
+                conn = sqlite3.connect(f"file:{IMPRESSION_DB}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                for r in conn.execute(
+                    "SELECT slot_id, category, content, updated_at FROM memory_slots WHERE owner_type='user' AND owner_id=? ORDER BY slot_id ASC",
+                    (uid_str,),
+                ).fetchall():
+                    if str(r["content"] or "").strip():
+                        slots.append({
+                            "slot_id": int(r["slot_id"]),
+                            "category": str(r["category"] or ""),
+                            "content": str(r["content"] or ""),
+                            "updated_at": int(r["updated_at"] or 0),
+                        })
+                ir = conn.execute("SELECT value, updated_at FROM kv_store WHERE key=?", (f"imp:{uid_str}",)).fetchone()
+                if ir:
+                    impression = {"content": str(ir["value"] or ""), "updated_at": int(ir["updated_at"] or 0)}
+                conn.close()
+            except Exception:
+                pass
+
+        rag_facts: List[Dict[str, Any]] = []
+        if os.path.isfile(RAG_MEMORY_DB):
+            try:
+                conn = sqlite3.connect(f"file:{RAG_MEMORY_DB}?mode=ro", uri=True, timeout=3.0)
+                conn.row_factory = sqlite3.Row
+                seen_texts: Set[str] = set()
+                for r in conn.execute(
+                    """
+                    SELECT id, scope, category, text, created, target_name
+                    FROM memories
+                    WHERE fact_type='fact' AND ended IS NULL AND (target_id=? OR user_id=?)
+                    ORDER BY created DESC LIMIT 200
+                    """,
+                    (uid_str, uid_str),
+                ).fetchall():
+                    txt = str(r["text"] or "").strip()
+                    if not txt or txt in seen_texts:
+                        continue
+                    seen_texts.add(txt)
+                    rag_facts.append({
+                        "id": int(r["id"]),
+                        "scope": str(r["scope"] or ""),
+                        "category": str(r["category"] or ""),
+                        "text": txt,
+                        "created": float(r["created"] or 0.0),
+                        "target_name": str(r["target_name"] or ""),
+                    })
+                conn.close()
+            except Exception:
+                pass
+
+        return jsonify({
+            "basic": basic,
+            "core_flags": _read_core_profile_flags(),
+            "slots": slots,
+            "impression": impression,
+            "rag_facts": rag_facts,
+        })
+
+    @app.route("/api/usermgr/impression/save", methods=["POST"])
+    @auth_decorator
+    def api_usermgr_impression_save():
+        body = request.get_json(silent=True) or {}
+        uid = str(body.get("user_id") or "").strip()
+        content = str(body.get("content") or "").strip()
+        if not uid.isdigit():
+            return jsonify({"error": "无效的 user_id"}), 400
+        try:
+            conn = sqlite3.connect(IMPRESSION_DB, timeout=5.0)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+            )
+            key = f"imp:{uid}"
+            if content:
+                conn.execute(
+                    "INSERT INTO kv_store(key, value, updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                    (key, content, int(time.time())),
+                )
+            else:
+                conn.execute("DELETE FROM kv_store WHERE key=?", (key,))
+            conn.commit()
+            conn.close()
+            return jsonify({"message": "用户印象已保存" if content else "用户印象已清空"})
+        except Exception as e:
+            return jsonify({"error": f"保存印象失败: {e}"}), 500
+
+    @app.route("/api/usermgr/slot/save", methods=["POST"])
+    @auth_decorator
+    def api_usermgr_slot_save():
+        body = request.get_json(silent=True) or {}
+        uid = str(body.get("user_id") or "").strip()
+        slot_id = body.get("slot_id")
+        category = str(body.get("category") or "").strip()
+        content = str(body.get("content") or "").strip()
+        if not uid.isdigit() or slot_id is None:
+            return jsonify({"error": "参数不完整"}), 400
+        try:
+            conn = sqlite3.connect(IMPRESSION_DB, timeout=5.0)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_slots (
+                    owner_type TEXT NOT NULL, owner_id TEXT NOT NULL, slot_id INTEGER NOT NULL,
+                    category TEXT NOT NULL DEFAULT '', content TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (owner_type, owner_id, slot_id)
+                )
+                """
+            )
+            if content:
+                conn.execute(
+                    """
+                    INSERT INTO memory_slots(owner_type, owner_id, slot_id, category, content, updated_at)
+                    VALUES('user', ?, ?, ?, ?, ?)
+                    ON CONFLICT(owner_type, owner_id, slot_id)
+                    DO UPDATE SET category=excluded.category, content=excluded.content, updated_at=excluded.updated_at
+                    """,
+                    (uid, int(slot_id), category, content, int(time.time())),
+                )
+            else:
+                conn.execute("DELETE FROM memory_slots WHERE owner_type='user' AND owner_id=? AND slot_id=?", (uid, int(slot_id)))
+            conn.commit()
+            conn.close()
+            return jsonify({"message": f"记忆槽位 #{slot_id} 已更新"})
+        except Exception as e:
+            return jsonify({"error": f"保存槽位失败: {e}"}), 500
+
+    @app.route("/api/usermgr/slot/delete", methods=["POST"])
+    @auth_decorator
+    def api_usermgr_slot_delete():
+        body = request.get_json(silent=True) or {}
+        uid = str(body.get("user_id") or "").strip()
+        slot_id = body.get("slot_id")
+        if not uid.isdigit() or slot_id is None:
+            return jsonify({"error": "参数不完整"}), 400
+        try:
+            conn = sqlite3.connect(IMPRESSION_DB, timeout=5.0)
+            conn.execute("DELETE FROM memory_slots WHERE owner_type='user' AND owner_id=? AND slot_id=?", (uid, int(slot_id)))
+            conn.commit()
+            conn.close()
+            return jsonify({"message": f"记忆槽位 #{slot_id} 已删除"})
+        except Exception as e:
+            return jsonify({"error": f"删除槽位失败: {e}"}), 500
+
+    @app.route("/api/usermgr/rag_fact/delete", methods=["POST"])
+    @auth_decorator
+    def api_usermgr_rag_fact_delete():
+        body = request.get_json(silent=True) or {}
+        fact_id = body.get("id")
+        if fact_id is None:
+            return jsonify({"error": "缺少记忆条目 ID"}), 400
+        try:
+            conn = sqlite3.connect(RAG_MEMORY_DB, timeout=5.0)
+            conn.execute("UPDATE memories SET ended=? WHERE id=?", (time.time(), int(fact_id)))
+            conn.commit()
+            conn.close()
+            return jsonify({"message": "该条 RAG 记忆事实已移除"})
+        except Exception as e:
+            return jsonify({"error": f"移除失败: {e}"}), 500
 
     return _attach_bot_hooks

@@ -69,12 +69,12 @@ if pip_main is not None and pypi_source:
         pass
 
 SOURCES = [
-    "https://github.com/avilliai/Eridanus.git",
+    "https://github.com/AOrbitron/Eridanus.git",
     "https://gitcode.com/faasf/Eridanus.git",
-    "https://github.akams.cn/https://github.com/avilliai/Eridanus.git",
-    "https://mirror.ghproxy.com/https://github.com/avilliai/Eridanus",
-    "https://ghfast.top/https://github.com/avilliai/Eridanus.git",
-    "https://gh.llkk.cc/https://github.com/avilliai/Eridanus.git"
+    "https://github.akams.cn/https://github.com/AOrbitron/Eridanus.git",
+    "https://mirror.ghproxy.com/https://github.com/AOrbitron/Eridanus.git",
+    "https://ghfast.top/https://github.com/AOrbitron/Eridanus.git",
+    "https://gh.llkk.cc/https://github.com/AOrbitron/Eridanus.git",
 ]
 
 YAML_BACKUP_DIR = os.path.join("temp", "yaml_backup")

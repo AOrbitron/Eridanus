@@ -78,14 +78,44 @@ except Exception:
 logger.info(f"Git path: {git_path}")
 
 # 默认用户信息
+_DEFAULT_ACCOUNT = "eridanus"
+_DEFAULT_PASSWORD_HASH = "f6074ac37e2f8825367d9ae118a523abf16924a86414242ae921466db1e84583"
+
 user_info = {
     # webUI默认账户密码
-    "account": "eridanus",
-    "password": "f6074ac37e2f8825367d9ae118a523abf16924a86414242ae921466db1e84583",
+    "account": _DEFAULT_ACCOUNT,
+    "password": _DEFAULT_PASSWORD_HASH,
     # 机器人好友和群聊数量
     "friends": 0,
     "groups": 0,
 }
+
+
+def _is_default_credentials() -> bool:
+    """只要密码仍为初始默认 eridanus，即判定为未修改默认凭据。"""
+    return str(user_info.get("password") or "") == _DEFAULT_PASSWORD_HASH
+
+
+def _load_user_info_from_disk():
+    """从 ./user_info.yaml 加载持久化账号信息，确保独立启动与 start_webui 均读取真实凭据。"""
+    try:
+        if os.path.isfile("./user_info.yaml"):
+            with open("./user_info.yaml", "r", encoding="utf-8") as f:
+                yf = create_yaml_parser().load(f) or {}
+            if isinstance(yf, dict):
+                if yf.get("account"):
+                    user_info["account"] = yf["account"]
+                if yf.get("password"):
+                    user_info["password"] = yf["password"]
+                if "friends" in yf:
+                    user_info["friends"] = yf["friends"]
+                if "groups" in yf:
+                    user_info["groups"] = yf["groups"]
+    except Exception:
+        pass
+
+
+_load_user_info_from_disk()
 
 # ip白名单，白名单不需要登录，便于不看文档的用户和远程开发调试使用
 # 出于安全考虑，release不再使用,仅用于调试
@@ -138,15 +168,19 @@ auth_info = _load_auth_sessions()
 
 # 会话有效时长，秒数为单位
 auth_duration = 720000
-# 可用的git源
-REPO_SOURCES = [
-    "https://ghfast.top/https://github.com/avilliai/Eridanus.git",
-    "https://mirror.ghproxy.com/https://github.com/avilliai/Eridanus",
-    "https://github.moeyy.xyz/https://github.com/avilliai/Eridanus",
-    "https://github.com/avilliai/Eridanus.git",
-    "https://gh.llkk.cc/https://github.com/avilliai/Eridanus.git",
-    "https://gitclone.com/github.com/avilliai/Eridanus.git"
+# 可用的git源（首选 GitHub 官方源，其次 GitCode 镜像源，与 tool.py 保持单一真源同步）
+_DEFAULT_REPO_SOURCES = [
+    "https://github.com/AOrbitron/Eridanus.git",
+    "https://gitcode.com/faasf/Eridanus.git",
+    "https://github.akams.cn/https://github.com/AOrbitron/Eridanus.git",
+    "https://mirror.ghproxy.com/https://github.com/AOrbitron/Eridanus.git",
+    "https://ghfast.top/https://github.com/AOrbitron/Eridanus.git",
+    "https://gh.llkk.cc/https://github.com/AOrbitron/Eridanus.git",
 ]
+try:
+    from tool import SOURCES as REPO_SOURCES
+except Exception:
+    REPO_SOURCES = list(_DEFAULT_REPO_SOURCES)
 
 
 # 配置文件路径
@@ -411,10 +445,25 @@ def _disable_cache(response):
     return response
 
 
+@app.before_request
+def guard_high_privilege_with_default_creds():
+    """若仍使用默认密码 eridanus，后端直接锁定 WebQQ 高权限接口，防止暴露公网被直接调用。"""
+    if request.path.startswith("/api/webqq/") and _is_default_credentials():
+        return jsonify({
+            "error": "检测到当前仍在使用默认 WebUI 密码，出于安全保护已暂停 WebQQ 接口，请先修改账户密码",
+            "code": "DEFAULT_CREDENTIALS_BLOCKED",
+        }), 428
+
+
 @app.after_request
 def set_cache_headers(response):
-    """为静态资源设置一年缓存，同时排除 API 和入口页面。"""
+    """为静态资源与仓库字体设置长期缓存，同时排除动态 API 和入口页面。"""
     path = request.path
+    if path.startswith("/api/fonts/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        response.headers.pop("Pragma", None)
+        response.headers.pop("Expires", None)
+        return response
     if path.startswith("/api/") or path in {"/api", "/", "/index.html"}:
         return _disable_cache(response)
 
@@ -649,7 +698,11 @@ def login():
         auth_expires = int(time.time() + auth_duration)  # 生成过期时间
         auth_info[auth_token] = auth_expires  # 加入字典
         _save_auth_sessions()
-        resp = make_response(jsonify({"message": "登录成功", "auth_token": auth_token}))
+        resp = make_response(jsonify({
+            "message": "登录成功",
+            "auth_token": auth_token,
+            "must_change_password": _is_default_credentials(),
+        }))
         resp.set_cookie("auth_token", auth_token)
         resp.set_cookie("auth_expires", str(auth_expires))
         return resp
@@ -683,15 +736,27 @@ def profile():
     global user_info
     global auth_info
     if request.method == 'GET':
-        return jsonify({"account": user_info['account']})
+        return jsonify({
+            "account": user_info['account'],
+            "must_change_password": _is_default_credentials(),
+            "is_default_account": user_info.get("account") == _DEFAULT_ACCOUNT,
+        })
     elif request.method == 'POST':
         data = request.get_json() or {}
+        next_account = str(data.get("account") or "").strip()
+        next_password = str(data.get("password") or "").strip()
+
+        if _is_default_credentials() and not next_password:
+            return jsonify({"error": "当前仍为默认密码，请务必设置新密码"}), 400
+        if next_password and next_password == _DEFAULT_PASSWORD_HASH:
+            return jsonify({"error": "新密码不能继续使用默认密码 eridanus"}), 400
+
         changed = False
-        if data.get("account"):
-            user_info["account"] = data["account"]
+        if next_account:
+            user_info["account"] = next_account
             changed = True
-        if data.get("password"):
-            user_info["password"] = data["password"]
+        if next_password:
+            user_info["password"] = next_password
             changed = True
         if changed:
             with open(user_file, 'w', encoding="utf-8") as file:
