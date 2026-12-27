@@ -662,13 +662,17 @@ def login():
 @app.route("/api/logout", methods=['GET', 'POST'])
 def logout():
     global auth_info
-    recv_token = request.cookies.get('auth_token')
+    recv_token, _ = _extract_server_auth_token()
     try:
-        del auth_info[recv_token]
-        _save_auth_sessions()
-        # logger.server("用户登出")
-        return jsonify({"message": "退出登录成功"})
-    except:
+        if recv_token and recv_token in auth_info:
+            del auth_info[recv_token]
+            _save_auth_sessions()
+            resp = make_response(jsonify({"message": "退出登录成功"}))
+            resp.delete_cookie("auth_token")
+            resp.delete_cookie("auth_expires")
+            return resp
+        return jsonify({"error": "登录信息无效"})
+    except Exception:
         return jsonify({"error": "登录信息无效"})
 
 
@@ -681,15 +685,19 @@ def profile():
     if request.method == 'GET':
         return jsonify({"account": user_info['account']})
     elif request.method == 'POST':
-        data = request.get_json()
-        logger.server(data)
-        if data["account"]:
+        data = request.get_json() or {}
+        changed = False
+        if data.get("account"):
             user_info["account"] = data["account"]
-        if data["password"]:
+            changed = True
+        if data.get("password"):
             user_info["password"] = data["password"]
+            changed = True
+        if changed:
             with open(user_file, 'w', encoding="utf-8") as file:
                 create_yaml_parser().dump(user_info, file)
         auth_info = {}  # 清空登录信息
+        _save_auth_sessions()
         return jsonify({"message": "账户信息修改成功，请重新登录"})
 
 
@@ -988,27 +996,27 @@ def get_music():
 @auth
 def get_history():
     try:
-        start = int(request.args.get("start"))
-        end = int(request.args.get("end"))
-        result = asyncio.run(get_msg(start,end))
+        start = int(request.args.get("start", 0))
+        end = int(request.args.get("end", 200))
+        result = asyncio.run(get_msg(start, end))
         return jsonify({"data": result})
     except Exception as e:
-        return jsonify({"error":e})
+        return jsonify({"error": str(e)}), 500
 
 # 删除历史聊天记录
-@app.route("/api/chat/del_history", methods=["POST","GET"])
+@app.route("/api/chat/del_history", methods=["POST", "GET"])
 @auth
 def del_history():
     try:
-        # 带msg_id就是删除特定id聊天记录。应当返回一个数组。不该用args，要换成json。多选bubble还没有实现，等antd x更新(todo)
-        msg_id = request.args.get("msg_id")
+        body = request.get_json(silent=True) or {}
+        msg_id = request.args.get("msg_id") or body.get("msg_id")
         if msg_id:
             asyncio.run(delete_specified_msg(msg_id))
         else:
             asyncio.run(delete_all_msg())
         return jsonify({"message": "删除成功"})
     except Exception as e:
-        return jsonify({"error":e})
+        return jsonify({"error": str(e)}), 500
 
 # 重启服务器
 @app.route("/api/tools/restart", methods=["GET"])
@@ -1081,7 +1089,7 @@ def update_menu():
         else:
             return jsonify({"error": "菜单保存失败"})
     except Exception as e:
-        return jsonify({"error":e})
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/api/tools/export_yaml", methods=["GET"])
 @auth
@@ -1157,6 +1165,12 @@ def import_yaml():
         return jsonify({"message": "导入成功"})
     except Exception as e:
         return jsonify({"error": str(e)})
+
+# 首页入口交给 React 前端处理
+@app.route("/", methods=["GET"])
+def serve_root():
+    response = send_from_directory(app.static_folder, 'index.html')
+    return _disable_cache(response)
 
 # API 返回 JSON 404，其余路由交给 React 前端处理。
 @app.errorhandler(404)
@@ -2000,10 +2014,45 @@ except Exception as e:
     logger.warning(f"Live2D /live2dchat 注册失败（不影响 WebUI）：{e}")
 
 
+# WebUI v2 扩展后端路由（协议遥测 / WebQQ / 动态 /models / 人设卡 / 实时日志 / 数据库 CRUD / QZone / 定时计划 / Mface / 沙箱 / 运维）
+_attach_v2_bot_hooks = None
+try:
+    from webui_v2_api import register_webui_v2_routes
+    _attach_v2_bot_hooks = register_webui_v2_routes(
+        app=app,
+        auth_decorator=auth,
+        yaml_files_map=YAML_FILES,
+        yaml_save_lock=yaml_save_lock,
+        extract_comments_fn=extract_comments,
+        upload_folder=UPLOAD_FOLDER,
+        repo_sources=REPO_SOURCES,
+    )
+    logger.server("🔧 WebUI v2 扩展后端接口已注册")
+except Exception as e:
+    logger.warning(f"WebUI v2 扩展接口注册失败（不影响原版 WebUI）：{e}")
+
+
 # 启动webUI
-def start_webui(bot=None, config=None):
+def start_webui(
+    bot=None,
+    config=None,
+    primary_bot=None,
+    plugin_manager_getter=None,
+    reload_plugins_fn=None,
+    dual_manager_getter=None,
+):
     app.config["WEBUI_BOT"] = bot
     app.config["WEBUI_CONFIG"] = config
+    app.config["PRIMARY_BOT"] = primary_bot
+    app.config["PLUGIN_MANAGER_GETTER"] = plugin_manager_getter
+    app.config["RELOAD_PLUGINS_FN"] = reload_plugins_fn
+    app.config["DUAL_MANAGER_GETTER"] = dual_manager_getter
+
+    if callable(_attach_v2_bot_hooks) and primary_bot is not None:
+        try:
+            _attach_v2_bot_hooks(app)
+        except Exception as e:
+            logger.warning(f"WebUI v2 主 Bot 监听钩子挂载失败：{e}")
 
     # 初始化用户登录信息
     try:

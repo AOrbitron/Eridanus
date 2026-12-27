@@ -89,7 +89,14 @@ if config.common_config.basic_config["webui"]["enable"]:
             # 确保 WebUI 模块可以从 webui_dir 加载
             bot1.logger.info(f"WebUI 线程：启动 WebUI，模块路径 {webui_dir}")
             from web.server_new import start_webui
-            start_webui(bot2, config)
+            start_webui(
+                bot2,
+                config,
+                primary_bot=bot1,
+                plugin_manager_getter=lambda: plugin_manager,
+                reload_plugins_fn=reload_all_plugins,
+                dual_manager_getter=lambda: dual_manager,
+            )
         except Exception as e:
             bot1.logger.error(f"WebUI 线程：启动 WebUI 失败：{e}")
             traceback.print_exc()

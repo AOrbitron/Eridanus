@@ -38,7 +38,52 @@ from run.core_reply.service.skill_loader import SkillLoader
 
 
 
-# 角色卡解析支持 txt / json
+# 角色卡解析支持 txt / json / png (Chara V2/V3)
+
+def _extract_png_chara_payload(path: str) -> Optional[Dict[str, Any]]:
+    """读取 PNG 角色卡 tEXt/iTXt 中的 chara / ccv3 base64 JSON 元数据。"""
+    import base64
+    import struct
+    try:
+        with open(path, "rb") as f:
+            sig = f.read(8)
+            if sig != b"\x89PNG\r\n\x1a\n":
+                return None
+            found: Dict[str, str] = {}
+            while True:
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                length, chunk_type = struct.unpack(">I4s", hdr)
+                data = f.read(length)
+                f.read(4)  # CRC
+                if chunk_type == b"tEXt":
+                    sep = data.find(b"\x00")
+                    if sep != -1:
+                        key = data[:sep].decode("latin1", errors="ignore").lower()
+                        if key in ("chara", "ccv3"):
+                            found[key] = data[sep + 1:].decode("latin1", errors="ignore")
+                elif chunk_type == b"iTXt":
+                    sep = data.find(b"\x00")
+                    if sep != -1:
+                        key = data[:sep].decode("latin1", errors="ignore").lower()
+                        if key in ("chara", "ccv3"):
+                            rest = data[sep + 1:]
+                            if len(rest) >= 2 and rest[0] == 0:
+                                parts = rest[2:].split(b"\x00", 2)
+                                if len(parts) == 3:
+                                    found[key] = parts[2].decode("utf-8", errors="ignore")
+                elif chunk_type == b"IEND":
+                    break
+            raw_b64 = found.get("ccv3") or found.get("chara")
+            if not raw_b64:
+                return None
+            decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
+            obj = json.loads(decoded)
+            return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
 
 def _load_chara_file(chara_file: str) -> Optional[str]:
 
@@ -74,15 +119,28 @@ def _load_chara_file(chara_file: str) -> Optional[str]:
 
             if isinstance(data, dict):
 
-                desc = data.get("description") or data.get("personality") or data.get("system_prompt", "")
-
-                scenario = data.get("scenario", "")
-
+                inner = data.get("data") if isinstance(data.get("data"), dict) else data
+                desc = inner.get("system_prompt") or inner.get("description") or inner.get("personality") or ""
+                scenario = inner.get("scenario", "")
                 return f"{desc}\n{scenario}".strip()
 
             print(f"加载到角色{chara_file}")
 
             return str(data)
+
+        elif ext == ".png":
+
+            card = _extract_png_chara_payload(path)
+            if isinstance(card, dict):
+                inner = card.get("data") if isinstance(card.get("data"), dict) else card
+                parts = []
+                for field in ("name", "system_prompt", "description", "personality", "scenario", "mes_example"):
+                    val = str(inner.get(field) or "").strip()
+                    if val:
+                        parts.append(val)
+                if parts:
+                    print(f"加载到 PNG 角色卡 {chara_file}")
+                    return "\n\n".join(parts).strip()
 
     except Exception:
 
@@ -112,9 +170,34 @@ class PromptBuilder:
 
         self._chara_file: str = pcfg.get("chara_file", "").strip()
 
+        self._chara_mtime: float = self._get_chara_mtime(self._chara_file)
+
         self._chara_content: Optional[str] = _load_chara_file(self._chara_file)
 
         self.skill_loader = SkillLoader(config)
+
+    @staticmethod
+    def _get_chara_mtime(chara_file: str) -> float:
+        if not chara_file:
+            return 0.0
+        try:
+            return os.path.getmtime(os.path.join("data", "system", "chara", chara_file))
+        except OSError:
+            return 0.0
+
+    def _sync_persona_config(self) -> None:
+        try:
+            pcfg = self.cfg.core_reply.config.get("persona", {}) or {}
+        except Exception:
+            return
+        self._name_override = str(pcfg.get("name", "") or "").strip()
+        self._system_template = str(pcfg.get("system_prompt", "") or "")
+        next_file = str(pcfg.get("chara_file", "") or "").strip()
+        next_mtime = self._get_chara_mtime(next_file)
+        if next_file != self._chara_file or next_mtime != self._chara_mtime:
+            self._chara_file = next_file
+            self._chara_mtime = next_mtime
+            self._chara_content = _load_chara_file(next_file)
 
 
 
@@ -189,6 +272,7 @@ class PromptBuilder:
         - recent_speaker_impressions: 最近发言者的印象列表（向后兼容）
         - recent_speaker_memories: 最近发言者的记忆列表（支持槽位特征或主观印象）
         """
+        self._sync_persona_config()
         if self._chara_content:
             base = self._chara_content
         else:

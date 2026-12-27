@@ -47,8 +47,10 @@ class LLMClient:
 
         if custom_llm_cfg is not None:
             lcfg = custom_llm_cfg
+            self._uses_custom_cfg = True
         else:
             lcfg = core_lcfg
+            self._uses_custom_cfg = False
         self.provider: str = lcfg.get("provider", "openai").lower()
 
         # 是否在底层使用流式请求防超时
@@ -141,6 +143,7 @@ class LLMClient:
         发送对话请求。
         不论内部是否使用流式传输防止网关超时，对外统一返回最终合并好的纯文本 (str)。
         """
+        self._sync_runtime_llm_config()
         should_stream = self.use_stream if stream is None else stream
 
         while True:
@@ -152,6 +155,33 @@ class LLMClient:
             except LLMResponseError as e:
                 logger.warning("Discarded upstream response (%s); retrying in 1 second", e)
                 await asyncio.sleep(1)
+
+    def _sync_runtime_llm_config(self) -> None:
+        """从内存 YAMLManager 同步 provider / model / base_url，支持 WebUI 模型快切免重启生效。"""
+        if getattr(self, "_uses_custom_cfg", False):
+            return
+        try:
+            if hasattr(self.cfg, "core_reply") and hasattr(self.cfg.core_reply, "config"):
+                lcfg = self.cfg.core_reply.config.get("llm", {}) or {}
+            elif isinstance(self.cfg, dict):
+                lcfg = self.cfg.get("llm", {}) or {}
+            else:
+                return
+            next_provider = str(lcfg.get("provider", self.provider) or self.provider).lower()
+            if next_provider:
+                self.provider = next_provider
+            oa = lcfg.get("openai", {}) or {}
+            if oa.get("model"):
+                self._oa_model = str(oa["model"])
+            if oa.get("base_url"):
+                self._oa_base_url = str(oa["base_url"]).rstrip("/")
+            gm = lcfg.get("gemini", {}) or {}
+            if gm.get("model"):
+                self._gm_model = str(gm["model"])
+            if gm.get("base_url"):
+                self._gm_base_url = str(gm["base_url"]).rstrip("/")
+        except Exception:
+            pass
 
     # ==================================================================
     # 流式 (Stream) 执行引擎 (内部消费生成器，合并后返回)
