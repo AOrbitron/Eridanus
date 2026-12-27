@@ -850,7 +850,8 @@ def _serialize_components_to_segments(components: Any) -> Tuple[List[Dict[str, A
 
 
 def _extract_png_chara_meta(path: str) -> Dict[str, Any]:
-    """解析 PNG 角色卡中嵌入的 chara / ccv3 元数据（用于卡片预览）。"""
+    """解析 PNG 角色卡中嵌入的 chara / ccv3 元数据（支持 tEXt / zTXt / iTXt 压缩与未压缩块）。"""
+    import zlib
     try:
         with open(path, "rb") as f:
             if f.read(8) != b"\x89PNG\r\n\x1a\n":
@@ -867,23 +868,42 @@ def _extract_png_chara_meta(path: str) -> Dict[str, Any]:
                     sep = data.find(b"\x00")
                     if sep != -1:
                         k = data[:sep].decode("latin1", errors="ignore").lower()
-                        if k in ("chara", "ccv3"):
+                        if "chara" in k or k == "ccv3":
                             found[k] = data[sep + 1:].decode("latin1", errors="ignore")
+                elif ctype == b"zTXt":
+                    sep = data.find(b"\x00")
+                    if sep != -1 and len(data) > sep + 2:
+                        k = data[:sep].decode("latin1", errors="ignore").lower()
+                        if "chara" in k or k == "ccv3":
+                            try:
+                                found[k] = zlib.decompress(data[sep + 2:]).decode("utf-8", errors="ignore")
+                            except Exception:
+                                pass
                 elif ctype == b"iTXt":
                     sep = data.find(b"\x00")
                     if sep != -1:
                         k = data[:sep].decode("latin1", errors="ignore").lower()
-                        if k in ("chara", "ccv3"):
+                        if "chara" in k or k == "ccv3":
                             rest = data[sep + 1:]
-                            if len(rest) >= 2 and rest[0] == 0:
+                            if len(rest) >= 2:
+                                comp_flag = rest[0]
                                 parts = rest[2:].split(b"\x00", 2)
                                 if len(parts) == 3:
-                                    found[k] = parts[2].decode("utf-8", errors="ignore")
+                                    raw_b = parts[2]
+                                    if comp_flag == 1:
+                                        try:
+                                            raw_b = zlib.decompress(raw_b)
+                                        except Exception:
+                                            continue
+                                    found[k] = raw_b.decode("utf-8", errors="ignore")
                 elif ctype == b"IEND":
                     break
-            raw = found.get("ccv3") or found.get("chara")
+            raw = (found.get("ccv3") or found.get("chara") or next(iter(found.values()), "")).strip()
             if not raw:
                 return {}
+            pad = (-len(raw)) % 4
+            if pad:
+                raw += "=" * pad
             obj = json.loads(base64.b64decode(raw).decode("utf-8", errors="replace"))
             inner = obj.get("data") if isinstance(obj.get("data"), dict) else obj
             return {

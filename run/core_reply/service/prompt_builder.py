@@ -38,12 +38,13 @@ from run.core_reply.service.skill_loader import SkillLoader
 
 
 
-# 角色卡解析支持 txt / json / png (Chara V2/V3)
+# 角色卡解析支持 txt / json / png (兼容旧版 SillyTavern V1 / V2 / V3 角色卡)
 
 def _extract_png_chara_payload(path: str) -> Optional[Dict[str, Any]]:
-    """读取 PNG 角色卡 tEXt/iTXt 中的 chara / ccv3 base64 JSON 元数据。"""
+    """读取 PNG 角色卡 tEXt / zTXt / iTXt（含压缩）中的 chara / ccv3 base64 JSON 元数据。"""
     import base64
     import struct
+    import zlib
     try:
         with open(path, "rb") as f:
             sig = f.read(8)
@@ -61,28 +62,90 @@ def _extract_png_chara_payload(path: str) -> Optional[Dict[str, Any]]:
                     sep = data.find(b"\x00")
                     if sep != -1:
                         key = data[:sep].decode("latin1", errors="ignore").lower()
-                        if key in ("chara", "ccv3"):
+                        if "chara" in key or key == "ccv3":
                             found[key] = data[sep + 1:].decode("latin1", errors="ignore")
+                elif chunk_type == b"zTXt":
+                    sep = data.find(b"\x00")
+                    if sep != -1 and len(data) > sep + 2:
+                        key = data[:sep].decode("latin1", errors="ignore").lower()
+                        if "chara" in key or key == "ccv3":
+                            try:
+                                raw = zlib.decompress(data[sep + 2:])
+                                found[key] = raw.decode("utf-8", errors="ignore")
+                            except Exception:
+                                pass
                 elif chunk_type == b"iTXt":
                     sep = data.find(b"\x00")
                     if sep != -1:
                         key = data[:sep].decode("latin1", errors="ignore").lower()
-                        if key in ("chara", "ccv3"):
+                        if "chara" in key or key == "ccv3":
                             rest = data[sep + 1:]
-                            if len(rest) >= 2 and rest[0] == 0:
+                            if len(rest) >= 2:
+                                comp_flag = rest[0]
                                 parts = rest[2:].split(b"\x00", 2)
                                 if len(parts) == 3:
-                                    found[key] = parts[2].decode("utf-8", errors="ignore")
+                                    payload_bytes = parts[2]
+                                    if comp_flag == 1:
+                                        try:
+                                            payload_bytes = zlib.decompress(payload_bytes)
+                                        except Exception:
+                                            continue
+                                    found[key] = payload_bytes.decode("utf-8", errors="ignore")
                 elif chunk_type == b"IEND":
                     break
-            raw_b64 = found.get("ccv3") or found.get("chara")
+            raw_b64 = found.get("ccv3") or found.get("chara") or next(iter(found.values()), "")
             if not raw_b64:
                 return None
+            # 补齐 base64 padding，兼容非严格导出的旧酒馆卡
+            raw_b64 = raw_b64.strip()
+            pad = (-len(raw_b64)) % 4
+            if pad:
+                raw_b64 += "=" * pad
             decoded = base64.b64decode(raw_b64).decode("utf-8", errors="replace")
             obj = json.loads(decoded)
             return obj if isinstance(obj, dict) else None
     except Exception:
         return None
+
+
+def _format_chara_card_dict(card: Dict[str, Any]) -> str:
+    """将 V1 / V2 / V3 角色卡字典结构化转换为自然语言人设提示词（含启用的世界书条目）。"""
+    inner = card.get("data") if isinstance(card.get("data"), dict) else card
+    parts: List[str] = []
+    name = str(inner.get("name") or "").strip()
+    if name:
+        parts.append(f"角色名：{name}")
+    for field, label in (
+        ("system_prompt", ""),
+        ("description", "角色设定"),
+        ("personality", "性格特征"),
+        ("scenario", "背景情境"),
+        ("mes_example", "对话示例"),
+        ("post_history_instructions", "补充约束"),
+    ):
+        val = str(inner.get(field) or "").strip()
+        if val:
+            parts.append(f"【{label}】\n{val}" if label else val)
+
+    # 兼容 V2/V3 角色卡内嵌 character_book（世界书）
+    cbook = inner.get("character_book")
+    if isinstance(cbook, dict):
+        entries = cbook.get("entries")
+        if isinstance(entries, dict):
+            entries = list(entries.values())
+        if isinstance(entries, list):
+            wb_lines = []
+            for ent in entries:
+                if not isinstance(ent, dict):
+                    continue
+                if ent.get("enabled") is False:
+                    continue
+                content = str(ent.get("content") or "").strip()
+                if content:
+                    wb_lines.append(content)
+            if wb_lines:
+                parts.append("【世界书设定】\n" + "\n".join(wb_lines[:20]))
+    return "\n\n".join(parts).strip()
 
 
 def _load_chara_file(chara_file: str) -> Optional[str]:
@@ -118,11 +181,10 @@ def _load_chara_file(chara_file: str) -> Optional[str]:
                 data = json.load(f)
 
             if isinstance(data, dict):
-
-                inner = data.get("data") if isinstance(data.get("data"), dict) else data
-                desc = inner.get("system_prompt") or inner.get("description") or inner.get("personality") or ""
-                scenario = inner.get("scenario", "")
-                return f"{desc}\n{scenario}".strip()
+                formatted = _format_chara_card_dict(data)
+                if formatted:
+                    print(f"加载到 JSON 角色卡 {chara_file}")
+                    return formatted
 
             print(f"加载到角色{chara_file}")
 
@@ -132,15 +194,10 @@ def _load_chara_file(chara_file: str) -> Optional[str]:
 
             card = _extract_png_chara_payload(path)
             if isinstance(card, dict):
-                inner = card.get("data") if isinstance(card.get("data"), dict) else card
-                parts = []
-                for field in ("name", "system_prompt", "description", "personality", "scenario", "mes_example"):
-                    val = str(inner.get(field) or "").strip()
-                    if val:
-                        parts.append(val)
-                if parts:
+                formatted = _format_chara_card_dict(card)
+                if formatted:
                     print(f"加载到 PNG 角色卡 {chara_file}")
-                    return "\n\n".join(parts).strip()
+                    return formatted
 
     except Exception:
 
@@ -176,6 +233,11 @@ class PromptBuilder:
 
         self.skill_loader = SkillLoader(config)
 
+        # trigger_llm 触发时的回复约束配置
+        tlcfg = config.core_reply.config.get("trigger_llm", {}) or {}
+        self.trigger_max_chars: int = int(tlcfg.get("reply_max_chars", 60))
+        self.trigger_max_segments: int = int(tlcfg.get("reply_max_segments", 2))
+
     @staticmethod
     def _get_chara_mtime(chara_file: str) -> float:
         if not chara_file:
@@ -187,7 +249,9 @@ class PromptBuilder:
 
     def _sync_persona_config(self) -> None:
         try:
-            pcfg = self.cfg.core_reply.config.get("persona", {}) or {}
+            core_cfg = self.cfg.core_reply.config
+            pcfg = core_cfg.get("persona", {}) or {}
+            tlcfg = core_cfg.get("trigger_llm", {}) or {}
         except Exception:
             return
         self._name_override = str(pcfg.get("name", "") or "").strip()
@@ -198,16 +262,11 @@ class PromptBuilder:
             self._chara_file = next_file
             self._chara_mtime = next_mtime
             self._chara_content = _load_chara_file(next_file)
-
-
-
-        # trigger_llm 触发时的回复约束配置
-
-        tlcfg = config.core_reply.config.get("trigger_llm", {})
-
-        self.trigger_max_chars: int = int(tlcfg.get("reply_max_chars", 60))
-
-        self.trigger_max_segments: int = int(tlcfg.get("reply_max_segments", 2))
+        try:
+            self.trigger_max_chars = int(tlcfg.get("reply_max_chars", self.trigger_max_chars))
+            self.trigger_max_segments = int(tlcfg.get("reply_max_segments", self.trigger_max_segments))
+        except Exception:
+            pass
 
 
 
@@ -292,6 +351,14 @@ class PromptBuilder:
             mood=mood,
             group_name=group_name,
         )
+        # 兼容 SillyTavern 旧版 PNG / JSON 角色卡中的 {{char}} / {{user}} 占位符
+        if "{{" in prompt:
+            prompt = (
+                prompt.replace("{{char}}", bot_name)
+                .replace("{{CHAR}}", bot_name)
+                .replace("{{user}}", user_name)
+                .replace("{{USER}}", user_name)
+            )
 
         # ---- 动态注入衣橱视觉与绘图规则 ----
         try:
