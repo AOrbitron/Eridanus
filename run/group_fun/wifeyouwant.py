@@ -44,8 +44,30 @@ CATEGORIES_MAPPING = {
     'dog': '舔狗日记'
 }
 
+_active_scheduler = None
+
+
+def plugin_cleanup():
+    """插件卸载/热重载时关闭后台定时调度器并释放临时缓存，防止僵尸线程累积。"""
+    global _active_scheduler
+    if _active_scheduler is not None:
+        try:
+            _active_scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        _active_scheduler = None
+    try:
+        last_messages.clear()
+    except Exception:
+        pass
+    try:
+        membercheck.clear()
+    except Exception:
+        pass
+
+
 def main(bot, config):
-    global last_messages, membercheck, filepath
+    global last_messages, membercheck, filepath, _active_scheduler
 
     # 使用有限大小的双端队列
     last_messages = {}
@@ -54,6 +76,14 @@ def main(bot, config):
         os.makedirs(filepath)
 
     membercheck = {}
+
+    # 若热重载前存在旧调度器，先关闭避免泄漏线程与闭包引用
+    if _active_scheduler is not None:
+        try:
+            _active_scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        _active_scheduler = None
 
     # 启动定时清理任务
     scheduler = BackgroundScheduler()
@@ -89,6 +119,7 @@ def main(bot, config):
             bot.logger.error(f"内存清理失败: {e}")
     scheduler.add_job(cleanup_memory, trigger=CronTrigger(minute=0))  # 每小时清理一次
     scheduler.start()
+    _active_scheduler = scheduler
 
     async def fetch_today_wife_image():
         cfg = config.group_fun.config["today_wife"]
@@ -103,89 +134,84 @@ def main(bot, config):
 
     @bot.on(GroupMessageEvent)
     async def today_wife(event: GroupMessageEvent):
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            if not event.pure_text.startswith("今") or not config.group_fun.config["today_wife"]["今日老婆"]:
-                return
+        if not event.pure_text.startswith("今") or not config.group_fun.config["today_wife"]["今日老婆"]:
+            return
 
-            if ('今日' in str(event.pure_text) or '今天' in str(event.pure_text)) and '老婆' in str(event.pure_text):
-                bot.logger.info("今日老婆开启！")
+        if ('今日' in str(event.pure_text) or '今天' in str(event.pure_text)) and '老婆' in str(event.pure_text):
+            bot.logger.info("今日老婆开启！")
 
-                if '张' in str(event.pure_text) or '个' in str(event.pure_text) or '位' in str(event.pure_text):
-                    cmList = []
-                    context = str(event.pure_text)
-                    name_id_number = re.search(r'\d+', context)
-                    if name_id_number:
-                        number = int(name_id_number.group())
-                        if number > 5:
-                            await bot.send(event, '数量过多，渣男！！！！')
-                            return
+            if '张' in str(event.pure_text) or '个' in str(event.pure_text) or '位' in str(event.pure_text):
+                cmList = []
+                context = str(event.pure_text)
+                name_id_number = re.search(r'\d+', context)
+                number = int(name_id_number.group()) if name_id_number else 1
+                if number > 5:
+                    await bot.send(event, '数量过多，渣男！！！！')
+                    return
 
-                    # 批量处理图片，避免多次创建临时文件
-                    for i in range(number):
-                        try:
-                            response = await fetch_today_wife_image()
-                            temp_path = f'{filepath}/today_wife_{i}.jpg'
-                            save_image_response(response, temp_path)
-                            bot.logger.info(f"api获取到第{i + 1}个老婆！")
-                            cmList.append(Node(content=[Image(file=temp_path)]))
-                        except Exception as e:
-                            bot.logger.error(f"获取图片失败: {e}")
-                            continue
-
-                    if cmList:
-                        cmList.append(Node(content=[Text(f'漫朔今日老婆图床地址：https://web.manshuo.ink/today-wife')]))
-                        await bot.send(event, cmList)
-
-                    # 清理临时文件
-                    for i in range(number):
-                        temp_path = f'{filepath}/today_wife_{i}.jpg'
-                        try:
-                            if os.path.exists(temp_path):
-                                os.remove(temp_path)
-                        except Exception:
-                            pass
-                else:
+                # 批量处理图片，避免多次创建临时文件
+                for i in range(number):
                     try:
                         response = await fetch_today_wife_image()
-                        img_path = f'{filepath}/today_wife.jpg'
-                        save_image_response(response, img_path)
-                        await bot.send(event, Image(file=img_path))
-
-                        # 清理临时文件
-                        try:
-                            if os.path.exists(img_path):
-                                os.remove(img_path)
-                        except Exception:
-                            pass
+                        temp_path = f'{filepath}/today_wife_{i}.jpg'
+                        save_image_response(response, temp_path)
+                        bot.logger.info(f"api获取到第{i + 1}个老婆！")
+                        cmList.append(Node(content=[Image(file=temp_path)]))
                     except Exception as e:
-                        bot.logger.error(f"获取今日老婆失败: {e}")
+                        bot.logger.error(f"获取图片失败: {e}")
+                        continue
+
+                if cmList:
+                    cmList.append(Node(content=[Text(f'漫朔今日老婆图床地址：https://web.manshuo.ink/today-wife')]))
+                    await bot.send(event, cmList)
+
+                # 清理临时文件
+                for i in range(number):
+                    temp_path = f'{filepath}/today_wife_{i}.jpg'
+                    try:
+                        if os.path.exists(temp_path):
+                            os.remove(temp_path)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    response = await fetch_today_wife_image()
+                    img_path = f'{filepath}/today_wife.jpg'
+                    save_image_response(response, img_path)
+                    await bot.send(event, Image(file=img_path))
+
+                    # 清理临时文件
+                    try:
+                        if os.path.exists(img_path):
+                            os.remove(img_path)
+                    except Exception:
+                        pass
+                except Exception as e:
+                    bot.logger.error(f"获取今日老婆失败: {e}")
 
 
     @bot.on(GroupMessageEvent)
     async def api_collect(event: GroupMessageEvent):
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            flag = 0
-            url = None
-            text = str(event.pure_text)
-            
-            if text in WORDS_MAPPING:
-                category = WORDS_MAPPING[text]
-                flag = 1
-                bot.logger.info(CATEGORIES_MAPPING[category])
-                if category == 'dog':
-                    url = 'https://openapi.dwo.cc/api/dog'
-                else:
-                    url = f'https://openapi.dwo.cc/api/yi?api={category}&type=json'
-            
-            if flag == 1 and url:
-                try:
-                    response = await client.get(url)
-                    data = response.json()
-                    context = data['data'] if 'data' in data else data['text']
-                    await bot.send(event, context)
-                except Exception as e:
-                    bot.logger.error(f"API请求失败: {e}")
-                    await bot.send(event, 'api出错了喵')
+        text = str(event.pure_text)
+        if text not in WORDS_MAPPING:
+            return
+
+        category = WORDS_MAPPING[text]
+        bot.logger.info(CATEGORIES_MAPPING[category])
+        if category == 'dog':
+            url = 'https://openapi.dwo.cc/api/dog'
+        else:
+            url = f'https://openapi.dwo.cc/api/yi?api={category}&type=json'
+
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.get(url)
+                data = response.json()
+            context = data['data'] if 'data' in data else data['text']
+            await bot.send(event, context)
+        except Exception as e:
+            bot.logger.error(f"API请求失败: {e}")
+            await bot.send(event, 'api出错了喵')
 
 
     @bot.on(GroupMessageEvent)

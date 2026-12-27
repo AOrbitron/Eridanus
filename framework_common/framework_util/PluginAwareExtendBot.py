@@ -783,18 +783,23 @@ class PluginManager:
                              f"{plugin['event_handlers']}个处理器")
         return full_test
     async def start_memory_monitoring(self, interval: int = 300):
-        """启动定期内存监控 (默认5分钟间隔)"""
+        """启动定期内存监控与轻量回收 (默认5分钟间隔)"""
 
         async def memory_monitor_task():
+            from framework_common.utils.memory_trim import trim_process_memory
             while True:
                 try:
                     await asyncio.sleep(interval)
-                    #self.log_memory_report()
 
-                    # 检查是否有内存泄漏风险
-                    report = self.get_memory_usage_report()
-                    if report['current_memory']['rss'] > 500:  # 超过500MB
-                        self.logger.warning("内存使用过高，建议检查插件!")
+                    # 定期执行缓存裁剪 + SQLite shrink_memory + GC + Linux malloc_trim(0)
+                    # 在事件循环线程执行，确保与主线程持有的 SQLite 连接（如 MilkyAdapter）线程安全
+                    trim_res = trim_process_memory(bot=self.bot, logger=self.logger)
+                    rss = trim_res.get("rss_mb")
+                    if rss is None:
+                        report = self.get_memory_usage_report()
+                        rss = (report.get("current_memory") or {}).get("rss", 0)
+                    if rss and rss > 500:  # 超过500MB
+                        self.logger.warning(f"内存使用较高 ({rss:.1f} MB)，已执行自动回收，建议检查插件状态!")
 
                 except Exception as e:
                     self.logger.error(f"内存监控任务出错: {e}")
@@ -936,8 +941,8 @@ class PluginManager:
             self._clear_plugin_modules_from_cache(plugin_name)
 
             # 强制垃圾回收
-            import gc
-            gc.collect()
+            from framework_common.utils.memory_trim import trim_process_memory
+            trim_process_memory(bot=self.bot, logger=self.logger)
 
             # 重新导入模块
             spec = importlib.util.spec_from_file_location(module_name, init_file_path)
@@ -1303,8 +1308,8 @@ class PluginManager:
 
             self.logger.info(f"插件 {plugin_name} 已卸载，清理了 {handler_count} 个事件处理器")
 
-            import gc
-            gc.collect()
+            from framework_common.utils.memory_trim import trim_process_memory
+            trim_process_memory(bot=self.bot, logger=self.logger)
 
         except Exception as e:
             self.logger.error(f"卸载插件 {plugin_name} 失败: {str(e)}")
@@ -1408,13 +1413,18 @@ class PluginManager:
         except Exception as e:
             self.logger.debug(f"清理importlib缓存时出错: {e}")
 
-        # 强制垃圾回收
+        # 强制垃圾回收并归还空闲堆内存
         collected = 0
         for i in range(3):
             round_collected = gc.collect()
             collected += round_collected
             if round_collected == 0:
                 break
+        try:
+            from framework_common.utils.memory_trim import _malloc_trim
+            _malloc_trim()
+        except Exception:
+            pass
 
         self.logger.info(f"核清理完成: 清理了 {cleared_count} 个模块，回收了 {collected} 个对象")
 

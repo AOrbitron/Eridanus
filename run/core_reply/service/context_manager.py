@@ -40,6 +40,8 @@ class SQLitePersistence:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA cache_size=-2000")
+        self._conn.execute("PRAGMA temp_store=FILE")
         self._conn.execute("""
             CREATE TABLE IF NOT EXISTS kv_store (
                 key   TEXT PRIMARY KEY,
@@ -72,6 +74,12 @@ class SQLitePersistence:
             "SELECT key FROM kv_store WHERE key LIKE ? ESCAPE '\\'", (sql_pattern,)
         ).fetchall()
         return [row[0] for row in rows]
+
+    def shrink_memory(self) -> None:
+        try:
+            self._conn.execute("PRAGMA shrink_memory")
+        except Exception:
+            pass
 
     def close(self) -> None:
         self._conn.close()
@@ -804,6 +812,13 @@ class ContextManager:
     def clear_global_memory(self) -> None:
         self.memory_slots.clear_all_global_slots()
         self._imp_delete(self._global_memory_key())
+
+    def trim_memory(self) -> None:
+        """释放 ContextManager 持有的 SQLite 页缓存。"""
+        if hasattr(self, "memory_slots") and hasattr(self.memory_slots, "shrink_memory"):
+            self.memory_slots.shrink_memory()
+        self._ctx_sqlite.shrink_memory()
+        self._imp_sqlite.shrink_memory()
 
     def close(self) -> None:
         if hasattr(self, "memory_slots"):

@@ -968,7 +968,9 @@ class TelegramAdapter:
         raw_message_str = " ".join(raw_parts).strip()
 
         now_ms = int(time.time() * 1000)
-        # 记录 OneBot message_id 与 TG message_id 映射
+        # 记录 OneBot message_id 与 TG message_id 映射（限容 4096，防止长期挂机无限膨胀）
+        if len(self.msg_id_to_tg) >= 4096:
+            self.msg_id_to_tg.pop(next(iter(self.msg_id_to_tg)), None)
         self.msg_id_to_tg[now_ms] = {
             "tg_message_id": tg_msg_id,
             "chat_id": chat_id

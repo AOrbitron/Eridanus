@@ -7,6 +7,7 @@
 """
 import asyncio
 import hashlib
+import heapq
 import json
 import math
 import re
@@ -140,6 +141,20 @@ class EpisodeRetrieval:
     def _init_retrieval(self):
         self._query_cache: Dict[str, Tuple[float, np.ndarray]] = {}
 
+    def _prune_query_cache(self, now: Optional[float] = None, cache_ttl: Optional[float] = None) -> int:
+        """清理过期的 Query Embedding 缓存条目，避免长期驻留内存。"""
+        cache = getattr(self, "_query_cache", None)
+        if not cache:
+            return 0
+        now_ts = time.time() if now is None else now
+        if cache_ttl is None:
+            cfg = getattr(self, "cfg", None) or {}
+            cache_ttl = float((cfg.get("retrieval") or {}).get("query_cache_seconds", 300.0))
+        expired = [k for k, (ts, _) in list(cache.items()) if (now_ts - ts) >= cache_ttl]
+        for k in expired:
+            cache.pop(k, None)
+        return len(expired)
+
     async def _get_query_vectors(
         self,
         texts: List[str],
@@ -153,6 +168,9 @@ class EpisodeRetrieval:
         missing_indices: List[int] = []
         missing_texts: List[str] = []
 
+        if len(self._query_cache) > max_cache_size // 2:
+            self._prune_query_cache(now=now, cache_ttl=cache_ttl)
+
         for idx, text in enumerate(texts):
             if not text:
                 continue
@@ -160,6 +178,8 @@ class EpisodeRetrieval:
             if cached and (now - cached[0]) < cache_ttl:
                 results[idx] = cached[1]
             else:
+                if cached is not None:
+                    self._query_cache.pop(text, None)
                 missing_indices.append(idx)
                 missing_texts.append(text)
 
@@ -170,6 +190,8 @@ class EpisodeRetrieval:
             vectors = await asyncio.wait_for(self._embed(missing_texts, is_query=True), timeout=timeout)
             for idx, text, vec in zip(missing_indices, missing_texts, vectors):
                 results[idx] = vec
+                if len(self._query_cache) >= max_cache_size:
+                    self._prune_query_cache(now=now, cache_ttl=cache_ttl)
                 if len(self._query_cache) >= max_cache_size:
                     oldest_k = min(self._query_cache.keys(), key=lambda k: self._query_cache[k][0])
                     self._query_cache.pop(oldest_k, None)
@@ -572,97 +594,201 @@ class EpisodeRetrieval:
                 )
 
         # -------------------------------------------------------------
-        # 3. 双路语义召回 + BM25 混合匹配 + 时间衰减融合排序
+        # 3. 流式双路语义召回 + 零切片 BM25 混合匹配 + 时间衰减融合排序
+        #    - 流式 fetchmany(256) 扫描并即时丢弃 vector BLOB 与原文，避免全表 fetchall()
+        #      与 SQLite TEMP B-TREE 排序导致的数百 MB 瞬时内存峰值；
+        #    - BM25 仅针对 query 词元做 C 级子串/边界计数，不构造整库 n-gram 列表与 Counter。
         # -------------------------------------------------------------
         top_candidates = []
         if query_text and (raw_vec is not None or ctx_vec is not None or plan.keywords):
             placeholders = ",".join("?" for _ in unique_scopes)
-            query_sql = f"""
-                SELECT id, scope, text, vector, created, ended, user_id, fact_type, category, target_id, target_name
+            scan_sql = f"""
+                SELECT id, text, vector, created, ended, fact_type, category, target_id
                 FROM memories
                 WHERE scope IN ({placeholders}) AND namespace=? AND vector IS NOT NULL
                   AND (COALESCE(fact_type, 'episode') = 'episode' OR ended IS NULL)
-                ORDER BY COALESCE(ended, created) DESC
             """
             params = list(unique_scopes) + [self._namespace]
-            rows = self._run_db(lambda db: db.execute(query_sql, params).fetchall())
 
-            if rows:
-                bm25_weight = float(cfg.get("bm25_weight", 0.20))
-                recency_weight = float(cfg.get("recency_weight", 0.10))
-                half_life_days = float(cfg.get("recency_half_life_days", 30.0))
-                bm25_rescue_min = float(cfg.get("bm25_rescue_threshold", 0.45))
+            bm25_weight = float(cfg.get("bm25_weight", 0.20))
+            recency_weight = float(cfg.get("recency_weight", 0.10))
+            half_life_days = float(cfg.get("recency_half_life_days", 30.0))
+            bm25_rescue_min = float(cfg.get("bm25_rescue_threshold", 0.45))
 
-                # BM25 词袋：优先使用原句词元，若有上下文扩展则补充额外词元
-                q_tokens = _tokenize_bm25(plan.original)
-                if plan.text and plan.text != plan.original:
-                    extra_tokens = [t for t in _tokenize_bm25(plan.text) if t not in q_tokens]
-                    q_tokens.extend(extra_tokens[:12])
-                docs_tokens = [_tokenize_bm25(row[2] or "") for row in rows]
-                bm25_scores = _compute_bm25_scores(q_tokens, docs_tokens)
+            # BM25 词袋：优先使用原句词元，若有上下文扩展则补充额外词元（去重并封顶防超大查询）
+            q_tokens = _tokenize_bm25(plan.original)
+            if plan.text and plan.text != plan.original:
+                q_seen = set(q_tokens)
+                extra_tokens = [t for t in _tokenize_bm25(plan.text) if t not in q_seen]
+                q_tokens.extend(extra_tokens[:12])
+            q_unique = list(dict.fromkeys(q_tokens))[:64]
+            q_matchers = [
+                (
+                    qi,
+                    qt,
+                    re.compile(rf"(?<![a-z0-9_.:-]){re.escape(qt)}(?![a-z0-9_.:-])")
+                    if qt.isascii()
+                    else None,
+                )
+                for qi, qt in enumerate(q_unique)
+            ]
 
-                # 双路向量相似度计算 + RRF 排名融合
-                raw_sims: List[float] = [0.0] * len(rows)
-                ctx_sims: List[float] = [0.0] * len(rows)
-                for idx, row in enumerate(rows):
-                    v_blob = row[3]
-                    if not v_blob:
-                        continue
-                    try:
-                        mem_vec = np.frombuffer(v_blob, dtype=np.float32)
-                        if raw_vec is not None:
-                            raw_sims[idx] = float(np.dot(raw_vec, mem_vec))
-                        if ctx_vec is not None:
-                            ctx_sims[idx] = float(np.dot(ctx_vec, mem_vec))
-                    except Exception:
-                        continue
+            raw_nbytes = raw_vec.nbytes if raw_vec is not None else 0
+            ctx_nbytes = ctx_vec.nbytes if ctx_vec is not None else 0
+            has_raw = raw_vec is not None
+            has_ctx = ctx_vec is not None
+            win_start, win_end = plan.window if plan.window else (None, None)
 
-                rrf_bonus: List[float] = [0.0] * len(rows)
-                if raw_vec is not None and ctx_vec is not None:
+            def _stream_scan_and_select(db):
+                cursor = db.execute(scan_sql, params)
+                n_docs = 0
+                total_dl = 0
+                df = [0] * len(q_unique)
+                # 仅保留极轻量的候选数值元组，绝不持有 vector BLOB 或整库原文
+                # (row_id, sim_r, sim_c, matched_tfs_tuple, dl, row_ts, is_fact)
+                candidates = []
+
+                try:
+                    while True:
+                        chunk = cursor.fetchmany(256)
+                        if not chunk:
+                            break
+                        for row_id, row_text, v_blob, created, ended, fact_type, row_cat, row_tid in chunk:
+                            n_docs += 1
+                            sim_r = 0.0
+                            sim_c = 0.0
+                            if v_blob:
+                                v_len = len(v_blob)
+                                if (has_raw and v_len == raw_nbytes) or (has_ctx and v_len == ctx_nbytes):
+                                    try:
+                                        mem_vec = np.frombuffer(v_blob, dtype=np.float32)
+                                        if has_raw and v_len == raw_nbytes:
+                                            sim_r = float(np.dot(raw_vec, mem_vec))
+                                        if has_ctx and v_len == ctx_nbytes:
+                                            sim_c = float(np.dot(ctx_vec, mem_vec))
+                                    except Exception:
+                                        sim_r = 0.0
+                                        sim_c = 0.0
+
+                            low = (row_text or "").lower()
+                            dl = len(low)
+                            total_dl += dl
+
+                            matched_tfs = None
+                            if q_matchers and dl > 0:
+                                tfs = []
+                                for qi, qt, pat in q_matchers:
+                                    if qt in low:
+                                        tf = len(pat.findall(low)) if pat is not None else low.count(qt)
+                                        if tf > 0:
+                                            df[qi] += 1
+                                            tfs.append((qi, tf))
+                                if tfs:
+                                    matched_tfs = tuple(tfs)
+
+                            # 剪枝：既不达语义阈值（双路均低于 min_sim）又无任何 BM25 词元命中，必被淘汰
+                            if sim_r < min_sim and sim_c < min_sim and matched_tfs is None:
+                                continue
+
+                            # 趁当前 chunk 原文在手，提前过滤非法/冲突/越权条目，避免污染 RRF 排名与占用候选池
+                            ft = fact_type or "episode"
+                            cat_s = row_cat or ""
+                            txt_s = (row_text or "").strip()
+                            tid_s = str(row_tid or "").strip()
+                            if ft == "fact":
+                                if (
+                                    tid_s in bot_ids
+                                    or is_bot_refusal_fact(txt_s)
+                                    or is_bot_attributed_alias_fact(txt_s, cat_s)
+                                ):
+                                    continue
+                                if _violates_master_alias(tid_s, txt_s, cat_s):
+                                    continue
+                            elif cat_s == "conflict" or is_conflict_refusal_episode(txt_s):
+                                continue
+
+                            row_ts = ended if ended is not None else created
+                            candidates.append((row_id, sim_r, sim_c, matched_tfs, dl, row_ts, ft == "fact"))
+                finally:
+                    cursor.close()
+
+                if not candidates:
+                    return []
+
+                # 精确计算双路 RRF（由于所有 sim >= min_sim 的记录均已在 candidates 中，排名与全表严格等价）
+                n_cand = len(candidates)
+                rrf_bonus = [0.0] * n_cand
+                if has_raw and has_ctx:
                     rrf_k = 60.0
-                    raw_order = sorted(range(len(rows)), key=lambda i: raw_sims[i], reverse=True)
-                    ctx_order = sorted(range(len(rows)), key=lambda i: ctx_sims[i], reverse=True)
-                    for rank, idx in enumerate(raw_order, 1):
-                        if raw_sims[idx] >= min_sim:
-                            rrf_bonus[idx] += 1.2 / (rrf_k + rank)
-                    for rank, idx in enumerate(ctx_order, 1):
-                        if ctx_sims[idx] >= min_sim:
-                            rrf_bonus[idx] += 0.8 / (rrf_k + rank)
+                    raw_eligible = [i for i in range(n_cand) if candidates[i][1] >= min_sim]
+                    raw_eligible.sort(key=lambda i: candidates[i][1], reverse=True)
+                    for rank, i in enumerate(raw_eligible, 1):
+                        rrf_bonus[i] += 1.2 / (rrf_k + rank)
 
-                scored = []
-                win_start, win_end = plan.window if plan.window else (None, None)
-                for idx, row in enumerate(rows):
-                    sim_r = raw_sims[idx]
-                    sim_c = ctx_sims[idx]
-                    # 当前句为主焦点，上下文路在隐含承接/弱匹配时兜底抬升
-                    sem_score = max(sim_r, sim_c * 0.96) if ctx_vec is not None else sim_r
-                    bm25_s = bm25_scores[idx]
+                    ctx_eligible = [i for i in range(n_cand) if candidates[i][2] >= min_sim]
+                    ctx_eligible.sort(key=lambda i: candidates[i][2], reverse=True)
+                    for rank, i in enumerate(ctx_eligible, 1):
+                        rrf_bonus[i] += 0.8 / (rrf_k + rank)
 
-                    # 未达语义阈值且无强关键词命中时过滤
+                # 基于全库 n_docs / avgdl / df 计算候选集的 Okapi BM25 得分
+                avgdl = total_dl / max(1, n_docs)
+                idf = [
+                    math.log(1.0 + (n_docs - d + 0.5) / (d + 0.5))
+                    for d in df
+                ]
+                bm25_k1 = 1.5
+                bm25_b = 0.75
+                bm25_k_norm = 3.0
+
+                scored_ids = []
+                for idx, (row_id, sim_r, sim_c, matched_tfs, dl, row_ts, is_fact) in enumerate(candidates):
+                    sem_score = max(sim_r, sim_c * 0.96) if has_ctx else sim_r
+                    bm25_s = 0.0
+                    if matched_tfs and dl > 0:
+                        norm_len = 1.0 - bm25_b + bm25_b * (dl / max(1e-9, avgdl))
+                        s = 0.0
+                        for qi, tf in matched_tfs:
+                            s += idf[qi] * (tf * (bm25_k1 + 1.0)) / (tf + bm25_k1 * norm_len)
+                        if s > 0.0:
+                            bm25_s = s / (s + bm25_k_norm)
+
                     if sem_score < min_sim and bm25_s < bm25_rescue_min:
                         continue
 
-                    row_ts = row[5] if row[5] is not None else row[4]
                     rec_s = _recency_score(row_ts, now, half_life_days=half_life_days)
-                    fact_type = row[7] or "episode"
-                    row_cat = row[8] or ""
-                    row_txt = (row[2] or "").strip()
-                    row_tid = str(row[9] or "").strip()
-                    if fact_type == "fact":
-                        if row_tid in bot_ids or is_bot_refusal_fact(row_txt) or is_bot_attributed_alias_fact(row_txt, row_cat):
-                            continue
-                        if _violates_master_alias(row_tid, row_txt, row_cat):
-                            continue
-                    if fact_type != "fact" and (row_cat == "conflict" or is_conflict_refusal_episode(row_txt)):
-                        continue
-                    eff_rec_weight = recency_weight if fact_type == "episode" else (recency_weight * 0.3)
-                    win_bonus = 0.20 if (win_start is not None and row_ts is not None and win_start <= row_ts <= win_end) else 0.0
+                    eff_rec_weight = (recency_weight * 0.3) if is_fact else recency_weight
+                    win_bonus = (
+                        0.20
+                        if (win_start is not None and row_ts is not None and win_start <= row_ts <= win_end)
+                        else 0.0
+                    )
+                    final_score = (
+                        sem_score
+                        + (2.0 * rrf_bonus[idx])
+                        + (bm25_weight * bm25_s)
+                        + (eff_rec_weight * rec_s)
+                        + win_bonus
+                    )
+                    scored_ids.append((final_score, float(row_ts or 0.0), row_id))
 
-                    final_score = sem_score + (2.0 * rrf_bonus[idx]) + (bm25_weight * bm25_s) + (eff_rec_weight * rec_s) + win_bonus
-                    scored.append((final_score, row))
+                if not scored_ids:
+                    return []
 
-                scored.sort(key=lambda x: x[0], reverse=True)
-                top_candidates = scored[:top_k]
+                winners = heapq.nlargest(top_k, scored_ids)
+                win_ids = [rid for _, _, rid in winners]
+                id_marks = ",".join("?" for _ in win_ids)
+                detail_rows = db.execute(
+                    f"""
+                    SELECT id, scope, text, NULL, created, ended, user_id, fact_type, category, target_id, target_name
+                    FROM memories
+                    WHERE id IN ({id_marks})
+                    """,
+                    win_ids,
+                ).fetchall()
+                row_by_id = {r[0]: r for r in detail_rows}
+                return [(score, row_by_id[rid]) for score, _, rid in winners if rid in row_by_id]
+
+            top_candidates = self._run_db(_stream_scan_and_select)
 
         # -------------------------------------------------------------
         # 4. 结构化分类与实体归并

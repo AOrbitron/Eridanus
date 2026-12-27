@@ -8,6 +8,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Mapping
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Union
@@ -101,6 +102,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
             self.knowledge = None
             self._cooldown = 0.0
             self._embedding_http_state = threading.local()
+            self._loop_http_clients: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, httpx.AsyncClient]" = weakref.WeakKeyDictionary()
             self._embedding_batch_limit = 0
             self._generation = 0
             self._bot_self_ids = set()
@@ -139,6 +141,8 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
                         isolation_level=None
                     )
                     conn.execute("PRAGMA busy_timeout=30000")
+                    conn.execute("PRAGMA cache_size=-4000")
+                    conn.execute("PRAGMA temp_store=FILE")
                     try:
                         conn.execute("PRAGMA journal_mode=WAL")
                         conn.execute("PRAGMA synchronous=NORMAL")
@@ -612,6 +616,62 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
                 raise RuntimeError("Database connection closed")
             return fn(self._db, *args, **kwargs)
 
+    async def _get_http_client(self, timeout: float = 30.0) -> httpx.AsyncClient:
+        """按事件循环复用有界 httpx.AsyncClient，避免每次请求重建 SSLContext 造成 C 堆膨胀。"""
+        loop = asyncio.get_running_loop()
+        clients = getattr(self, "_loop_http_clients", None)
+        if clients is None:
+            clients = weakref.WeakKeyDictionary()
+            self._loop_http_clients = clients
+        client = clients.get(loop)
+        if client is None or client.is_closed:
+            limits = httpx.Limits(
+                max_keepalive_connections=8,
+                max_connections=16,
+                keepalive_expiry=30.0,
+            )
+            client = httpx.AsyncClient(
+                timeout=timeout,
+                limits=limits,
+                trust_env=False,
+            )
+            clients[loop] = client
+        return client
+
+    async def _close_loop_http_client(self) -> None:
+        clients = getattr(self, "_loop_http_clients", None)
+        if not clients:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        client = clients.pop(loop, None)
+        if client is not None and not client.is_closed:
+            try:
+                await client.aclose()
+            except Exception:
+                pass
+
+    def trim_memory(self) -> None:
+        """释放 RAG SQLite 页缓存、过期查询向量缓存与陈旧归档缓冲区。"""
+        if hasattr(self, "_prune_query_cache"):
+            try:
+                self._prune_query_cache()
+            except Exception:
+                pass
+        if hasattr(self, "_prune_stale_buffers"):
+            try:
+                self._prune_stale_buffers()
+            except Exception:
+                pass
+        with self._lock:
+            if self._db is not None:
+                try:
+                    self._db.execute("PRAGMA shrink_memory")
+                except Exception:
+                    pass
+
     async def _embed(self, texts: List[str], is_query: bool = False) -> List[np.ndarray]:
         if not texts:
             return []
@@ -651,229 +711,240 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
         if state is not None:
             state.count = 0
 
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            _seq_len_re = re.compile(r"sequence too long[:\s]*(\d+)\s*>\s*(\d+)", re.IGNORECASE)
+        client = await self._get_http_client(timeout=timeout)
+        _seq_len_re = re.compile(r"sequence too long[:\s]*(\d+)\s*>\s*(\d+)", re.IGNORECASE)
 
-            def _is_context_length_error(status_code: int, body_text: str) -> bool:
-                if status_code not in (400, 413):
-                    return False
-                err = (body_text or "").lower()
-                return any(
-                    marker in err for marker in (
-                        'max context reached', 'maximum context length',
-                        'context length exceeded', 'too many tokens',
-                        'maximum number of tokens', 'input is too long',
-                        'sequence too long', 'exceeds maximum',
-                        'exceeds the maximum', 'token limit',
-                        '"code":8007', '"code": 8007',
-                    )
+        def _is_context_length_error(status_code: int, body_text: str) -> bool:
+            if status_code not in (400, 413):
+                return False
+            err = (body_text or "").lower()
+            return any(
+                marker in err for marker in (
+                    'max context reached', 'maximum context length',
+                    'context length exceeded', 'too many tokens',
+                    'maximum number of tokens', 'input is too long',
+                    'sequence too long', 'exceeds maximum',
+                    'exceeds the maximum', 'token limit',
+                    '"code":8007', '"code": 8007',
                 )
+            )
 
-            def _shrink_single_text(text_val: str, body_text: str) -> str:
-                cur_len = len(text_val)
-                if cur_len <= 128:
-                    return text_val
-                m = _seq_len_re.search(body_text or "")
-                if m:
-                    actual_tok, max_tok = int(m.group(1)), int(m.group(2))
-                    if actual_tok > max_tok > 0:
-                        ratio = max(0.25, min(0.85, (max_tok / actual_tok) * 0.85))
-                    else:
-                        ratio = 0.65
+        def _shrink_single_text(text_val: str, body_text: str) -> str:
+            cur_len = len(text_val)
+            if cur_len <= 128:
+                return text_val
+            m = _seq_len_re.search(body_text or "")
+            if m:
+                actual_tok, max_tok = int(m.group(1)), int(m.group(2))
+                if actual_tok > max_tok > 0:
+                    ratio = max(0.25, min(0.85, (max_tok / actual_tok) * 0.85))
                 else:
                     ratio = 0.65
-                new_len = max(128, min(cur_len - 1, int(cur_len * ratio)))
-                return text_val[:new_len]
+            else:
+                ratio = 0.65
+            new_len = max(128, min(cur_len - 1, int(cur_len * ratio)))
+            return text_val[:new_len]
 
-            async def request_batch(batch, single_shrink_retries=4):
-                nonlocal request_count
-                limit = getattr(self, '_embedding_batch_limit', 0)
-                if limit and len(batch) > limit:
-                    result = []
-                    for offset in range(0, len(batch), limit):
-                        result.extend(await request_batch(batch[offset:offset + limit], single_shrink_retries))
-                    return result
+        async def request_batch(batch, single_shrink_retries=4):
+            nonlocal request_count
+            limit = getattr(self, '_embedding_batch_limit', 0)
+            if limit and len(batch) > limit:
+                result = []
+                for offset in range(0, len(batch), limit):
+                    result.extend(await request_batch(batch[offset:offset + limit], single_shrink_retries))
+                return result
 
-                wire = dict(payload)
-                wire['text' if provider == 'cloudflare' else 'input'] = batch
-                request_count += 1
-                if state is not None:
-                    state.count = request_count
-                response = await client.post(url, headers=headers, json=wire)
-                if response.status_code != 200:
-                    context_error = _is_context_length_error(response.status_code, response.text)
-                    if context_error and len(batch) > 1:
-                        middle = len(batch) // 2
+            wire = dict(payload)
+            wire['text' if provider == 'cloudflare' else 'input'] = batch
+            request_count += 1
+            if state is not None:
+                state.count = request_count
+            response = await client.post(url, headers=headers, json=wire, timeout=timeout)
+            if response.status_code != 200:
+                context_error = _is_context_length_error(response.status_code, response.text)
+                if context_error and len(batch) > 1:
+                    middle = len(batch) // 2
+                    self._warn(
+                        "[MaiReply RAG] Embedding输入超限，二分拆批 %d -> %d+%d 以隔离超长条目",
+                        len(batch), middle, len(batch) - middle)
+                    return (
+                        await request_batch(batch[:middle], single_shrink_retries)
+                        + await request_batch(batch[middle:], single_shrink_retries)
+                    )
+                if context_error and len(batch) == 1 and single_shrink_retries > 0:
+                    shrunk = _shrink_single_text(batch[0], response.text)
+                    if len(shrunk) < len(batch[0]):
                         self._warn(
-                            "[MaiReply RAG] Embedding输入超限，二分拆批 %d -> %d+%d 以隔离超长条目",
-                            len(batch), middle, len(batch) - middle)
-                        return (
-                            await request_batch(batch[:middle], single_shrink_retries)
-                            + await request_batch(batch[middle:], single_shrink_retries)
-                        )
-                    if context_error and len(batch) == 1 and single_shrink_retries > 0:
-                        shrunk = _shrink_single_text(batch[0], response.text)
-                        if len(shrunk) < len(batch[0]):
-                            self._warn(
-                                "[MaiReply RAG] 单条记忆超出向量模型上下文上限，自动缩减向量化输入 %d -> %d 字符（原文不变，剩余重试 %d 次）",
-                                len(batch[0]), len(shrunk), single_shrink_retries - 1)
-                            return await request_batch([shrunk], single_shrink_retries - 1)
-                    detail = (' (single text exceeds model context after shrink retries)' if len(batch) == 1
-                              else ' (context fallback exhausted; no further immediate retry)') if context_error else ''
-                    raise RuntimeError(
-                        f'Embedding API HTTP {response.status_code}{detail}: {response.text[:200]}')
-                body = response.json()
+                            "[MaiReply RAG] 单条记忆超出向量模型上下文上限，自动缩减向量化输入 %d -> %d 字符（原文不变，剩余重试 %d 次）",
+                            len(batch[0]), len(shrunk), single_shrink_retries - 1)
+                        return await request_batch([shrunk], single_shrink_retries - 1)
+                detail = (' (single text exceeds model context after shrink retries)' if len(batch) == 1
+                          else ' (context fallback exhausted; no further immediate retry)') if context_error else ''
+                raise RuntimeError(
+                    f'Embedding API HTTP {response.status_code}{detail}: {response.text[:200]}')
+            body = response.json()
 
-                if provider == 'cloudflare':
-                    if body.get('success') is False:
-                        raise RuntimeError('Embedding API returned success=false')
-                    values = body.get('result', {}).get('data', [])
-                else:
-                    items = sorted(body.get('data', []), key=lambda item: item.get('index', 0))
-                    values = [item.get('embedding', []) for item in items]
+            if provider == 'cloudflare':
+                if body.get('success') is False:
+                    raise RuntimeError('Embedding API returned success=false')
+                values = body.get('result', {}).get('data', [])
+            else:
+                items = sorted(body.get('data', []), key=lambda item: item.get('index', 0))
+                values = [item.get('embedding', []) for item in items]
 
-                if len(values) != len(batch):
-                    raise RuntimeError(f'Expected {len(batch)} embeddings, got {len(values)}')
-                vectors = []
-                for value in values:
-                    vector = np.asarray(value, dtype=np.float32)
-                    norm = np.linalg.norm(vector)
-                    if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all() or not np.isfinite(norm) or norm <= 1e-12:
-                        raise RuntimeError('Embedding API returned an invalid vector')
-                    if vectors and vector.size != vectors[0].size:
-                        raise RuntimeError('Embedding API returned inconsistent vector dimensions')
-                    vectors.append(vector / norm)
-                return vectors
+            if len(values) != len(batch):
+                raise RuntimeError(f'Expected {len(batch)} embeddings, got {len(values)}')
+            vectors = []
+            for value in values:
+                vector = np.asarray(value, dtype=np.float32)
+                norm = np.linalg.norm(vector)
+                if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all() or not np.isfinite(norm) or norm <= 1e-12:
+                    raise RuntimeError('Embedding API returned an invalid vector')
+                if vectors and vector.size != vectors[0].size:
+                    raise RuntimeError('Embedding API returned inconsistent vector dimensions')
+                vectors.append(vector / norm)
+            return vectors
 
-            vectors = await request_batch(texts)
+        vectors = await request_batch(texts)
         if vectors and any(v.size != vectors[0].size for v in vectors):
             raise RuntimeError('Embedding API returned inconsistent vector dimensions across batches')
         return vectors
 
 
     def _index_worker(self):
-        """后台守护线程：消费未向量化的记忆并批量调用 Embedding API"""
+        """后台守护线程：复用单一事件循环与 HTTP 连接池，消费未向量化记忆并批量调用 Embedding API"""
         index_cfg = self.cfg.get("index") or {}
         batch_size = max(1, int(index_cfg.get("batch_size", 16)))
         retry_seconds = max(5.0, float(index_cfg.get("retry_seconds", 60.0)))
         in_flight_ids, in_flight_lock = _get_process_in_flight()
-        while not self._closed:
-            claimed_ids = set()
-            try:
-                if self._cooldown > time.monotonic():
-                    time.sleep(1.0)
-                    continue
+        worker_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(worker_loop)
+        try:
+            while not self._closed:
+                claimed_ids = set()
+                try:
+                    if self._cooldown > time.monotonic():
+                        time.sleep(1.0)
+                        continue
 
-                with in_flight_lock:
-                    exclude = set(in_flight_ids)
-
-                pending = self._run_db(lambda db: self._pending(db, batch_size, exclude_ids=exclude))
-                if not pending:
-                    time.sleep(2.0)
-                    continue
-
-                # 每次最多处理 batch_size 条，避免阻塞与长时间并发；短轮询等待 1.0 秒以聚拢并发写入
-                if len(pending) < batch_size:
-                    time.sleep(1.0)
                     with in_flight_lock:
                         exclude = set(in_flight_ids)
+
                     pending = self._run_db(lambda db: self._pending(db, batch_size, exclude_ids=exclude))
                     if not pending:
+                        time.sleep(2.0)
                         continue
 
-                # 立即认领本次待处理的所有 row_id，防止其他并发工作线程或重载实例重复抓取
-                with in_flight_lock:
-                    claimed = [r for r in pending if r[0] not in in_flight_ids]
-                    if not claimed:
-                        continue
-                    for r in claimed:
-                        in_flight_ids.add(r[0])
-                        claimed_ids.add(r[0])
-                    pending = claimed
-
-                # 1. 整理待处理条目
-                row_items = []
-                for r in pending:
-                    row_id = r[0]
-                    raw_text = r[1]
-                    ft = r[3] if len(r) > 3 else "episode"
-                    t = self._embedding_text(raw_text, ft)
-                    row_items.append((row_id, raw_text, ft, t))
-
-                # 2. 优先检查本地数据库中是否已存在相同文本的向量，避免重复调用远程 API
-                text_to_vec: Dict[str, np.ndarray] = {}
-                def check_existing(db):
-                    found = {}
-                    for _, raw_text, _, t in row_items:
-                        if t in text_to_vec or t in found:
+                    # 每次最多处理 batch_size 条，避免阻塞与长时间并发；短轮询等待 1.0 秒以聚拢并发写入
+                    if len(pending) < batch_size:
+                        time.sleep(1.0)
+                        with in_flight_lock:
+                            exclude = set(in_flight_ids)
+                        pending = self._run_db(lambda db: self._pending(db, batch_size, exclude_ids=exclude))
+                        if not pending:
                             continue
-                        row = db.execute(
-                            "SELECT vector FROM memories WHERE (text=? OR text=?) AND namespace=? AND vector IS NOT NULL LIMIT 1",
-                            (t, raw_text, self._namespace)
-                        ).fetchone()
-                        if row and row[0]:
-                            v = np.frombuffer(row[0], dtype=np.float32)
-                            found[t] = v
-                    return found
 
-                existing_map = self._run_db(check_existing)
-                text_to_vec.update(existing_map)
-
-                # 3. 仅对本地未曾计算过向量的唯一文本发起远程 Embedding 请求
-                unembedded_unique = []
-                for _, _, _, t in row_items:
-                    if t not in text_to_vec and t not in unembedded_unique:
-                        unembedded_unique.append(t)
-
-                if unembedded_unique:
-                    loop = asyncio.new_event_loop()
-                    asyncio.set_event_loop(loop)
-                    try:
-                        new_vecs = loop.run_until_complete(self._embed(unembedded_unique, is_query=False))
-                    finally:
-                        loop.close()
-                    for t, v in zip(unembedded_unique, new_vecs):
-                        text_to_vec[t] = v
-
-                # 4. 批量写回数据库更新向量
-                updates = []
-                for row_id, _, _, t in row_items:
-                    vec = text_to_vec.get(t)
-                    if vec is not None:
-                        updates.append((vec.tobytes(), self._namespace, row_id))
-
-                if updates:
-                    def save(db):
-                        return db.executemany(
-                            "UPDATE memories SET vector=?, namespace=? WHERE id=?",
-                            updates
-                        ).rowcount
-                    saved = self._run_db(save)
-                    remaining = self._run_db(lambda db: db.execute(
-                        "SELECT COUNT(*) FROM memories WHERE vector IS NULL AND namespace=?",
-                        (self._namespace,)
-                    ).fetchone()[0])
-                    self._log(
-                        "[MaiReply RAG] 索引进度 namespace=%s 本批ID=%s 写入=%d "
-                        "HTTP请求=%d 请求文本=%d 复用=%d 待索引=%d",
-                        self._namespace[:12], [r[0] for r in pending], saved,
-                        getattr(self._embedding_http_state, "count", 0) if unembedded_unique else 0, len(unembedded_unique),
-                        len(updates) - len(unembedded_unique), remaining)
-                    if remaining == 0:
-                        self._log(
-                            "[MaiReply RAG] 索引队列已清空 namespace=%s；"
-                            "无待索引记录时不发起索引API请求（聊天检索请求另计）",
-                            self._namespace[:12])
-            except Exception as exc:
-                if self._closed:
-                    break
-                self._cooldown = time.monotonic() + retry_seconds
-                self._warn("[MaiReply RAG] 向量化索引发生异常 (%s)，冷却等待 %.0fs: %s", type(exc).__name__, retry_seconds, exc)
-                time.sleep(2.0)
-            finally:
-                if claimed_ids:
+                    # 立即认领本次待处理的所有 row_id，防止其他并发工作线程或重载实例重复抓取
                     with in_flight_lock:
-                        in_flight_ids.difference_update(claimed_ids)
+                        claimed = [r for r in pending if r[0] not in in_flight_ids]
+                        if not claimed:
+                            continue
+                        for r in claimed:
+                            in_flight_ids.add(r[0])
+                            claimed_ids.add(r[0])
+                        pending = claimed
+
+                    # 1. 整理待处理条目
+                    row_items = []
+                    for r in pending:
+                        row_id = r[0]
+                        raw_text = r[1]
+                        ft = r[3] if len(r) > 3 else "episode"
+                        t = self._embedding_text(raw_text, ft)
+                        row_items.append((row_id, raw_text, ft, t))
+
+                    # 2. 优先检查本地数据库中是否已存在相同文本的向量，避免重复调用远程 API
+                    text_to_vec: Dict[str, np.ndarray] = {}
+                    def check_existing(db):
+                        found = {}
+                        for _, raw_text, _, t in row_items:
+                            if t in text_to_vec or t in found:
+                                continue
+                            row = db.execute(
+                                "SELECT vector FROM memories WHERE (text=? OR text=?) AND namespace=? AND vector IS NOT NULL LIMIT 1",
+                                (t, raw_text, self._namespace)
+                            ).fetchone()
+                            if row and row[0]:
+                                v = np.frombuffer(row[0], dtype=np.float32)
+                                found[t] = v
+                        return found
+
+                    existing_map = self._run_db(check_existing)
+                    text_to_vec.update(existing_map)
+
+                    # 3. 仅对本地未曾计算过向量的唯一文本发起远程 Embedding 请求
+                    unembedded_unique = []
+                    for _, _, _, t in row_items:
+                        if t not in text_to_vec and t not in unembedded_unique:
+                            unembedded_unique.append(t)
+
+                    if unembedded_unique:
+                        new_vecs = worker_loop.run_until_complete(
+                            self._embed(unembedded_unique, is_query=False)
+                        )
+                        for t, v in zip(unembedded_unique, new_vecs):
+                            text_to_vec[t] = v
+
+                    # 4. 批量写回数据库更新向量
+                    updates = []
+                    for row_id, _, _, t in row_items:
+                        vec = text_to_vec.get(t)
+                        if vec is not None:
+                            updates.append((vec.tobytes(), self._namespace, row_id))
+
+                    if updates:
+                        def save(db):
+                            return db.executemany(
+                                "UPDATE memories SET vector=?, namespace=? WHERE id=?",
+                                updates
+                            ).rowcount
+                        saved = self._run_db(save)
+                        remaining = self._run_db(lambda db: db.execute(
+                            "SELECT COUNT(*) FROM memories WHERE vector IS NULL AND namespace=?",
+                            (self._namespace,)
+                        ).fetchone()[0])
+                        self._log(
+                            "[MaiReply RAG] 索引进度 namespace=%s 本批ID=%s 写入=%d "
+                            "HTTP请求=%d 请求文本=%d 复用=%d 待索引=%d",
+                            self._namespace[:12], [r[0] for r in pending], saved,
+                            getattr(self._embedding_http_state, "count", 0) if unembedded_unique else 0, len(unembedded_unique),
+                            len(updates) - len(unembedded_unique), remaining)
+                        if remaining == 0:
+                            self._log(
+                                "[MaiReply RAG] 索引队列已清空 namespace=%s；"
+                                "无待索引记录时不发起索引API请求（聊天检索请求另计）",
+                                self._namespace[:12])
+                            self.trim_memory()
+                except Exception as exc:
+                    if self._closed:
+                        break
+                    self._cooldown = time.monotonic() + retry_seconds
+                    self._warn("[MaiReply RAG] 向量化索引发生异常 (%s)，冷却等待 %.0fs: %s", type(exc).__name__, retry_seconds, exc)
+                    time.sleep(2.0)
+                finally:
+                    if claimed_ids:
+                        with in_flight_lock:
+                            in_flight_ids.difference_update(claimed_ids)
+        finally:
+            try:
+                worker_loop.run_until_complete(self._close_loop_http_client())
+            except Exception:
+                pass
+            try:
+                worker_loop.close()
+            except Exception:
+                pass
+            asyncio.set_event_loop(None)
     def start(self):
         with self._lock:
             if self.enable and not self._closed and (self._worker is None or not self._worker.is_alive()):
@@ -904,6 +975,7 @@ class RAGMemory(EpisodeArchive, EpisodeRetrieval, metaclass=_RAGSingletonMeta):
         if self.knowledge is not None:
             self.knowledge.stop()
             await self.knowledge.wait_stopped()
+        await self._close_loop_http_client()
         # SQLite shares a threading lock with workers: never wait for it on the Bot loop.
         await asyncio.to_thread(self.close)
 

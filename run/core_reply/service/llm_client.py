@@ -106,13 +106,21 @@ class LLMClient:
         self._oa_key_cycle = itertools.cycle(self._oa_keys) if self._oa_keys else itertools.cycle([""])
         self._gm_key_cycle = itertools.cycle(self._gm_keys) if self._gm_keys else itertools.cycle([""])
 
-        # httpx 共享客户端 (针对高并发复用连接池)
-        limits = httpx.Limits(max_keepalive_connections=200, max_connections=500)
+        # httpx 共享客户端 (有界连接池 + 空闲连接自动回收，防止长挂机累积 TLS/socket 缓存)
+        limits = httpx.Limits(
+            max_keepalive_connections=20,
+            max_connections=60,
+            keepalive_expiry=30.0,
+        )
         self._http: Optional[httpx.AsyncClient] = httpx.AsyncClient(timeout=360.0, limits=limits)
 
     async def _get_http(self) -> httpx.AsyncClient:
         if self._http is None or self._http.is_closed:
-            limits = httpx.Limits(max_keepalive_connections=200, max_connections=500)
+            limits = httpx.Limits(
+                max_keepalive_connections=20,
+                max_connections=60,
+                keepalive_expiry=30.0,
+            )
             self._http = httpx.AsyncClient(timeout=360.0, limits=limits)
         return self._http
 

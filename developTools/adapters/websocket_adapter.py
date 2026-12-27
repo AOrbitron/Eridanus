@@ -4,6 +4,7 @@ import sys
 import threading
 import time
 import uuid
+import weakref
 
 from asyncio import sleep
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +31,7 @@ class EventBus:
         self.handler_timeout_warning = handler_timeout_warning
         self.enable_monitoring = enable_monitoring  # 可以完全关闭监控
         self.logger = get_logger() if enable_monitoring else None
-        self._handler_info_cache: Dict[callable, str] = {}  # 缓存handler信息
+        self._handler_info_cache: "weakref.WeakKeyDictionary[Callable, str]" = weakref.WeakKeyDictionary()  # 弱引用缓存，不阻塞插件热重载回收
 
     def subscribe(self, event: Type[EventBase], handler):
         if event not in self.handlers:
@@ -84,9 +85,13 @@ class EventBus:
                 )
 
     def _get_handler_info_cached(self, handler) -> str:
-        """获取handler信息（带缓存）"""
-        if handler in self._handler_info_cache:
-            return self._handler_info_cache[handler]
+        """获取handler信息（带弱引用缓存，避免热重载后长期钉住旧处理器对象）"""
+        try:
+            cached = self._handler_info_cache.get(handler)
+            if cached is not None:
+                return cached
+        except TypeError:
+            pass
 
         try:
             if hasattr(handler, '__name__'):
@@ -111,8 +116,11 @@ class EventBus:
         except Exception as e:
             info = f"Unknown handler (获取信息失败: {e})"
 
-        # 缓存结果
-        self._handler_info_cache[handler] = info
+        # 缓存结果（不可弱引用的对象跳过缓存）
+        try:
+            self._handler_info_cache[handler] = info
+        except TypeError:
+            pass
         return info
 
     async def emit(self, event_instance: EventBase) -> None:

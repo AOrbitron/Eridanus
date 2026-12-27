@@ -23,6 +23,7 @@ teamlist = defaultdict(lambda: {'data': None, 'expire_at': 0})
 global Cachecleaner
 Cachecleaner = False
 linking_prising_list = {}
+_linking_prising_ts: dict[int, float] = {}
 
 # 防重复解析状态（在任何 await 之前同步读写，防止同一消息或并发同链重复推送）
 _processed_message_keys: dict[tuple, float] = {}
@@ -463,9 +464,11 @@ def main(bot, config):
             if userid not in linking_prising_list:
                 await bot.send(event, '请发送需要解析的链接，完成请发送 “end” 喵')
                 linking_prising_list[userid] = []
+                _linking_prising_ts[userid] = time()
                 return
             if context == 'end':
                 urls_to_parse = linking_prising_list.pop(userid, [])
+                _linking_prising_ts.pop(userid, None)
                 try:
                     await bot.send(event, '开始解析ing，请耐心等待喵')
                     prising_list = []
@@ -494,6 +497,7 @@ def main(bot, config):
                     await bot.send(event, f"批量解析出错了喵: {exc}")
             else:
                 linking_prising_list[userid].append(context)
+                _linking_prising_ts[userid] = time()
 
 
 async def cleanup_teamlist(bot):
@@ -504,7 +508,7 @@ async def cleanup_teamlist(bot):
             bot.logger.info('清理链接解析过期缓存')
             current_time = time()
             expired_keys = []
-            for k, v in teamlist.items():
+            for k, v in list(teamlist.items()):
                 if isinstance(k, str) and k.endswith('_recall'):
                     continue
                 if isinstance(v, dict) and 'expire_at' in v:
@@ -520,6 +524,15 @@ async def cleanup_teamlist(bot):
                 teamlist.pop(key, None)
                 teamlist.pop(recall_key, None)
                 bot.logger.debug(f"清理 teamlist 键: {key} 和 {recall_key}")
+
+            # 清理超期未发 end 的批量链接采集会话（超过 30 分钟自动放弃）
+            stale_collectors = [
+                uid for uid in list(linking_prising_list.keys())
+                if current_time - _linking_prising_ts.get(uid, 0.0) > 1800.0
+            ]
+            for uid in stale_collectors:
+                linking_prising_list.pop(uid, None)
+                _linking_prising_ts.pop(uid, None)
 
             bot.logger.debug(f"teamlist 当前键数: {len(teamlist)}")
             collected = gc.collect()

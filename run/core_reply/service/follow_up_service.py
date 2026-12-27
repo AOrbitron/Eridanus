@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """私聊沉默后的单次话题或情绪接续；取消、校验和送达记录独立于普通回复。"""
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -133,8 +134,18 @@ class FollowUpService:
 
     @staticmethod
     def _turn_token(history):
-        # Includes contents and length: distinct turns can share a seconds timestamp.
-        return json.dumps(history, ensure_ascii=False, sort_keys=True)
+        # 仅保留 SHA-256 摘要（固定 64 字节），避免在 _last_checked_turn 中常驻整段聊天历史 JSON。
+        raw = json.dumps(history, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _prune_state(self, max_entries: int = 2048) -> None:
+        """限制私聊追问跟踪字典体积，防止长期运行后按历史用户数无限增长。"""
+        for store in (self._last_checked_turn, self._follow_up_counts, self._generations):
+            while len(store) > max_entries:
+                oldest = next(iter(store))
+                if oldest in self._pending_tasks:
+                    break
+                store.pop(oldest, None)
 
     def _is_bot_initiated_or_system_turn(self, content: str) -> bool:
         return not content.strip() or content.lstrip().startswith((
@@ -362,6 +373,7 @@ class FollowUpService:
             history = self.context._load_history(key)
             if match and history:
                 self._last_checked_turn[int(match.group(1))] = self._turn_token(history)
+        self._prune_state()
         self._bootstrapped = True
 
     async def _evaluate_turn(self, bot, uid, history, generation, epoch):
@@ -400,6 +412,8 @@ class FollowUpService:
                 if self._last_checked_turn.get(uid) == token:
                     continue
                 self._last_checked_turn[uid] = token
+                if len(self._last_checked_turn) > 2048:
+                    self._prune_state()
                 task = asyncio.create_task(self._evaluate_turn(bot, uid, history, generation, epoch))
                 self._pending_tasks[uid] = task
                 try:

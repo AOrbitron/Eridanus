@@ -722,6 +722,8 @@ class ImpressionUpdater:
         if user_mode == "none" and not getattr(self._ctx, "enable_global_memory_slots", False):
             return
         key = self._counter_key(user_id, group_id)
+        if key not in self._counters and len(self._counters) >= 4096:
+            self._counters.pop(next(iter(self._counters)), None)
         self._counters[key] = self._counters.get(key, 0) + 1
         if self._counters[key] >= self.user_imp_trigger:
             self._counters[key] = 0
@@ -805,12 +807,19 @@ class ImpressionUpdater:
         """
         if not self.is_group_memory_enabled(group_id):
             return
+        if group_id not in self._group_counters and len(self._group_counters) >= 1024:
+            self._group_counters.pop(next(iter(self._group_counters)), None)
         self._group_counters[group_id] = self._group_counters.get(group_id, 0) + 1
         if self._group_counters[group_id] >= self.group_imp_trigger:
             self._group_counters[group_id] = 0
             asyncio.create_task(
                 self._update_group_impression(group_id, group_name, bot_name)
             )
+
+    async def aclose(self) -> None:
+        if self._slot_llm is not None and self._slot_llm is not self._main_llm:
+            if hasattr(self._slot_llm, "aclose"):
+                await self._slot_llm.aclose()
 
     async def _update_group_impression(
         self, group_id: int, group_name: str, bot_name: str

@@ -187,7 +187,44 @@ class EpisodeArchive:
         events = [self._event(user_name, speaker_id, user_text, is_bot=is_bot, ts=now, message_id=message_id)]
         self._append_events(scope, events, is_group=(group_id is not None), group_id=group_id, user_id=user_id)
 
+    def _prune_stale_buffers(self, max_idle_seconds: float = 3600.0, max_scopes: int = 256) -> int:
+        """清理长期不活跃的空缓冲或单条孤立缓冲，防止 _buffers / _last_archive_time 无限增长。"""
+        now = time.time()
+        removed = 0
+        with self._buffer_lock:
+            stale = []
+            for sc, buf in list(self._buffers.items()):
+                if sc in self._flushing_scopes:
+                    continue
+                last_ts = buf[-1]["ts"] if buf else self._last_archive_time.get(sc, 0.0)
+                if (now - last_ts) > max_idle_seconds:
+                    stale.append(sc)
+            for sc in stale:
+                self._buffers.pop(sc, None)
+                self._last_archive_time.pop(sc, None)
+                removed += 1
+
+            # 清理仅残留时间戳的孤儿 scope
+            for sc in list(self._last_archive_time.keys()):
+                if sc not in self._buffers and sc not in self._flushing_scopes:
+                    if (now - self._last_archive_time[sc]) > max_idle_seconds:
+                        self._last_archive_time.pop(sc, None)
+
+            if len(self._buffers) > max_scopes:
+                evictable = [
+                    (self._last_archive_time.get(sc, 0.0), sc)
+                    for sc in self._buffers
+                    if sc not in self._flushing_scopes
+                ]
+                evictable.sort()
+                for _, sc in evictable[: max(0, len(self._buffers) - max_scopes)]:
+                    self._buffers.pop(sc, None)
+                    self._last_archive_time.pop(sc, None)
+                    removed += 1
+        return removed
+
     def _append_events(self, scope: str, events: List[Dict[str, Any]], is_group: bool, group_id: Optional[str], user_id: Any):
+        need_prune = False
         with self._buffer_lock:
             if scope not in self._last_archive_time:
                 self._last_archive_time[scope] = time.time()
@@ -196,9 +233,13 @@ class EpisodeArchive:
             max_buf = int(self._archive_cfg.get("max_buffer_messages", 200))
             if len(buf) > max_buf:
                 del buf[:-max_buf]
+            if len(self._buffers) > 256:
+                need_prune = True
 
             due = self._archive_due(scope, buf, is_group)
 
+        if need_prune:
+            self._prune_stale_buffers()
         if due:
             asyncio.create_task(self._flush_archive(scope, is_group, group_id, user_id))
 
@@ -455,12 +496,16 @@ class EpisodeArchive:
             "max_tokens": 800
         }
 
-        async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code != 200:
-                self._warn(f"[MaiReply RAG] 事实提取模型请求失败 HTTP {resp.status_code}: {resp.text[:200]}")
-                return []
-            content = strip_thinking(resp.json()["choices"][0]["message"]["content"])
+        if hasattr(self, "_get_http_client"):
+            client = await self._get_http_client(timeout=25.0)
+            resp = await client.post(url, headers=headers, json=payload, timeout=25.0)
+        else:
+            async with httpx.AsyncClient(timeout=25.0, trust_env=False) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code != 200:
+            self._warn(f"[MaiReply RAG] 事实提取模型请求失败 HTTP {resp.status_code}: {resp.text[:200]}")
+            return []
+        content = strip_thinking(resp.json()["choices"][0]["message"]["content"])
 
         # 解析 JSON
         clean_json = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)

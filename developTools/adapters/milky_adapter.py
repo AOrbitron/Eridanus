@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import uuid
+import weakref
 import sqlite3
 import hashlib
 import urllib.parse
@@ -47,7 +48,7 @@ class EventBus:
         self.handler_timeout_warning = handler_timeout_warning
         self.enable_monitoring = enable_monitoring
         self.logger = get_logger() if enable_monitoring else None
-        self._handler_info_cache: Dict[Any, str] = {}
+        self._handler_info_cache: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
 
     def subscribe(self, event: Type[EventBase], handler):
         if event not in self.handlers:
@@ -128,9 +129,13 @@ class MilkyAdapter:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._message_db = sqlite3.connect(str(cache_path))
         self._message_db.execute("PRAGMA journal_mode=WAL")
+        self._message_db.execute("PRAGMA cache_size=-2000")
+        self._message_db.execute("PRAGMA temp_store=FILE")
         self._message_db.execute("CREATE TABLE IF NOT EXISTS messages (account INTEGER, scene TEXT, peer INTEGER, seq INTEGER, body TEXT, saved REAL, PRIMARY KEY(account,scene,peer,seq))")
+        self._message_db.execute("CREATE INDEX IF NOT EXISTS idx_messages_saved ON messages(saved)")
         self._message_db.execute("DELETE FROM messages WHERE saved < ?", (time.time() - 7 * 86400,))
         self._message_db.commit()
+        self._cache_write_count = 0
 
         headers = {"Content-Type": "application/json"}
         if self.access_token:
@@ -517,8 +522,26 @@ class MilkyAdapter:
         self._remember_message(seq, scene, peer)
         self._message_db.execute("INSERT OR REPLACE INTO messages VALUES (?,?,?,?,?,?)",
             (self.id, scene, peer, seq, json.dumps(message, ensure_ascii=False), time.time()))
-        self._message_db.execute("DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages ORDER BY saved DESC LIMIT -1 OFFSET 10000)")
+        self._cache_write_count = getattr(self, "_cache_write_count", 0) + 1
+        if self._cache_write_count >= 200:
+            self._cache_write_count = 0
+            self._message_db.execute(
+                "DELETE FROM messages WHERE rowid IN (SELECT rowid FROM messages ORDER BY saved DESC LIMIT -1 OFFSET 10000)"
+            )
         self._message_db.commit()
+
+    def trim_memory(self) -> None:
+        """定期裁剪 Milky 适配器内存缓存与 SQLite 页缓存。"""
+        info_cache = getattr(self, "_info_ttl_cache", None)
+        if info_cache is not None and hasattr(info_cache, "_entries"):
+            now = time.monotonic()
+            expired = [k for k, (exp, _) in list(info_cache._entries.items()) if exp <= now]
+            for k in expired:
+                info_cache._entries.pop(k, None)
+        try:
+            self._message_db.execute("PRAGMA shrink_memory")
+        except Exception:
+            pass
 
     def _cached_message(self, scene, peer, seq):
         row = self._message_db.execute("SELECT body FROM messages WHERE account=? AND scene=? AND peer=? AND seq=?",
@@ -1023,7 +1046,7 @@ class MilkyAdapter:
         return res
 
     _INFO_CACHE_TTL = 600.0
-    _MAX_INFO_CACHE = 5000
+    _MAX_INFO_CACHE = 1500
 
     def _get_info_cache(self):
         cache = getattr(self, "_info_ttl_cache", None)

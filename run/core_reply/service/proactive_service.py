@@ -511,7 +511,9 @@ class ProactiveService:
             if i < len(segments) - 1 and self.processor.split_interval_ms > 0:
                 await asyncio.sleep(self.processor.split_interval_ms / 1000.0)
 
-        # 记录本次成功关怀的时间，防止短时间内重复触发
+        # 记录本次成功关怀的时间，防止短时间内重复触发（限容防无限膨胀）
+        if user_id not in self._last_proactive_time and len(self._last_proactive_time) >= 4096:
+            self._last_proactive_time.pop(next(iter(self._last_proactive_time)), None)
         self._last_proactive_time[user_id] = time.time()
 
         rag = getattr(self.engine, "rag_memory", None)
@@ -637,3 +639,8 @@ class ProactiveService:
 
             except Exception as e:
                 logger.error(f"[MaiReply Proactive] 巡检处理用户 {uid} 发生异常: {e}", exc_info=True)
+
+    async def aclose(self) -> None:
+        if self.decision_llm is not None and self.decision_llm is not self.llm:
+            if hasattr(self.decision_llm, "aclose"):
+                await self.decision_llm.aclose()

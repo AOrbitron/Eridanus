@@ -47,6 +47,12 @@ def save_suno_usage_data(data: Dict[str, Any]):
 
 def init_suno_user_cache(user_id: int):
     if user_id not in suno_user_cache:
+        if len(suno_user_cache) >= 512:
+            inactive = [uid for uid, st in list(suno_user_cache.items()) if st.get("state") is None]
+            for uid in inactive:
+                suno_user_cache.pop(uid, None)
+            while len(suno_user_cache) >= 512:
+                suno_user_cache.pop(next(iter(suno_user_cache)), None)
         suno_user_cache[user_id] = {
             "state": None,
             "prompt": None,
@@ -57,9 +63,13 @@ def main(bot: ExtendBot, config):
     @bot.on(GroupMessageEvent)
     async def suno_message_handler(event: GroupMessageEvent):
         user_id = event.sender.user_id
-        init_suno_user_cache(user_id)
-        current_cache = suno_user_cache[user_id]
         pure_text = str(event.pure_text).strip()
+        current_cache = suno_user_cache.get(user_id)
+        if current_cache is None and pure_text.lower() != "#suno":
+            return
+        if current_cache is None:
+            init_suno_user_cache(user_id)
+            current_cache = suno_user_cache[user_id]
 
         if pure_text.lower() == "#suno":
             if current_cache["state"] is not None:
@@ -87,7 +97,7 @@ def main(bot: ExtendBot, config):
         if pure_text.lower() == "#clear suno":
             if current_cache["state"] is None:
                 return
-            suno_user_cache[user_id] = {"state": None, "prompt": None, "tags": None}
+            suno_user_cache.pop(user_id, None)
             msg = await bot.send(event, [Text("已清空Suno缓存并退出请求")], True)
             await delay_recall(bot, msg, 10)
             return
@@ -103,7 +113,7 @@ def main(bot: ExtendBot, config):
             cookie = config.ai_generated_art.config["suno"]["cookie"]
             proxy = config.common_config.basic_config["proxy"].get("http_proxy") or None
 
-            suno_user_cache[user_id] = {"state": None, "prompt": None, "tags": None}
+            suno_user_cache.pop(user_id, None)
 
             try:
                 files = await generate_songs(cookie, prompt, tags, proxy)

@@ -245,6 +245,8 @@ class MemorySlotManager:
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA cache_size=-2000")
+        self._conn.execute("PRAGMA temp_store=FILE")
         self._init_db()
 
     def _init_db(self) -> None:
@@ -1024,6 +1026,12 @@ class MemorySlotManager:
         }
 
         return tools
+
+    def shrink_memory(self) -> None:
+        try:
+            self._conn.execute("PRAGMA shrink_memory")
+        except Exception:
+            pass
 
     def close(self) -> None:
         try:

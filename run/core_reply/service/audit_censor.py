@@ -64,6 +64,8 @@ class AuditSystem:
             return
 
         key = self._counter_key(user_id, group_id)
+        if key not in self._counters and len(self._counters) >= 4096:
+            self._counters.pop(next(iter(self._counters)), None)
         self._counters[key] = self._counters.get(key, 0) + 1
         logger.info(f"[MaiReply Audit] 计数器更新 {key} -> {self._counters[key]} (触发阈值: {self.trigger_turns})")
         if self._counters[key] >= self.trigger_turns:

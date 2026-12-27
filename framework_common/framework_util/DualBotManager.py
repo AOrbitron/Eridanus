@@ -138,9 +138,6 @@ class DualBotManager:
 
             except Exception as e:
                 self.secondary_bot.logger.error(f"副Bot接收消息时发生错误: {e}", exc_info=True)
-                # 可以在这里添加重连逻辑
-                await asyncio.sleep(5)
-                await self.secondary_bot._connect_and_run()
             finally:
                 # 清理回调
                 for future in self.secondary_bot.response_callbacks.values():

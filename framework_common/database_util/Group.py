@@ -43,8 +43,8 @@ async def initialize_db():
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("PRAGMA journal_mode=WAL;")
             await db.execute("PRAGMA synchronous=NORMAL;")
-            await db.execute("PRAGMA cache_size=10000;")
-            await db.execute("PRAGMA temp_store=MEMORY;")
+            await db.execute("PRAGMA cache_size=-2000;")
+            await db.execute("PRAGMA temp_store=FILE;")
             await db.execute("PRAGMA busy_timeout=5000;")
 
             await db.execute("""
@@ -88,8 +88,8 @@ class GroupMessageManager:
             return
 
         self.MAX_MESSAGES = 100
-        self.MAX_GROUPS = 1000
-        self.MAX_CACHE_ITEMS = 500
+        self.MAX_GROUPS = 200
+        self.MAX_CACHE_ITEMS = 64
 
         self.BATCH_SIZE = 50          # 每次 flush 最多取多少条
         self.FLUSH_INTERVAL = 0.5     # flush 间隔（秒）
@@ -203,6 +203,11 @@ class GroupMessageManager:
         数据库写入：put_nowait 到 SimpleQueue，后台线程批量消费。
         """
         # deque.append 是原子操作（CPython GIL），不需要锁
+        if group_id not in self._messages_cache and len(self._messages_cache) >= self.MAX_GROUPS:
+            evict_gid = next(iter(self._messages_cache))
+            self._messages_cache.pop(evict_gid, None)
+            self._group_order_set.discard(evict_gid)
+            self._group_write_version.pop(evict_gid, None)
         self._messages_cache[group_id].append(message)
 
         # 版本号递增，使相关缓存在下次读取时失效（懒惰失效）
@@ -264,6 +269,11 @@ class GroupMessageManager:
                                 continue
 
                         if db_messages and len(messages) == 0:
+                            if group_id not in self._messages_cache and len(self._messages_cache) >= self.MAX_GROUPS:
+                                evict_gid = next(iter(self._messages_cache))
+                                self._messages_cache.pop(evict_gid, None)
+                                self._group_order_set.discard(evict_gid)
+                                self._group_write_version.pop(evict_gid, None)
                             cache_deque = self._messages_cache[group_id]
                             for msg in reversed(db_messages):
                                 cache_deque.append(msg)
@@ -439,13 +449,30 @@ class GroupMessageManager:
         result = await self._preprocess_group_messages(group_id, prompt_standard, data_length, bot, event, include_images)
 
         if result:
-            # 简单 LRU：超出上限时随机驱逐一个旧项（O(1) amortized）
+            # 优先淘汰已过期的版本缓存，再按 FIFO 限容，避免携带多模态内容的旧 prompt 常驻内存
             if len(self._processed_cache) >= self.MAX_CACHE_ITEMS:
+                stale_keys = [
+                    k for k, (ver, _) in list(self._processed_cache.items())
+                    if self._group_write_version.get(k[0], 0) != ver
+                ]
+                for k in stale_keys:
+                    self._processed_cache.pop(k, None)
+            while len(self._processed_cache) >= self.MAX_CACHE_ITEMS:
                 evict_key = next(iter(self._processed_cache))
                 del self._processed_cache[evict_key]
             self._processed_cache[cache_key] = (current_version, result)
 
         return result
+
+    def trim_memory(self) -> int:
+        """清理过期预处理缓存，释放可能包含图片 base64 的陈旧上下文。"""
+        stale_keys = [
+            k for k, (ver, _) in list(self._processed_cache.items())
+            if self._group_write_version.get(k[0], 0) != ver
+        ]
+        for k in stale_keys:
+            self._processed_cache.pop(k, None)
+        return len(stale_keys)
 
     # ------------------------------------------------------------------
     # 清理

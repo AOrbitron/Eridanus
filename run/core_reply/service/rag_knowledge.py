@@ -7,6 +7,7 @@
 
 import asyncio
 import hashlib
+import heapq
 import math
 import os
 import re
@@ -528,6 +529,63 @@ class RAGKnowledge:
             self.memory._warn("[MaiReply 知识库] 检索失败 (%s)", type(exc).__name__)
             return ""
 
+    def _has_indexed_chunks(self, db) -> bool:
+        marks = ",".join("(?, ?)" for _ in self.libraries)
+        row = db.execute(
+            f"""
+            WITH enabled(library, library_path) AS (VALUES {marks})
+            SELECT 1
+            FROM enabled AS e
+            JOIN kb_documents AS d ON d.library=e.library AND d.library_path=e.library_path
+            JOIN kb_chunks AS c ON c.document_id=d.id
+            WHERE c.namespace=?
+            LIMIT 1
+            """,
+            (*(value for library in self.libraries for value in library.key), self.namespace),
+        ).fetchone()
+        return row is not None
+
+    def _stream_rank_chunks(self, db, query_vector):
+        """流式扫描知识库切片并维护小顶堆，避免一次性把所有向量与文本拉进内存。"""
+        marks = ",".join("(?, ?)" for _ in self.libraries)
+        cursor = db.execute(
+            f"""
+            WITH enabled(library, library_path) AS (VALUES {marks})
+            SELECT d.library, d.path, c.section, c.text, c.vector
+            FROM enabled AS e
+            JOIN kb_documents AS d ON d.library=e.library AND d.library_path=e.library_path
+            JOIN kb_chunks AS c ON c.document_id=d.id
+            WHERE c.namespace=?
+            ORDER BY d.library, d.path, c.ordinal
+            """,
+            (*(value for library in self.libraries for value in library.key), self.namespace),
+        )
+        pool_cap = max(self.candidate_k * 4, 64)
+        heap = []  # (score, -seq, Candidate)
+        seq = 0
+        q_nbytes = query_vector.nbytes
+        try:
+            while True:
+                batch = cursor.fetchmany(256)
+                if not batch:
+                    break
+                for library, path, section, text, vector in batch:
+                    if not isinstance(vector, bytes) or len(vector) != q_nbytes:
+                        continue
+                    score = float(np.dot(query_vector, np.frombuffer(vector, dtype=np.float32)))
+                    if math.isfinite(score) and score >= self.min_similarity:
+                        seq += 1
+                        item = (score, -seq, Candidate(library, path, section, text))
+                        if len(heap) < pool_cap:
+                            heapq.heappush(heap, item)
+                        elif score > heap[0][0]:
+                            heapq.heapreplace(heap, item)
+        finally:
+            cursor.close()
+
+        ranked = sorted(heap, key=lambda item: (item[0], item[1]), reverse=True)
+        return self._dedupe_ranked([(score, cand) for score, _, cand in ranked])
+
     def _fetch_chunks(self, db):
         marks = ",".join("(?, ?)" for _ in self.libraries)
         return db.execute(f"""
@@ -541,22 +599,12 @@ class RAGKnowledge:
         """, (*(value for library in self.libraries for value in library.key), self.namespace)).fetchall()
 
     async def _retrieve(self, query):
-        rows = await self._db(self._fetch_chunks)
-        if not rows:
+        if not await self._db(self._has_indexed_chunks):
             return []
         query_vector, = await self.memory._embed([query], is_query=True)
-        return await asyncio.to_thread(self._rank, rows, query_vector)
+        return await self._db(self._stream_rank_chunks, query_vector)
 
-    def _rank(self, rows, query_vector):
-        ranked = []
-        for library, path, section, text, vector in rows:
-            if not isinstance(vector, bytes) or len(vector) != query_vector.nbytes:
-                continue
-            score = float(np.dot(query_vector, np.frombuffer(vector, dtype=np.float32)))
-            if math.isfinite(score) and score >= self.min_similarity:
-                ranked.append((score, Candidate(library, path, section, text)))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-
+    def _dedupe_ranked(self, ranked):
         candidates = []
         seen = set()
         shingles = []
@@ -573,6 +621,17 @@ class RAGKnowledge:
             if len(candidates) == self.candidate_k:
                 break
         return candidates
+
+    def _rank(self, rows, query_vector):
+        ranked = []
+        for library, path, section, text, vector in rows:
+            if not isinstance(vector, bytes) or len(vector) != query_vector.nbytes:
+                continue
+            score = float(np.dot(query_vector, np.frombuffer(vector, dtype=np.float32)))
+            if math.isfinite(score) and score >= self.min_similarity:
+                ranked.append((score, Candidate(library, path, section, text)))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return self._dedupe_ranked(ranked)
 
     async def _rerank(self, query, candidates, remaining):
         cfg = self.reranker
@@ -593,10 +652,14 @@ class RAGKnowledge:
                 "return_documents": False,
             }
             async with asyncio.timeout(timeout):
-                async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-                    response = await client.post(f"{base}/{endpoint}", headers=headers, json=payload)
-                    response.raise_for_status()
-                    results = response.json()["results"]
+                if hasattr(self.memory, "_get_http_client"):
+                    client = await self.memory._get_http_client(timeout=timeout)
+                    response = await client.post(f"{base}/{endpoint}", headers=headers, json=payload, timeout=timeout)
+                else:
+                    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+                        response = await client.post(f"{base}/{endpoint}", headers=headers, json=payload)
+                response.raise_for_status()
+                results = response.json()["results"]
             if not isinstance(results, list) or len(results) != top_n:
                 raise ValueError("Rerank 返回数量不匹配")
             scores = {}

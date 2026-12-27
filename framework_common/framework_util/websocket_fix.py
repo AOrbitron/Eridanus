@@ -45,9 +45,6 @@ class ExtendBot(WebSocketBot):
                 await self._message_queue.put(response)
         except websockets.exceptions.ConnectionClosedError as e:
             self.logger.warning(f"WebSocket 连接关闭: {e}")
-            self.logger.warning("5秒后尝试重连")
-            await asyncio.sleep(5)
-            await self._connect_and_run()
         except Exception as e:
             self.logger.error(f"接收消息时发生错误: {e}", exc_info=True)
         finally:

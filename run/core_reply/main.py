@@ -250,6 +250,57 @@ async def extract_message_content(event, bot, message_text=None) -> tuple:
     return pure_text, content
 
 
+_runtime_state: dict = {
+    "engine": None,
+    "trigger": None,
+    "proactive_service": None,
+    "follow_up_service": None,
+    "proactive_task": None,
+    "follow_up_task": None,
+}
+
+
+async def plugin_cleanup():
+    """插件卸载/热重载时停止后台巡检协程并关闭连接池与数据库连接，杜绝资源泄漏。"""
+    for key in ("proactive_task", "follow_up_task"):
+        task = _runtime_state.get(key)
+        if task is not None and not task.done():
+            task.cancel()
+        _runtime_state[key] = None
+
+    follow_up = _runtime_state.get("follow_up_service")
+    if follow_up is not None:
+        try:
+            follow_up.reset_all()
+        except Exception:
+            pass
+    _runtime_state["follow_up_service"] = None
+
+    trigger = _runtime_state.get("trigger")
+    if trigger is not None and hasattr(trigger, "aclose"):
+        try:
+            await trigger.aclose()
+        except Exception:
+            pass
+    _runtime_state["trigger"] = None
+
+    proactive = _runtime_state.get("proactive_service")
+    if proactive is not None and hasattr(proactive, "aclose"):
+        try:
+            await proactive.aclose()
+        except Exception:
+            pass
+    _runtime_state["proactive_service"] = None
+
+    engine = _runtime_state.get("engine")
+    if engine is not None and hasattr(engine, "aclose"):
+        try:
+            await engine.aclose()
+        except Exception:
+            pass
+    _runtime_state["engine"] = None
+
+
 def main(bot: ExtendBot, config: YAMLManager):
     if not config.core_reply.config["enable"]:
         bot.logger.warning("[MaiReply] 功能未开启。使用旧版ai对话组件")
@@ -259,6 +310,10 @@ def main(bot: ExtendBot, config: YAMLManager):
     trigger = TriggerChecker(config, engine.context, engine.emotion)
     proactive_service = ProactiveService(engine)
     follow_up_service = FollowUpService(engine)
+    _runtime_state["engine"] = engine
+    _runtime_state["trigger"] = trigger
+    _runtime_state["proactive_service"] = proactive_service
+    _runtime_state["follow_up_service"] = follow_up_service
     proactive_running = False
 
     async def proactive_loop():
@@ -289,8 +344,10 @@ def main(bot: ExtendBot, config: YAMLManager):
             engine.rag_memory.start()
         if proactive_task is None or proactive_task.done():
             proactive_task = asyncio.create_task(proactive_loop(), name="mai-reply-proactive")
+            _runtime_state["proactive_task"] = proactive_task
         if follow_up_task is None or follow_up_task.done():
             follow_up_task = asyncio.create_task(follow_up_service.start_loop(bot), name="mai-reply-follow-up")
+            _runtime_state["follow_up_task"] = follow_up_task
     bot.logger.info("[MaiReply] 高拟人化AI回复插件已加载")
 
     def is_master(user_id: int) -> bool:

@@ -30,13 +30,35 @@ async def call_remen(bot, event, config):
     pass
 
 
+_active_scheduler = None
+
+
+def plugin_cleanup():
+    """插件卸载/热重载时停止后台定时调度器，防止线程与闭包泄漏。"""
+    global _active_scheduler
+    if _active_scheduler is not None:
+        try:
+            _active_scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        _active_scheduler = None
+
+
 def main(bot, config):
+    global _active_scheduler
     searchtask = {}
     switch = 0
     recall_id = None
+    if _active_scheduler is not None:
+        try:
+            _active_scheduler.shutdown(wait=False)
+        except Exception:
+            pass
+        _active_scheduler = None
     scheduler = BackgroundScheduler()
     scheduler.add_job(run_async_task, trigger=CronTrigger(hour=0, minute=1))
     scheduler.start()
+    _active_scheduler = scheduler
 
     @bot.on(GroupMessageEvent)
     async def bangumi_search(event: GroupMessageEvent):

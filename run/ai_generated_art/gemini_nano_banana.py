@@ -63,6 +63,12 @@ def save_usage_data(data: Dict[str, Any]):
 
 def init_user_cache(user_id: int):
     if user_id not in user_cache:
+        if len(user_cache) >= 512:
+            inactive = [uid for uid, st in list(user_cache.items()) if not st.get("active")]
+            for uid in inactive:
+                user_cache.pop(uid, None)
+            while len(user_cache) >= 512:
+                user_cache.pop(next(iter(user_cache)), None)
         user_cache[user_id] = {
             "active": False,
             "messages": []
@@ -72,9 +78,13 @@ def main(bot: ExtendBot, config):
     @bot.on(GroupMessageEvent)
     async def nano_message_handler(event: GroupMessageEvent):
         user_id = event.sender.user_id
-        init_user_cache(user_id)
-        current_cache = user_cache[user_id]
         pure_text = str(event.pure_text).strip()
+        current_cache = user_cache.get(user_id)
+        if current_cache is None and pure_text != "#nano":
+            return
+        if current_cache is None:
+            init_user_cache(user_id)
+            current_cache = user_cache[user_id]
         
         if pure_text == "#nano":
             if current_cache["active"]:
@@ -106,8 +116,7 @@ def main(bot: ExtendBot, config):
                 return
             
             messages_to_process = current_cache["messages"].copy()
-            current_cache["active"] = False
-            current_cache["messages"] = []
+            user_cache.pop(user_id, None)
             
             text_parts = []
             image_parts = []

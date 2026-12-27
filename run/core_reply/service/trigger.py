@@ -53,8 +53,12 @@ class TriggerChecker:
         # 是否使用流式请求以防止网关层超时
         self.use_stream: bool = llm_cfg.get("stream", False)
 
-        # 建立高并发连接池
-        limits = httpx.Limits(max_keepalive_connections=200, max_connections=500)
+        # 建立有界连接池（避免长挂机保留过多空闲 TLS 连接）
+        limits = httpx.Limits(
+            max_keepalive_connections=20,
+            max_connections=60,
+            keepalive_expiry=30.0,
+        )
         self.http_client = httpx.AsyncClient(limits=limits, timeout=12.0)
 
         # --- 窗口聚合与群聊时序上下文配置 ---
@@ -585,6 +589,19 @@ class TriggerChecker:
             if str(qq) == str(bot_self_id):
                 return True
         return False
+    async def aclose(self) -> None:
+        """插件卸载或退出时取消窗口定时任务并关闭 httpx 连接池。"""
+        for win in list(self._group_windows.values()):
+            task = win.get("timer_task")
+            if task is not None and not task.done():
+                task.cancel()
+        self._group_windows.clear()
+        if self.http_client is not None and not self.http_client.is_closed:
+            try:
+                await self.http_client.aclose()
+            except Exception:
+                pass
+
     @staticmethod
     def _remove_at_segments(event, text: str, bot_name: str, bot_self_id: int) -> str:
         return render_message_text(event, bot_self_id, bot_name, fallback=text)

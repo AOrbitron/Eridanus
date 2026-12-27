@@ -158,9 +158,49 @@ class ReplyEngine(metaclass=_ReplyEngineSingletonMeta):
     def _cache_set(self, key: str, value: str) -> None:
         ttl = self.cfg.core_reply.config.get("concurrency", {}).get("name_cache_ttl", 300)
         now = time.monotonic()
-        if len(self._name_cache) > 5000:
+        if len(self._name_cache) >= 1000:
             self._name_cache = {k: v for k, v in self._name_cache.items() if v[1] > now}
+            while len(self._name_cache) >= 1000:
+                self._name_cache.pop(next(iter(self._name_cache)), None)
         self._name_cache[key] = (value, now + ttl)
+
+    def trim_memory(self) -> None:
+        """定期裁剪引擎缓存与 SQLite 页缓存。"""
+        now = time.monotonic()
+        if self._name_cache:
+            self._name_cache = {k: v for k, v in self._name_cache.items() if v[1] > now}
+        if hasattr(self, "context") and hasattr(self.context, "trim_memory"):
+            self.context.trim_memory()
+        if hasattr(self, "rag_memory") and hasattr(self.rag_memory, "trim_memory"):
+            self.rag_memory.trim_memory()
+
+    async def aclose(self) -> None:
+        """卸载或关闭插件时释放网络连接池与数据库连接。"""
+        try:
+            if hasattr(self, "impression_updater") and hasattr(self.impression_updater, "aclose"):
+                await self.impression_updater.aclose()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "llm") and hasattr(self.llm, "aclose"):
+                await self.llm.aclose()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "rag_memory") and hasattr(self.rag_memory, "aclose"):
+                await self.rag_memory.aclose()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "context") and hasattr(self.context, "close"):
+                self.context.close()
+        except Exception:
+            pass
+        self._name_cache.clear()
+        with self._init_lock:
+            self._initialized = False
+            if type(self)._instance is self:
+                type(self)._instance = None
 
     # --------------------------------------------------
 
