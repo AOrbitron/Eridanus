@@ -408,31 +408,57 @@ class MilkyAdapter:
                 content = sdata.get("content", [])
                 if not isinstance(content, list):
                     content = [content]
-                node = {"user_id": int(sdata.get("user_id", 0)),
-                        "sender_name": sdata.get("nickname", "bot"),
+                node = {"user_id": MilkyAdapter._to_int_id(sdata.get("user_id"), 0),
+                        "sender_name": str(sdata.get("nickname") or sdata.get("sender_name") or "bot"),
                         "segments": MilkyAdapter.onebot_to_milky_segments(content)}
                 if milky_segs and milky_segs[-1]["type"] == "forward":
                     milky_segs[-1]["data"]["messages"].append(node)
                 else:
                     milky_segs.append({"type": "forward", "data": {"messages": [node]}})
             elif stype in ["mention", "at"]:
-                qq = str(sdata.get("qq", sdata.get("user_id", "")))
+                qq = str(sdata.get("qq", sdata.get("user_id", ""))).strip()
                 if qq in ("all", "0"):
                     milky_segs.append({"type": "mention_all", "data": {}})
-                else:
-                    milky_segs.append({"type": "mention", "data": {"user_id": int(qq)}})
+                elif qq:
+                    uid = MilkyAdapter._to_int_id(qq, 0)
+                    if uid:
+                        milky_segs.append({"type": "mention", "data": {"user_id": uid}})
             elif stype == "face":
                 face_id = sdata.get("face_id", sdata.get("id", 0))
                 milky_segs.append({"type": "face", "data": {"face_id": str(face_id)}})
             elif stype in ["image", "mface", "video"]:
                 uri = MilkyAdapter._media_uri(sdata.get("uri") or sdata.get("url") or sdata.get("file"))
-                milky_segs.append({"type": "video" if stype == "video" else "image", "data": {"uri": uri}})
+                if not uri and stype == "mface":
+                    fallback_summary = str(sdata.get("summary") or "").strip()
+                    if fallback_summary:
+                        milky_segs.append({"type": "text", "data": {"text": fallback_summary}})
+                    continue
+                if stype == "video":
+                    seg_data = {"uri": uri}
+                    if sdata.get("thumb_uri"):
+                        seg_data["thumb_uri"] = MilkyAdapter._media_uri(sdata["thumb_uri"])
+                    milky_segs.append({"type": "video", "data": seg_data})
+                else:
+                    seg_data = {"uri": uri}
+                    sub_type = "sticker" if stype == "mface" else sdata.get("sub_type")
+                    if sub_type in ("normal", "sticker"):
+                        seg_data["sub_type"] = sub_type
+                    if sdata.get("summary"):
+                        seg_data["summary"] = str(sdata["summary"])
+                    milky_segs.append({"type": "image", "data": seg_data})
             elif stype == "record":
                 uri = MilkyAdapter._media_uri(sdata.get("uri") or sdata.get("url") or sdata.get("file"))
                 milky_segs.append({"type": "record", "data": {"uri": uri}})
             elif stype == "reply":
                 seq = sdata.get("message_seq", sdata.get("id", 0))
                 milky_segs.append({"type": "reply", "data": {"message_seq": int(seq)}})
+            elif stype in ("json", "light_app"):
+                payload = sdata.get("json_payload")
+                if payload is None:
+                    payload = sdata.get("data", "")
+                if not isinstance(payload, str):
+                    payload = json.dumps(payload, ensure_ascii=False)
+                milky_segs.append({"type": "light_app", "data": {"json_payload": payload}})
             elif stype == "file":
                 # Milky 1.3 OutgoingSegment 不支持 file 段，文件必须通过 upload_group_file / upload_private_file 上传
                 fname = str(sdata.get("file_name") or sdata.get("name") or "").strip() or MilkyAdapter._file_name_from_ref(
@@ -449,52 +475,84 @@ class MilkyAdapter:
         for seg in milky_segments:
             stype = seg.get("type", "text")
             sdata = seg.get("data", {})
+            if not isinstance(sdata, dict):
+                sdata = {}
             if stype == "text":
-                ob_segs.append({"type": "text", "data": {"text": sdata.get("text", "")}})
+                ob_segs.append({"type": "text", "data": {"text": str(sdata.get("text") or "")}})
             elif stype == "mention":
-                ob_segs.append({"type": "at", "data": {"qq": str(sdata.get("user_id", ""))}})
+                at_data = {"qq": str(sdata.get("user_id", ""))}
+                if sdata.get("name"):
+                    at_data["name"] = str(sdata["name"])
+                ob_segs.append({"type": "at", "data": at_data})
             elif stype == "mention_all":
                 ob_segs.append({"type": "at", "data": {"qq": "all"}})
             elif stype == "face":
                 ob_segs.append({"type": "face", "data": {"id": str(sdata.get("face_id", ""))}})
             elif stype == "image":
-                uri = sdata.get("temp_url") or sdata.get("uri") or ""
+                uri = str(sdata.get("temp_url") or sdata.get("url") or sdata.get("uri") or "")
                 ob_segs.append({
                     "type": "image",
                     "data": {
                         "file": uri,
                         "url": uri,
-                        "summary": sdata.get("summary", ""),
-                        "sub_type": sdata.get("sub_type", "normal")
+                        "summary": str(sdata.get("summary") or ""),
+                        "sub_type": str(sdata.get("sub_type") or "normal")
                     }
                 })
             elif stype == "record":
-                uri = sdata.get("temp_url") or sdata.get("uri") or ""
+                uri = str(sdata.get("temp_url") or sdata.get("url") or sdata.get("uri") or "")
                 ob_segs.append({"type": "record", "data": {"file": uri, "url": uri}})
             elif stype == "video":
-                uri = sdata.get("temp_url") or sdata.get("uri") or ""
+                uri = str(sdata.get("temp_url") or sdata.get("url") or sdata.get("uri") or "")
                 ob_segs.append({"type": "video", "data": {"file": uri, "url": uri}})
             elif stype == "reply":
-                ob_segs.append({"type": "reply", "data": {"id": sdata.get("message_seq", 0)}})
+                ob_segs.append({"type": "reply", "data": {"id": MilkyAdapter._to_int_id(sdata.get("message_seq"), 0)}})
             elif stype == "file":
-                ob_segs.append({"type": "file", "data": {
-                    "file": sdata.get("file_id", ""), "name": sdata.get("file_name", ""),
-                    "file_id": sdata.get("file_id", ""), "file_size": sdata.get("file_size", 0)}})
+                file_id = str(sdata.get("file_id") or "")
+                file_data = {
+                    "file": file_id,
+                    "name": str(sdata.get("file_name") or ""),
+                    "file_id": file_id,
+                    "file_size": sdata.get("file_size", 0),
+                }
+                if sdata.get("file_hash"):
+                    file_data["file_hash"] = str(sdata["file_hash"])
+                ob_segs.append({"type": "file", "data": file_data})
             elif stype == "forward":
                 ob_segs.append({
                     "type": "forward",
                     "data": {"id": str(sdata.get("forward_id") or sdata.get("id") or "")}
                 })
             elif stype == "market_face":
+                emoji_id = str(sdata.get("emoji_id") or sdata.get("face_id") or "")
+                pkg_raw = sdata.get("emoji_package_id")
+                if pkg_raw is None:
+                    pkg_raw = sdata.get("package_id", "")
+                url = str(sdata.get("url") or sdata.get("temp_url") or "")
+                if not url and len(emoji_id) >= 2:
+                    url = f"https://gxh.vip.qq.com/club/item/parcel/item/{emoji_id[:2]}/{emoji_id}/raw300.gif"
                 ob_segs.append({
                     "type": "mface",
                     "data": {
-                        "summary": sdata.get("face_name", ""),
-                        "url": "",
-                        "emoji_id": str(sdata.get("face_id", "")),
-                        "emoji_package_id": str(sdata.get("package_id", ""))
+                        "summary": str(sdata.get("summary") or sdata.get("face_name") or ""),
+                        "url": url,
+                        "emoji_id": emoji_id,
+                        "emoji_package_id": str(pkg_raw),
+                        "key": str(sdata.get("key") or ""),
                     }
                 })
+            elif stype == "light_app":
+                payload = sdata.get("json_payload")
+                if payload is None:
+                    payload = sdata.get("data", "")
+                if not isinstance(payload, str):
+                    payload = json.dumps(payload, ensure_ascii=False)
+                ob_segs.append({"type": "json", "data": {"data": payload}})
+            elif stype == "xml":
+                payload = sdata.get("xml_payload")
+                if payload is None:
+                    payload = sdata.get("data", "")
+                ob_segs.append({"type": "xml", "data": {"data": str(payload)}})
             else:
                 ob_segs.append({"type": stype, "data": sdata})
         return ob_segs
@@ -578,10 +636,86 @@ class MilkyAdapter:
             "message_seq": result["message_seq"], "sender_id": self.id,
             "time": result.get("time", int(time.time())), "segments": segments})
 
+    @staticmethod
+    def _to_int_id(value: Any, default: int = 0) -> int:
+        if value in (None, ""):
+            return default
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def _build_nudge_event_dict(cls, event_type: str, event_data: dict, event_time: int, self_id: int) -> dict:
+        """将 Milky 1.3 的 group_nudge / friend_nudge 准确转换为 OneBot v11 PokeNotifyEvent 字典。
+
+        - group_nudge: sender_id 为发起者，receiver_id 为被戳者（严禁缺失时回退为 self_id）
+        - friend_nudge: 依据 is_self_send / is_self_receive 结合 self_id 与好友 user_id 判定发起者与被戳者
+        - 映射 display_action / display_suffix / display_action_img_url 到兼容 NapCat 的 raw_info 及原生字段
+        """
+        if event_type == "friend_nudge":
+            peer_id = cls._to_int_id(event_data.get("user_id"), 0)
+            if "is_self_send" in event_data or "is_self_receive" in event_data:
+                sender_id = self_id if bool(event_data.get("is_self_send")) else peer_id
+                target_id = self_id if bool(event_data.get("is_self_receive")) else peer_id
+            else:
+                raw_sender = event_data.get("sender_id")
+                sender_id = cls._to_int_id(raw_sender, peer_id) if raw_sender is not None else peer_id
+                raw_receiver = event_data.get("receiver_id")
+                if raw_receiver is None:
+                    raw_receiver = event_data.get("target_id")
+                target_id = cls._to_int_id(raw_receiver, 0)
+            group_id = None
+        else:
+            raw_sender = event_data.get("sender_id")
+            if raw_sender is None:
+                raw_sender = event_data.get("user_id")
+            sender_id = cls._to_int_id(raw_sender, 0)
+            raw_receiver = event_data.get("receiver_id")
+            if raw_receiver is None:
+                raw_receiver = event_data.get("target_id")
+            target_id = cls._to_int_id(raw_receiver, 0)
+            raw_gid = event_data.get("group_id")
+            group_id = cls._to_int_id(raw_gid, 0) if raw_gid is not None else None
+
+        display_action = str(event_data.get("display_action") or "").strip() or "戳了戳"
+        display_suffix = str(event_data.get("display_suffix") or "")
+        display_action_img_url = str(event_data.get("display_action_img_url") or "")
+        raw_info = [
+            {"type": "qq", "uid": str(sender_id)},
+            {"type": "img", "src": display_action_img_url},
+            {"type": "nor", "txt": display_action},
+            {"type": "qq", "uid": str(target_id)},
+            {"type": "nor", "txt": display_suffix},
+        ]
+        return {
+            "post_type": "notice",
+            "notice_type": "notify",
+            "sub_type": "poke",
+            "self_id": int(self_id),
+            "sender_id": int(sender_id),
+            "user_id": int(sender_id),
+            "target_id": int(target_id),
+            "group_id": group_id,
+            "raw_info": raw_info,
+            "display_action": display_action,
+            "display_suffix": display_suffix,
+            "display_action_img_url": display_action_img_url,
+            "time": event_time,
+            "adapter_source": "milky",
+        }
+
     async def _dispatch_milky_event(self, data: dict):
         event_type = data.get("event_type", "")
         event_data = data.get("data", {})
         event_time = data.get("time", int(time.time()))
+        raw_self_id = data.get("self_id")
+        if raw_self_id not in (None, "", 0, "0"):
+            try:
+                self.id = int(raw_self_id)
+            except (TypeError, ValueError):
+                pass
+        self_id = self.id
 
         ob_event_dict = None
 
@@ -597,7 +731,8 @@ class MilkyAdapter:
                 if segment.get("type") == "reply":
                     quoted = segment.get("data", {})
                     if quoted.get("segments"):
-                        native_seq = int(quoted["message_seq"])
+                        native_seq = self._to_int_id(quoted.get("message_seq"), 0)
+                        quoted["message_seq"] = native_seq
                         original = self._find_quoted_original(scene, peer, quoted) if native_seq == 0 else None
                         if native_seq == 0:
                             identity = json.dumps([self.id, scene, peer, quoted], sort_keys=True, ensure_ascii=False)
@@ -651,13 +786,38 @@ class MilkyAdapter:
                 ob_event_dict = {
                     "post_type": "message",
                     "message_type": "private",
-                    "sub_type": "friend",
+                    "sub_type": "group" if scene == "temp" else "friend",
                     "message_id": message_seq,
                     "user_id": user_id,
                     "message": ob_message,
                     "raw_message": raw_msg,
                     "font": 0,
                     "sender": sender_dict,
+                    "time": event_time,
+                    "adapter_source": "milky",
+                }
+
+        elif event_type == "message_recall":
+            recall_scene = event_data.get("message_scene", "group" if "group_id" in event_data else "friend")
+            peer_id = self._to_int_id(event_data.get("peer_id") if event_data.get("peer_id") is not None else event_data.get("group_id"), 0)
+            msg_seq = self._to_int_id(event_data.get("message_seq"), 0)
+            if recall_scene == "group":
+                ob_event_dict = {
+                    "post_type": "notice",
+                    "notice_type": "group_recall",
+                    "group_id": peer_id,
+                    "user_id": self._to_int_id(event_data.get("sender_id") if event_data.get("sender_id") is not None else event_data.get("author_id"), 0),
+                    "operator_id": self._to_int_id(event_data.get("operator_id"), 0),
+                    "message_id": msg_seq,
+                    "time": event_time,
+                    "adapter_source": "milky",
+                }
+            else:
+                ob_event_dict = {
+                    "post_type": "notice",
+                    "notice_type": "friend_recall",
+                    "user_id": self._to_int_id(event_data.get("sender_id") if event_data.get("sender_id") is not None else peer_id, 0),
+                    "message_id": msg_seq,
                     "time": event_time,
                     "adapter_source": "milky",
                 }
@@ -685,66 +845,90 @@ class MilkyAdapter:
             }
 
         elif event_type in ["group_nudge", "friend_nudge"]:
-            sender_id = event_data.get("sender_id", event_data.get("user_id", 0))
-            target_id = event_data.get("target_id", self.id)
-            if event_type == "friend_nudge":
-                sender_id = self.id if event_data.get("is_self_send") else event_data.get("user_id", 0)
-                target_id = self.id if event_data.get("is_self_receive") else event_data.get("user_id", 0)
+            ob_event_dict = self._build_nudge_event_dict(event_type, event_data, event_time, self_id)
+
+        elif event_type == "group_file_upload":
             ob_event_dict = {
                 "post_type": "notice",
-                "notice_type": "notify",
-                "sub_type": "poke",
-                "sender_id": int(sender_id),
-                "user_id": int(sender_id),
-                "target_id": int(target_id),
-                "group_id": int(event_data.get("group_id", 0)) if "group_id" in event_data else None,
+                "notice_type": "group_upload",
+                "group_id": self._to_int_id(event_data.get("group_id"), 0),
+                "user_id": self._to_int_id(event_data.get("user_id"), 0),
+                "file": {
+                    "id": str(event_data.get("file_id") or ""),
+                    "name": str(event_data.get("file_name") or ""),
+                    "size": self._to_int_id(event_data.get("file_size"), 0),
+                    "busid": 0,
+                },
                 "time": event_time,
                 "adapter_source": "milky",
             }
 
         elif event_type == "group_member_increase":
+            invitor_id = self._to_int_id(event_data.get("invitor_id"), 0)
+            operator_id = self._to_int_id(event_data.get("operator_id"), 0)
+            is_invite = bool(invitor_id and not operator_id)
             ob_event_dict = {
                 "post_type": "notice",
                 "notice_type": "group_increase",
-                "sub_type": "approve",
-                "group_id": int(event_data.get("group_id", 0)),
-                "user_id": int(event_data.get("user_id", 0)),
-                "operator_id": int(event_data.get("operator_id") or 0),
+                "sub_type": "invite" if is_invite else "approve",
+                "group_id": self._to_int_id(event_data.get("group_id"), 0),
+                "user_id": self._to_int_id(event_data.get("user_id"), 0),
+                "operator_id": invitor_id if is_invite else operator_id,
                 "time": event_time,
                 "adapter_source": "milky",
             }
 
         elif event_type == "group_member_decrease":
+            dec_uid = self._to_int_id(event_data.get("user_id"), 0)
+            dec_op = self._to_int_id(event_data.get("operator_id"), 0)
+            if dec_op and dec_op != dec_uid:
+                dec_sub = "kick_me" if dec_uid == self_id else "kick"
+            else:
+                dec_sub = "leave"
             ob_event_dict = {
                 "post_type": "notice",
                 "notice_type": "group_decrease",
-                "sub_type": "leave",
-                "group_id": int(event_data.get("group_id", 0)),
-                "user_id": int(event_data.get("user_id", 0)),
-                "operator_id": int(event_data.get("operator_id") or 0),
+                "sub_type": dec_sub,
+                "group_id": self._to_int_id(event_data.get("group_id"), 0),
+                "user_id": dec_uid,
+                "operator_id": dec_op,
                 "time": event_time,
                 "adapter_source": "milky",
             }
 
-        if event_type in ("group_admin_change", "group_member_mute", "group_whole_mute"):
+        elif event_type in ("group_admin_change", "group_mute", "group_member_mute", "group_whole_mute"):
             is_admin = event_type == "group_admin_change"
-            duration = int(event_data.get("duration", 0))
-            muted = event_data.get("is_mute", duration > 0)
-            ob_event_dict = {"post_type": "notice", "notice_type": "group_admin" if is_admin else "group_ban",
-                             "sub_type": ("set" if event_data.get("is_set") else "unset") if is_admin else ("ban" if muted else "lift_ban"),
-                             "group_id": int(event_data.get("group_id", 0)), "user_id": int(event_data.get("user_id", 0)),
-                             "operator_id": int(event_data.get("operator_id") or 0), "duration": duration,
-                             "time": event_time, "adapter_source": "milky"}
+            is_whole = event_type == "group_whole_mute"
+            duration = self._to_int_id(event_data.get("duration"), 0)
+            muted = bool(event_data.get("is_mute")) if is_whole else (bool(event_data.get("is_mute")) if "is_mute" in event_data else duration > 0)
+            if is_whole:
+                duration = -1 if muted else 0
+            ob_event_dict = {
+                "post_type": "notice",
+                "notice_type": "group_admin" if is_admin else "group_ban",
+                "sub_type": ("set" if event_data.get("is_set") else "unset") if is_admin else ("ban" if muted else "lift_ban"),
+                "group_id": self._to_int_id(event_data.get("group_id"), 0),
+                "user_id": 0 if is_whole else self._to_int_id(event_data.get("user_id"), 0),
+                "operator_id": self._to_int_id(event_data.get("operator_id"), 0),
+                "duration": duration,
+                "time": event_time,
+                "adapter_source": "milky",
+            }
         elif event_type in ("friend_request", "group_join_request", "group_invited_join_request", "group_invitation"):
             flag = uuid.uuid4().hex
             self._request_context[flag] = (event_type, dict(event_data))
             if len(self._request_context) > 1024:
                 self._request_context.pop(next(iter(self._request_context)))
+            req_uid = (
+                self._to_int_id(event_data.get("target_user_id"), 0) or self._to_int_id(event_data.get("initiator_id"), 0)
+                if event_type == "group_invited_join_request"
+                else self._to_int_id(event_data.get("initiator_id"), 0)
+            )
             ob_event_dict = {"post_type": "request", "request_type": "friend" if event_type == "friend_request" else "group",
-                             "user_id": int(event_data.get("initiator_id", 0)), "flag": flag,
+                             "user_id": req_uid, "flag": flag,
                              "comment": event_data.get("comment", ""), "time": event_time, "adapter_source": "milky"}
             if event_type != "friend_request":
-                ob_event_dict.update(group_id=int(event_data.get("group_id", 0)),
+                ob_event_dict.update(group_id=self._to_int_id(event_data.get("group_id"), 0),
                                      sub_type="invite" if event_type == "group_invitation" else "add")
 
         if not ob_event_dict:
@@ -889,7 +1073,7 @@ class MilkyAdapter:
     async def send(self, event: EventBase, components: Union[str, list], Quote: bool = False):
         components = self._normalize_components(components)
 
-        if Quote and hasattr(event, "message_id"):
+        if Quote and getattr(event, "message_id", None) not in (None, 0, "0", 114514, "114514"):
             components = [Reply(id=str(event.message_id)), *components]
 
         if hasattr(event, "group_id") and event.group_id:
@@ -1195,8 +1379,11 @@ class MilkyAdapter:
             "user_id": int(user_id)
         })
 
-    async def friend_poke(self, user_id: int):
-        return await self._call_api("send_friend_nudge", {"user_id": int(user_id)})
+    async def friend_poke(self, user_id: int, is_self: bool = False):
+        return await self._call_api("send_friend_nudge", {
+            "user_id": int(user_id),
+            "is_self": bool(is_self),
+        })
 
     async def send_group_forward_msg(self, group_id: int, components: Union[str, list]):
         comps = self._normalize_components(components)
@@ -1278,9 +1465,11 @@ class MilkyAdapter:
         if result.get("status") == "ok":
             messages = []
             for message in (result.get("data") or {}).get("messages", []):
+                ob_segs = self.milky_to_onebot_segments(await self._resolve_media_segments(message.get("segments", [])))
                 messages.append({**message, "sender": {"nickname": message.get("sender_name", ""),
                                                        "user_id": message.get("user_id", 0)},
-                                 "content": self.milky_to_onebot_segments(await self._resolve_media_segments(message.get("segments", [])))})
+                                 "content": ob_segs,
+                                 "message": ob_segs})
             result["data"] = {"messages": messages}
         return result
 

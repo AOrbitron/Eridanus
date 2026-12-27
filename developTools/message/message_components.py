@@ -44,9 +44,11 @@ class File(MessageComponent):
     file_id: Annotated[Optional[str],OnlySend] = Field(default="",description="图片类型")
     path: Annotated[Optional[str], OnlySend] = Field(default="",description="文件路径")
     file_size: Annotated[Optional[Union[str, int]], OnlySend] = Field(default="",description="文件大小")
+    file_hash: Annotated[Optional[str], OnlySend] = Field(default="",description="文件哈希")
     def __init__(self, **data):
         super().__init__(**data)
-        if self.file and not (
+        is_remote_ref = bool(self.file_id) and not os.path.exists(self.file)
+        if self.file and not is_remote_ref and not (
                 self.file.startswith("http://")
                 or self.file.startswith("https://")
                 or self.file.startswith("file://")
@@ -102,11 +104,11 @@ class Image(MessageComponent):
 
 class Mface(MessageComponent):
     comp_type: str = "mface"
-    summary: Annotated[str, OnlySend] = Field(description="表情包描述")
-    url: Annotated[str, OnlySend] = Field(description="表情包 URL")
-    emoji_id : Annotated[str, OnlySend] = Field(description="表情包 ID")
-    emoji_package_id: Annotated[int|str, OnlySend] = Field(description="表情包包 ID")
-    key: Annotated[str, OnlySend] = Field(description="表情包 Key")
+    summary: Annotated[str, OnlySend] = Field(default="", description="表情包描述")
+    url: Annotated[str, OnlySend] = Field(default="", description="表情包 URL")
+    emoji_id : Annotated[str, OnlySend] = Field(default="", description="表情包 ID")
+    emoji_package_id: Annotated[int|str, OnlySend] = Field(default="", description="表情包包 ID")
+    key: Annotated[str, OnlySend] = Field(default="", description="表情包 Key")
 
 class Record(MessageComponent):
     comp_type: str = "record"

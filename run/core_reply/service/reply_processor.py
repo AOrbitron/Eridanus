@@ -168,7 +168,7 @@ class ReplyProcessor:
                 await asyncio.sleep(delay)
             
             components =[]
-            if i == 0 and quote_message_id and self.quote_reply:
+            if i == 0 and quote_message_id not in (None, 0, "0", 114514, "114514") and self.quote_reply:
                 if random.randint(1, 100) <= self.quote_probability:
                     components.append(Reply(id=quote_message_id))
 

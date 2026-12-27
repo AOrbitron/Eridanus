@@ -122,6 +122,22 @@ def main(bot, config):
         bot.logger.info(f"{event.operator_id} 赞了你！")
         await bot.send_friend_message(event.operator_id, "谢谢！")
 
+    def _format_poke_text(event: PokeNotifyEvent, display_name: str, bot_name: str) -> str:
+        raw_info = getattr(event, "raw_info", None)
+        if isinstance(raw_info, list) and len(raw_info) >= 5:
+            action = str((raw_info[2] or {}).get("txt", "")) if isinstance(raw_info[2], dict) else ""
+            suffix = str((raw_info[4] or {}).get("txt", "")) if isinstance(raw_info[4], dict) else ""
+            if action or suffix:
+                return f"{display_name}{action or '戳了戳'}{bot_name}{suffix}"
+        display_action = getattr(event, "display_action", None)
+        display_suffix = getattr(event, "display_suffix", None)
+        if display_action is not None or display_suffix is not None:
+            action = str(display_action or "").strip() or "戳了戳"
+            suffix = str(display_suffix or "")
+            return f"{display_name}{action}{bot_name}{suffix}"
+        bot.logger.error("获取不到戳一戳文本")
+        return f"{display_name}{random.choice(['戳了戳', '拍了拍', '摸了摸'])}{bot_name}"
+
     @bot.on(PokeNotifyEvent)
     async def pokeHandler(event: PokeNotifyEvent):
         """
@@ -131,165 +147,201 @@ def main(bot, config):
             return
         if event.group_id and event.group_id in [913122269,1050663831]:
             return
-        if event.target_id == bot.id:
-            if event.group_id:
-                try:
-                    data = await bot.get_group_member_info(group_id=event.group_id, user_id=event.user_id)
-                    user_name = data["data"]["nickname"]
-                except:
-                    user_name = ""
-                bot_name = config.common_config.basic_config["bot"]
-                user_info = await get_user(event.user_id, user_name)
-                try:
-                    text = f"{user_info.nickname}{event.raw_info[2]['txt']}{bot_name}{event.raw_info[4]['txt']}"
-                except:
-                    bot.logger.error("获取不到戳一戳文本")
-                    text = random.choice(["戳一戳你~","摸摸头","拍拍你"])
-                bot.logger.info(text)
-                # print(text)
-                if config.system_plugin.config['api_implements']['nudge']['is_Reply_with_meme']:
-                    if random.randint(1, 100) < config.system_plugin.config['api_implements']['nudge'][
-                        'Reply_with_meme_probability']:
-                        if config.system_plugin.config['api_implements']['nudge']['Reply_with_meme_method'] == 'url':
-                            img_path = f"data/pictures/cache/{random_str()}.gif"
-                            for url_img in config.system_plugin.config['api_implements']['nudge'][
-                                'Reply_with_meme_url']:
-                                try:
-                                    await download_img(url_img, img_path)
-                                    break
-                                except:
-                                    continue
-                        else:
-                            directory_img_check = config.system_plugin.config['api_implements']['nudge'][
-                                'Reply_with_meme_local']
-                            files_img_check = [f for f in os.listdir(directory_img_check) if
-                                               os.path.isfile(os.path.join(directory_img_check, f))]
-                            img_path = os.path.join(directory_img_check,
-                                                    files_img_check[random.randint(0, len(files_img_check) - 1)])
-                        await bot.send_group_message(event.group_id, Image(file=img_path))
-                        return
-                if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
-                    if not config.core_reply.config["enable"]:
-                        r = await aiReplyCore(
-                            [{"text": text}],
-                            event.user_id,
-                            config,
-                            tools=tools,
-                            bot=bot,
-                            event=poke_notify_to_group_message(event),
-                        )
-                    else:
-                        # 最新版本ai对话
-                        asyncio.create_task(engine.handle(bot, poke_notify_to_group_message(event), text))
-                        return
-                else:
-                    reply_list = config.system_plugin.config['api_implements']['nudge']['replylist']
-                    nonlocal nudge_list
-                    if len(reply_list) == len(nudge_list): nudge_list = []
-                    r = random.choice(reply_list)
-                    for r_num in range(0, len(reply_list)):
-                        if r in nudge_list:
-                            r = random.choice(reply_list)
-                        else:
-                            break
-                    nudge_list.append(r)
-                if r:
-                    await bot.send_group_message(event.group_id, r)
-
+        bot_ids = {
+            int(x) for x in (getattr(bot, "id", None), getattr(event, "self_id", None))
+            if x not in (None, "", 0, "0")
+        }
+        if not bot_ids or event.target_id not in bot_ids:
+            return
+        if not event.user_id or event.user_id in bot_ids:
+            return
+        if event.group_id:
+            user_card = ""
+            user_nickname = ""
+            try:
+                data = await bot.get_group_member_info(group_id=event.group_id, user_id=event.user_id)
+                member_data = (data or {}).get("data") or {}
+                if isinstance(member_data, dict):
+                    user_card = str(member_data.get("card") or "").strip()
+                    user_nickname = str(member_data.get("nickname") or "").strip()
+            except Exception:
+                pass
+            preferred_name = user_card or user_nickname
+            bot_name = config.common_config.basic_config["bot"]
+            user_info = await get_user(event.user_id, preferred_name)
+            display_name = preferred_name or (getattr(user_info, "nickname", "") if user_info else "") or str(event.user_id)
+            text = _format_poke_text(event, display_name, bot_name)
+            bot.logger.info(text)
+            # print(text)
+            if config.system_plugin.config['api_implements']['nudge']['is_Reply_with_meme']:
                 if random.randint(1, 100) < config.system_plugin.config['api_implements']['nudge'][
-                    'counter_probability']:
-                    await bot.group_poke(event.group_id, event.user_id)
+                    'Reply_with_meme_probability']:
+                    if config.system_plugin.config['api_implements']['nudge']['Reply_with_meme_method'] == 'url':
+                        img_path = f"data/pictures/cache/{random_str()}.gif"
+                        for url_img in config.system_plugin.config['api_implements']['nudge'][
+                            'Reply_with_meme_url']:
+                            try:
+                                await download_img(url_img, img_path)
+                                break
+                            except Exception:
+                                continue
+                    else:
+                        directory_img_check = config.system_plugin.config['api_implements']['nudge'][
+                            'Reply_with_meme_local']
+                        files_img_check = [f for f in os.listdir(directory_img_check) if
+                                           os.path.isfile(os.path.join(directory_img_check, f))]
+                        img_path = os.path.join(directory_img_check,
+                                                files_img_check[random.randint(0, len(files_img_check) - 1)])
+                    await bot.send_group_message(event.group_id, Image(file=img_path))
+                    return
+            synthetic_event = poke_notify_to_group_message(
+                event,
+                message_content=text,
+                sender_nickname=user_nickname or display_name,
+                sender_card=user_card,
+            )
+            if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
+                if not config.core_reply.config["enable"]:
+                    r = await aiReplyCore(
+                        [{"text": text}],
+                        event.user_id,
+                        config,
+                        tools=tools,
+                        bot=bot,
+                        event=synthetic_event,
+                    )
+                else:
+                    # 最新版本ai对话
+                    asyncio.create_task(engine.handle(bot, synthetic_event, text))
+                    return
             else:
-                bot_name = config.common_config.basic_config["bot"]
-                user_info = await get_user(event.user_id)
-                text = f"{user_info.nickname}{event.raw_info[2]['txt']}{bot_name}{event.raw_info[4]['txt']}"
-                bot.logger.info(text)
-                if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
-                    if not config.core_reply.config["enable"]:
-                        r = await aiReplyCore(
-                            [{"text": text}],
-                            event.user_id,
-                            config,
-                            tools=tools,
-                            bot=bot,
-                            event=poke_notify_to_group_message(event),
-                        )
+                reply_list = config.system_plugin.config['api_implements']['nudge']['replylist']
+                nonlocal nudge_list
+                if len(reply_list) == len(nudge_list): nudge_list = []
+                r = random.choice(reply_list)
+                for r_num in range(0, len(reply_list)):
+                    if r in nudge_list:
+                        r = random.choice(reply_list)
                     else:
-                        # 最新版本ai对话
-                        asyncio.create_task(engine.handle(bot, poke_notify_to_group_message(event), text))
-                        return
+                        break
+                nudge_list.append(r)
+            if r:
+                await bot.send_group_message(event.group_id, r)
 
-
+            if random.randint(1, 100) < config.system_plugin.config['api_implements']['nudge'][
+                'counter_probability']:
+                await bot.group_poke(event.group_id, event.user_id)
+        else:
+            user_nickname = ""
+            try:
+                if hasattr(bot, "get_stranger_info"):
+                    data = await bot.get_stranger_info(event.user_id)
+                    profile = (data or {}).get("data") or {}
+                    if isinstance(profile, dict):
+                        user_nickname = str(profile.get("remark") or profile.get("nickname") or "").strip()
+            except Exception:
+                pass
+            bot_name = config.common_config.basic_config["bot"]
+            user_info = await get_user(event.user_id, user_nickname)
+            display_name = user_nickname or (getattr(user_info, "nickname", "") if user_info else "") or str(event.user_id)
+            text = _format_poke_text(event, display_name, bot_name)
+            bot.logger.info(text)
+            synthetic_event = poke_notify_to_group_message(
+                event,
+                message_content=text,
+                sender_nickname=display_name,
+            )
+            if core_reply_enabled(config) or active_llm_config(config).get("aiReplyCore", False):
+                if not config.core_reply.config["enable"]:
+                    r = await aiReplyCore(
+                        [{"text": text}],
+                        event.user_id,
+                        config,
+                        tools=tools,
+                        bot=bot,
+                        event=synthetic_event,
+                    )
                 else:
-                    reply_list = config.system_plugin.config['api_implements']['nudge']['replylist']
-                    r = random.choice(reply_list)
-                if r:
-                    await bot.send_friend_message(event.user_id, r)
-                if random.randint(1, 100) < config.system_plugin.config['api_implements']['nudge'][
-                    'counter_probability']:
-                    await bot.friend_poke(event.user_id)
+                    # 最新版本ai对话
+                    asyncio.create_task(engine.handle(bot, synthetic_event, text))
+                    return
+            else:
+                reply_list = config.system_plugin.config['api_implements']['nudge']['replylist']
+                r = random.choice(reply_list)
+            if r:
+                await bot.send_friend_message(event.user_id, r)
+            if random.randint(1, 100) < config.system_plugin.config['api_implements']['nudge'][
+                'counter_probability']:
+                await bot.friend_poke(event.user_id)
         # await bot.send_friend_message(event.user_id, "你戳我干啥？")
 
     def poke_notify_to_group_message(poke_event: PokeNotifyEvent,
                                      message_content: str = "[戳一戳]",
-                                     message_id: Optional[int] = None) -> GroupMessageEvent:
+                                     message_id: Optional[int] = None,
+                                     sender_nickname: str = "",
+                                     sender_card: str = ""):
         """
-        将 PokeNotifyEvent 转换为 GroupMessageEvent
+        将 PokeNotifyEvent 转换为对应的群聊/私聊消息事件（群戳转 GroupMessageEvent，私聊戳转 PrivateMessageEvent）
 
         Args:
             poke_event: 戳一戳通知事件
             message_content: 转换后的消息内容，默认为 "[戳一戳]"
-            message_id: 消息ID，如果不提供则使用当前时间戳
+            message_id: 消息ID，默认 0（避免误触发回复引用不存在的假消息ID）
+            sender_nickname: 发起者昵称
+            sender_card: 发起者群名片
 
         Returns:
-            GroupMessageEvent: 转换后的群消息事件
+            GroupMessageEvent | PrivateMessageEvent: 转换后的消息事件
         """
-        # 生成消息ID（如果未提供）
         if message_id is None:
-            message_id = 114514  # 使用毫秒时间戳作为消息ID
+            message_id = 0
 
         # 构造消息结构
         message_dict = {"type": "text", "data": {"text": message_content}}
         message_list = [message_dict]
 
-        # 构造默认的发送者信息
+        # 构造发送者信息
         sender = Sender(
             user_id=poke_event.user_id,
-            nickname="",  # 默认为空，可以根据需要填充
+            nickname=sender_nickname or "",
             sex="unknown",
             age=0,
-            card="",
+            card=sender_card or "",
             area="",
             level="",
-            role="member",  # 默认为普通成员
+            role="member",
             title=""
         )
 
-        # 创建 GroupMessageEvent 实例
-        group_message_event = GroupMessageEvent(
-            # 从 PokeNotifyEvent 继承的字段
+        common_kwargs = dict(
             post_type="message",
-            message_type="group",
             user_id=poke_event.user_id,
-            group_id=poke_event.group_id or 0,  # 如果为 None 则设为 0
-            time=getattr(poke_event, 'time', int(time.time())),  # 使用事件时间或当前时间
-
-            # GroupMessageEvent 特有字段
-            sub_type="normal",
+            self_id=getattr(poke_event, "self_id", 0),
+            adapter_source=getattr(poke_event, "adapter_source", "onebot_v11"),
+            time=getattr(poke_event, "time", int(time.time())),
             message_id=message_id,
             message=message_list,
-            _raw_message=message_content,
-            font=0,  # 默认字体
+            raw_message=message_content,
+            font=0,
             sender=sender,
-            to_me=False,  # 默认不是@机器人
-            reply=None,  # 默认不是回复消息
-            anonymous=None,  # 默认不是匿名消息
-
-            # 其他默认字段
+            to_me=True,
+            reply=None,
             original_message=None,
-            processed_message=[],  # 会在 __init__ 中自动处理
-            message_chain=MessageChain([]),  # 会在 __init__ 中自动设置
-            pure_text=""  # 会在 __init__ 中自动设置
+            processed_message=[],
+            message_chain=MessageChain([]),
         )
 
-        return group_message_event
+        if poke_event.group_id:
+            return GroupMessageEvent(
+                message_type="group",
+                sub_type="normal",
+                group_id=poke_event.group_id,
+                anonymous=None,
+                **common_kwargs,
+            )
+
+        return PrivateMessageEvent(
+            message_type="private",
+            sub_type="friend",
+            **common_kwargs,
+        )

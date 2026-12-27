@@ -171,7 +171,7 @@ class ExtendBot(WebSocketBot):
         if not isinstance(components, list):
             components = [components]
         if hasattr(event, "message_id"):
-            if event.message_id==114514:   #自己构建的假事件没有真正的message_id，这里直接跳过
+            if event.message_id in (None, 0, "0", 114514, "114514"):   #自己构建的假事件没有真正的message_id，这里直接跳过
                 Quote=False
 
         if self.config.common_config.basic_config["protocol"]["onebot_v11"]["adapter_name"] == "Lagrange":
