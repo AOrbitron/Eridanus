@@ -27,15 +27,15 @@ jobs:
       - name: Check Docker Hub credentials
         id: creds
         env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME || 'laisizhe112' }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+          if [ -z "$DOCKERHUB_TOKEN" ]; then
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              echo "::error::Missing GitHub Actions secrets: DOCKERHUB_USERNAME and/or DOCKERHUB_TOKEN."
+              echo "::error::Missing GitHub Actions secret: DOCKERHUB_TOKEN (Name 必须填 DOCKERHUB_TOKEN，Secret 填 dckr_pat_...)."
               exit 1
             fi
-            echo "::warning::DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret is not configured yet; skipping Docker Hub publish."
+            echo "::warning::DOCKERHUB_TOKEN secret is not configured yet; skipping Docker Hub publish."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           else
             echo "ready=true" >> "$GITHUB_OUTPUT"
@@ -58,7 +58,7 @@ jobs:
         if: steps.creds.outputs.ready == 'true'
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          username: ${{ secrets.DOCKERHUB_USERNAME || 'laisizhe112' }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and push Docker image
