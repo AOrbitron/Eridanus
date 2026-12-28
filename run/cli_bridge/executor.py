@@ -171,6 +171,24 @@ def _format_turn_body(res: TurnResult, max_length: int = 6000) -> str:
     return body
 
 
+def _format_safe_display_path(raw_path: str, cwd: str = "") -> str:
+    """将文件路径收敛为相对工作目录的路径或仅文件名，避免在 QQ 群聊暴露本机绝对用户目录。"""
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    if cwd:
+        try:
+            abs_p = os.path.abspath(p)
+            abs_cwd = os.path.abspath(cwd)
+            if os.path.commonpath([abs_p, abs_cwd]) == abs_cwd:
+                rel = os.path.relpath(abs_p, abs_cwd).replace("\\", "/")
+                if rel and rel != ".":
+                    return rel
+        except ValueError:
+            pass
+    return os.path.basename(p.replace("\\", "/")) or p
+
+
 def build_turn_forward_nodes_data(
     res: TurnResult,
     *,
@@ -181,12 +199,15 @@ def build_turn_forward_nodes_data(
     node_max_chars: int = QQ_NODE_MAX_CHARS,
     node_max_bytes: int = QQ_NODE_MAX_BYTES,
     max_nodes: int = QQ_MAX_FORWARD_NODES,
+    show_reasoning: bool = False,
+    show_commands: bool = False,
+    cwd: str = "",
 ) -> List[Tuple[str, str]]:
     """
     构建合并转发 Node 节点列表 [(nickname, text), ...]：
     1. 人设转述汇报（若有，置于最前便于 QQ 聊天卡片外层直接预览）；
     2. trigger_llm 精简客观汇报 + 本轮元数据；
-    3. Codex/Claude 执行过程（思考摘要、执行命令及输出摘录、改动文件清单）；
+    3. 可选执行过程（show_reasoning 开启时展示思考摘要；show_commands 开启时展示执行命令及输出摘录；改动文件仅展示相对路径/文件名）；
     4. 最终详细输出 / 报错详情 + 引用续聊提示。
     每一条 Node 文本均经过 split_qq_chunks 严格控长，避免 QQ 单条消息超限被吞或拒发。
     """
@@ -218,39 +239,41 @@ def build_turn_forward_nodes_data(
     else:
         _append_section(f"{prov} 概览", f"📌【{prov} 任务状态 · {status_badge}】\n{meta_line}")
 
-    # 3. 执行过程：思考摘要 / 命令执行记录 / 改动文件清单
-    reasoning = strip_ansi(res.reasoning_summary or "").strip()
-    if reasoning:
-        if len(reasoning) > 1800:
-            reasoning = reasoning[:1800].rstrip() + "\n... [思考过程已节选]"
-        _append_section(f"{prov} 思考过程", f"🧠【思考摘要】\n{reasoning}")
+    # 3. 执行过程：默认关闭思维链与执行命令展示（防止群聊泄露敏感路径/环境变量/密钥），按配置显式开启
+    if show_reasoning:
+        reasoning = strip_ansi(res.reasoning_summary or "").strip()
+        if reasoning:
+            if len(reasoning) > 1800:
+                reasoning = reasoning[:1800].rstrip() + "\n... [思考过程已节选]"
+            _append_section(f"{prov} 思考过程", f"🧠【思考摘要】\n{reasoning}")
 
-    cmds = res.commands_run or []
-    if cmds:
-        cmd_lines: List[str] = [f"💻【执行命令（共 {len(cmds)} 次）】"]
-        for idx, c in enumerate(cmds[:15], 1):
-            cmd_str = strip_ansi(str(c.get("command") or "")).strip()
-            if len(cmd_str) > 180:
-                cmd_str = cmd_str[:180] + "..."
-            exit_code = c.get("exit_code")
-            st = str(c.get("status") or "")
-            code_tag = f"exit={exit_code}" if exit_code is not None else (st or "done")
-            cmd_lines.append(f"{idx}. [{code_tag}] {cmd_str}")
-            out_tail = strip_ansi(str(c.get("output") or "")).strip()
-            if out_tail:
-                if len(out_tail) > 260:
-                    out_tail = "..." + out_tail[-260:]
-                indented = "\n".join(f"   {ln}" for ln in out_tail.splitlines()[:6])
-                cmd_lines.append(indented)
-        if len(cmds) > 15:
-            cmd_lines.append(f"... [其余 {len(cmds) - 15} 条命令请在 WebUI「CLI 工作台」查看]")
-        _append_section(f"{prov} 执行过程", "\n".join(cmd_lines))
+    if show_commands:
+        cmds = res.commands_run or []
+        if cmds:
+            cmd_lines: List[str] = [f"💻【执行命令（共 {len(cmds)} 次）】"]
+            for idx, c in enumerate(cmds[:15], 1):
+                cmd_str = strip_ansi(str(c.get("command") or "")).strip()
+                if len(cmd_str) > 180:
+                    cmd_str = cmd_str[:180] + "..."
+                exit_code = c.get("exit_code")
+                st = str(c.get("status") or "")
+                code_tag = f"exit={exit_code}" if exit_code is not None else (st or "done")
+                cmd_lines.append(f"{idx}. [{code_tag}] {cmd_str}")
+                out_tail = strip_ansi(str(c.get("output") or "")).strip()
+                if out_tail:
+                    if len(out_tail) > 260:
+                        out_tail = "..." + out_tail[-260:]
+                    indented = "\n".join(f"   {ln}" for ln in out_tail.splitlines()[:6])
+                    cmd_lines.append(indented)
+            if len(cmds) > 15:
+                cmd_lines.append(f"... [其余 {len(cmds) - 15} 条命令请在 WebUI「CLI 工作台」查看]")
+            _append_section(f"{prov} 执行过程", "\n".join(cmd_lines))
 
     files = res.files_changed or []
     if files:
         seen_files: List[str] = []
         for f in files:
-            p = str(f.get("path") or "").strip()
+            p = _format_safe_display_path(str(f.get("path") or "").strip(), cwd=cwd)
             k = str(f.get("kind") or "update").strip()
             if p:
                 item = f"• [{k}] {p}"
@@ -483,17 +506,26 @@ async def distill_cli_result_with_trigger_llm(
     files_desc = ", ".join(
         list(dict.fromkeys(os.path.basename(str(f.get("path", ""))) for f in (res.files_changed or []) if f.get("path")))[:8]
     ) or "无"
-    cmds_desc = "; ".join(
-        f"{str(c.get('command', ''))[:60]} (exit={c.get('exit_code')})"
-        for c in (res.commands_run or [])[:6]
-    ) or "无"
+    cli_cfg = config.cli_bridge.config if hasattr(config, "cli_bridge") else {}
+    allow_cmd_detail = bool((cli_cfg or {}).get("show_commands", False))
+    cmds_list = res.commands_run or []
+    if allow_cmd_detail and cmds_list:
+        cmds_desc = "; ".join(
+            f"{str(c.get('command', ''))[:60]} (exit={c.get('exit_code')})"
+            for c in cmds_list[:6]
+        )
+    elif cmds_list:
+        ok_cnt = sum(1 for c in cmds_list if c.get("exit_code") in (0, None))
+        cmds_desc = f"共执行 {len(cmds_list)} 次后台操作（成功 {ok_cnt} 次，已脱敏隐藏命令明细）"
+    else:
+        cmds_desc = "无"
 
     distill_input = (
         f"【智能体】{provider.capitalize()} CLI\n"
         f"【用户原需求】{(user_prompt or '')[:300]}\n"
         f"【状态】{res.status}（耗时 {res.duration_sec:.1f}s）\n"
         f"【改动文件】{files_desc}\n"
-        f"【执行命令】{cmds_desc}\n"
+        f"【执行统计】{cmds_desc}\n"
         f"【错误信息】{raw_err[:500] if raw_err else '无'}\n"
         f"【原始输出节选】\n{raw_body[:3500]}"
     )

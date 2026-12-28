@@ -202,6 +202,22 @@ def _format_duration(seconds: float) -> str:
     return f"{m} 分钟" if s == 0 else f"{m} 分 {s} 秒"
 
 
+def _safe_phase_label(snap: Optional[Dict[str, Any]]) -> str:
+    """将运行快照阶段映射为脱敏的状态文案，绝不向 QQ 暴露具体命令原文、环境变量或思考片段。"""
+    if not snap:
+        return "正在后台执行..."
+    phase = str(snap.get("phase") or "").strip().lower()
+    mapping = {
+        "starting": "正在初始化任务...",
+        "thinking": "正在分析问题...",
+        "running_command": "正在执行后台操作...",
+        "editing": "正在编辑文件...",
+        "responding": "正在整理回复...",
+        "waiting_interaction": "等待用户确认...",
+    }
+    return mapping.get(phase, "正在后台执行...")
+
+
 async def _progress_reporter(
     bot: Any,
     event: Any,
@@ -209,7 +225,7 @@ async def _progress_reporter(
     interval: float,
     channel_key: str,
 ) -> None:
-    """结构化心跳进度汇报（展示当前阶段、正在执行的命令、已改动文件数及重试提醒）。"""
+    """脱敏心跳进度汇报（仅展示耗时、安全阶段、步骤数与文件名，绝不暴露命令原文或最近动态）。"""
     if interval <= 0 or not bot or not event:
         return
     rt = get_cli_runtime()
@@ -226,18 +242,17 @@ async def _progress_reporter(
             lines = [
                 f"⏳【{session.provider.capitalize()} 执行进展】",
                 f"• 已耗时：{_format_duration(snap.get('elapsed_sec', 0))}",
-                f"• 当前阶段：{str(snap.get('current_action') or '正在执行...')[:160]}",
+                f"• 当前阶段：{_safe_phase_label(snap)}",
             ]
+            cmds = snap.get("commands") or []
+            if cmds:
+                lines.append(f"• 已执行步骤：{len(cmds)} 步")
             files = snap.get("files_changed") or []
             if files:
                 uniq = list(dict.fromkeys(os.path.basename(str(f.get("path", ""))) for f in files if f.get("path")))
                 lines.append(f"• 已触及文件（{len(uniq)}）：{', '.join(uniq[:5])}")
-            steps = snap.get("recent_steps") or []
-            if steps:
-                tail = "\n  > ".join(str(x)[:110] for x in steps[-3:])
-                lines.append(f"• 最近动态：\n  > {tail}")
             if snap.get("retry_warning"):
-                lines.append(f"• ⚠️ {str(snap['retry_warning'])[:180]}")
+                lines.append("• ⚠️ 上游接口正在自动重试，请稍候...")
             lines.append(f"\n💡 引用本消息或直接发 `/{session.provider} <补充>` 可中途纠偏；发 `/{session.provider} stop` 可优雅中止。")
             try:
                 await _send_and_link(bot, event, "\n".join(lines), session.session_id, channel_key)
@@ -300,6 +315,8 @@ async def _deliver_turn_result_to_qq(
     forward_nodes = bool(cfg.get("forward_nodes", True))
     send_raw = bool(cfg.get("send_raw_result", True))
     enable_summary = bool(cfg.get("enable_summary", True)) and include_summary
+    show_reasoning = bool(cfg.get("show_reasoning", False))
+    show_commands = bool(cfg.get("show_commands", False))
 
     uid = getattr(event, "user_id", None)
     gid = getattr(event, "group_id", None)
@@ -343,6 +360,9 @@ async def _deliver_turn_result_to_qq(
             node_max_chars=node_max_chars,
             node_max_bytes=node_max_bytes,
             max_nodes=QQ_MAX_FORWARD_NODES,
+            show_reasoning=show_reasoning,
+            show_commands=show_commands,
+            cwd=session.cwd,
         )
         if await _send_forward_entries(bot, event, entries, session.session_id, channel_key):
             return distilled_brief
@@ -583,7 +603,7 @@ async def run_cli_tool(
         return f"[后台 {prov.capitalize()} 任务已完成 · trigger_llm 精简汇报]\n{distilled}"
     except asyncio.TimeoutError:
         snap = rt.get_active_run_snapshot(session.session_id) or {}
-        cur_act = snap.get("current_action") or "正在后台执行"
+        cur_act = _safe_phase_label(snap)
         return (
             f"已启动 {prov.capitalize()} CLI 后台任务（会话 {session.session_id[-6:]}，当前进展：{cur_act}）。"
             f"任务正在后台异步执行，不阻塞继续聊天；完成后会由后台提炼摘要并自动汇报。"
@@ -674,7 +694,7 @@ async def cli_session_control(
             f"状态：{'运行中' if snap else ('待确认' if pending else '空闲')}",
         ]
         if snap:
-            lines.append(f"耗时：{_format_duration(snap.get('elapsed_sec', 0))}，当前：{snap.get('current_action')}")
+            lines.append(f"耗时：{_format_duration(snap.get('elapsed_sec', 0))}，当前：{_safe_phase_label(snap)}")
         if pending:
             lines.append(f"待处理请求：{pending[0].title} — {pending[0].summary[:200]}")
         return "\n".join(lines)
@@ -904,8 +924,8 @@ def main(bot, config):
                     f"• 工作目录：{session.cwd}",
                     f"• 累计轮次：{session.turn_count} 轮 | Token：{session.total_input_tokens + session.total_output_tokens:,}",
                 ]
-                if snap and snap.get("current_action"):
-                    lines.append(f"• 当前动态：{snap['current_action']}")
+                if snap:
+                    lines.append(f"• 当前阶段：{_safe_phase_label(snap)}")
                 if pending:
                     lines.append(f"• 待确认项：{pending[0].title} — {pending[0].summary[:120]}")
                 await _send_and_link(bot, event, "\n".join(lines), session.session_id, channel_key)
