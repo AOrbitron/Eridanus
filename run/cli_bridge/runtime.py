@@ -1132,15 +1132,41 @@ class CLIBridgeRuntime:
 _GLOBAL_RUNTIME_ATTR = "_eridanus_cli_bridge_runtime_slot"
 
 
+def _compute_module_code_stamp() -> Tuple[float, ...]:
+    """在模块加载时固化 cli_bridge 核心源码 mtime 元组，用于严格单调判定是否发生真实代码更新。"""
+    base = os.path.dirname(os.path.abspath(__file__))
+    files = (
+        os.path.join(base, "runtime.py"),
+        os.path.join(base, "backends", "codex_backend.py"),
+        os.path.join(base, "backends", "claude_backend.py"),
+    )
+    stamps: List[float] = []
+    for fp in files:
+        try:
+            stamps.append(round(os.path.getmtime(fp), 3))
+        except OSError:
+            stamps.append(0.0)
+    return tuple(stamps)
+
+
+_MODULE_CODE_STAMP: Tuple[float, ...] = _compute_module_code_stamp()
+
+
 def _get_global_runtime_slot() -> Dict[str, Any]:
     """
-    将全局单例槽位挂载到 sys 上，跨越插件热重载的 sys.modules 清理边界：
-    确保全进程最多只存在一个 CLIBridgeRuntime 与一个 codex app-server 子进程，
-    防止热重载残留旧 app-server 持有线程写入锁导致 `already has an active writer`。
+    将全局单例槽位挂载到 sys 上，跨越双适配器/插件管理器对 sys.modules 的重复加载边界：
+    - 同一版本源码被主/副 Bot、core_reply、WebUI 多次加载时，严格共享同一个 CLIBridgeRuntime 实例，
+      彻底杜绝多份 codex app-server 互抢写入锁或乒乓互杀。
+    - 仅当磁盘源码 mtime 严格递增（真实代码热更新）且当前无运行中任务时，才单向升级替换旧实例。
     """
     slot = getattr(sys, _GLOBAL_RUNTIME_ATTR, None)
     if not isinstance(slot, dict) or "lock" not in slot:
-        slot = {"lock": threading.RLock(), "instance": None, "atexit_registered": False}
+        slot = {
+            "lock": threading.RLock(),
+            "instance": None,
+            "code_stamp": None,
+            "atexit_registered": False,
+        }
         setattr(sys, _GLOBAL_RUNTIME_ATTR, slot)
     if not slot.get("atexit_registered"):
         def _cleanup_on_exit() -> None:
@@ -1164,17 +1190,24 @@ def get_cli_runtime() -> CLIBridgeRuntime:
     with slot["lock"]:
         existing = slot.get("instance")
         if existing is not None:
-            if type(existing) is CLIBridgeRuntime:
+            old_stamp = slot.get("code_stamp")
+            if old_stamp is None:
+                slot["code_stamp"] = _MODULE_CODE_STAMP
                 _runtime_singleton = existing
                 return existing
-            # 插件热重载产生了新类定义：先优雅销毁旧实例及其 codex app-server 进程，释放所有写入锁
-            logger.info("CLI bridge: 检测到插件热重载，先释放旧 Runtime 及 Codex app-server 写入锁...")
-            try:
-                existing.shutdown()
-            except Exception as exc:
-                logger.warning(f"CLI bridge: 释放旧 Runtime 异常: {exc}")
-            slot["instance"] = None
+            # 仅当本模块源码时间戳严格大于当前运行实例，且当前无正在执行的 CLI 任务时，才单向升级
+            if _MODULE_CODE_STAMP > old_stamp and not getattr(existing, "_active_runs", None):
+                logger.info("CLI bridge: 检测到源码更新热重载，先释放旧 Runtime 及 Codex app-server 写入锁...")
+                try:
+                    existing.shutdown()
+                except Exception as exc:
+                    logger.warning(f"CLI bridge: 释放旧 Runtime 异常: {exc}")
+                slot["instance"] = None
+            else:
+                _runtime_singleton = existing
+                return existing
         inst = CLIBridgeRuntime()
         slot["instance"] = inst
+        slot["code_stamp"] = _MODULE_CODE_STAMP
         _runtime_singleton = inst
         return inst
