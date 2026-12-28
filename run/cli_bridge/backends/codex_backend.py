@@ -82,6 +82,19 @@ def _is_thread_missing_error(err_msg: str) -> bool:
     return any(m in low for m in markers)
 
 
+def _is_active_writer_error(err_msg: str) -> bool:
+    """识别 Codex Rollout 线程被其他进程（如 Codex Desktop / 其他 CLI 实例）占用写入锁的报错。"""
+    low = (err_msg or "").lower()
+    markers = (
+        "already has an active writer",
+        "active writer",
+        "writer lock",
+        "already being written",
+        "thread is locked",
+    )
+    return any(m in low for m in markers)
+
+
 class _TurnTracker:
     """追踪单个正在执行的 Codex app-server Turn 的状态与聚合结果。"""
 
@@ -152,8 +165,9 @@ class CodexBackend:
         self._active_turns: Dict[str, _TurnTracker] = {}
         # thread_id -> active fallback subprocess (only when using exec --json fallback)
         self._fallback_procs: Dict[str, subprocess.Popen] = {}
-        # Track active threads loaded in current app-server instance
+        # Track active threads loaded in current app-server instance and their last applied config
         self._loaded_threads: set[str] = set()
+        self._loaded_thread_configs: Dict[str, Tuple[str, str, str, str]] = {}
         self._closed = False
 
     def resolve_binary(self) -> Optional[str]:
@@ -227,6 +241,7 @@ class CodexBackend:
             self._proc = proc
             self._initialized = False
             self._loaded_threads.clear()
+            self._loaded_thread_configs.clear()
             self._stderr_tail.clear()
 
             threading.Thread(target=self._stdout_loop, args=(proc,), name="codex-app-stdout", daemon=True).start()
@@ -261,6 +276,7 @@ class CodexBackend:
         self._proc = None
         self._initialized = False
         self._loaded_threads.clear()
+        self._loaded_thread_configs.clear()
         if proc is not None:
             try:
                 if proc.stdin:
@@ -779,43 +795,89 @@ class CodexBackend:
         on_event: Optional[EventCallback],
         on_interaction: Optional[InteractionCallback],
         on_session_id: Optional[SessionIdCallback],
+        _retrying_turn_start: bool = False,
     ) -> TurnResult:
         t0 = time.time()
         approval_policy, sandbox_mode = _mode_to_codex_policy(mode, self._full_auto_sandbox)
         thread_id = (remote_thread_id or "").strip()
         active_model = model or ""
         resumed_notice = ""
+        desired_cfg = (cwd, approval_policy, sandbox_mode, model or "")
+        skipped_resume = False
 
         # 1. Start or Resume Thread
         if thread_id:
-            try:
-                resume_params: Dict[str, Any] = {
-                    "threadId": thread_id,
-                    "cwd": cwd,
-                    "approvalPolicy": approval_policy,
-                    "sandbox": sandbox_mode,
-                    "excludeTurns": True,
-                }
-                if model:
-                    resume_params["model"] = model
-                res = self._rpc_call("thread/resume", resume_params, timeout=25.0)
-                active_model = str((res or {}).get("model") or active_model)
-                self._loaded_threads.add(thread_id)
-            except Exception as exc:
-                if auto_fallback_on_resume_error and _is_thread_missing_error(str(exc)):
-                    logger.info(f"[Codex] 旧会话 {thread_id} 恢复失败，自动新建会话: {exc}")
-                    thread_id = ""
-                    resumed_notice = "[提示：旧 Codex 会话已过期，已自动开启全新会话]\n\n"
-                else:
-                    return TurnResult(
-                        ok=False,
-                        session_id=session_id,
-                        provider="codex",
-                        remote_session_id=thread_id,
-                        status="failed",
-                        error=f"恢复 Codex 会话失败: {exc}",
-                        duration_sec=time.time() - t0,
-                    )
+            if thread_id in self._loaded_threads and self._loaded_thread_configs.get(thread_id) == desired_cfg:
+                skipped_resume = True
+            else:
+                try:
+                    resume_params: Dict[str, Any] = {
+                        "threadId": thread_id,
+                        "cwd": cwd,
+                        "approvalPolicy": approval_policy,
+                        "sandbox": sandbox_mode,
+                        "excludeTurns": True,
+                    }
+                    if model:
+                        resume_params["model"] = model
+                    res = self._rpc_call("thread/resume", resume_params, timeout=25.0)
+                    active_model = str((res or {}).get("model") or active_model)
+                    self._loaded_threads.add(thread_id)
+                    self._loaded_thread_configs[thread_id] = desired_cfg
+                except Exception as exc:
+                    err_str = str(exc)
+                    if _is_active_writer_error(err_str):
+                        # 原会话 Rollout 已被其他 Codex 进程（如 Codex Desktop / 外部 CLI）持有写入锁：
+                        # 优先通过 thread/fork 无损分叉为全新可写线程，100% 保留历史对话上下文。
+                        logger.info(f"[Codex] 会话 {thread_id} 存在跨进程写入锁占用，尝试通过 thread/fork 无损接管: {exc}")
+                        fork_params: Dict[str, Any] = {
+                            "threadId": thread_id,
+                            "cwd": cwd,
+                            "approvalPolicy": approval_policy,
+                            "sandbox": sandbox_mode,
+                        }
+                        if model:
+                            fork_params["model"] = model
+                        try:
+                            fork_res = self._rpc_call("thread/fork", fork_params, timeout=25.0)
+                            fork_thread = (fork_res or {}).get("thread") or {}
+                            forked_id = str(fork_thread.get("id") or "")
+                            if not forked_id:
+                                raise CodexAppServerError("thread/fork 未返回有效 thread.id")
+                            thread_id = forked_id
+                            active_model = str((fork_res or {}).get("model") or fork_thread.get("model") or active_model)
+                            self._loaded_threads.add(thread_id)
+                            self._loaded_thread_configs[thread_id] = desired_cfg
+                            logger.info(f"[Codex] 已无损分叉为可写会话 {thread_id}（保留原对话上下文）")
+                        except Exception as fork_exc:
+                            if auto_fallback_on_resume_error:
+                                logger.warning(f"[Codex] thread/fork 分叉失败，自动开启全新会话: {fork_exc}")
+                                thread_id = ""
+                                resumed_notice = "[提示：原 Codex 会话正被其他客户端占用写入锁且无法分叉，已自动开启全新会话]\n\n"
+                            else:
+                                return TurnResult(
+                                    ok=False,
+                                    session_id=session_id,
+                                    provider="codex",
+                                    remote_session_id=thread_id,
+                                    status="failed",
+                                    error=f"恢复 Codex 会话失败（写入锁冲突且分叉失败）: {fork_exc}",
+                                    duration_sec=time.time() - t0,
+                                )
+                    elif auto_fallback_on_resume_error and _is_thread_missing_error(err_str):
+                        logger.info(f"[Codex] 旧会话 {thread_id} 恢复失败，自动新建会话: {exc}")
+                        thread_id = ""
+                        resumed_notice = "[提示：旧 Codex 会话已过期，已自动开启全新会话]\n\n"
+                    else:
+                        return TurnResult(
+                            ok=False,
+                            session_id=session_id,
+                            provider="codex",
+                            remote_session_id=thread_id,
+                            status="failed",
+                            error=f"恢复 Codex 会话失败: {exc}",
+                            duration_sec=time.time() - t0,
+                        )
 
         if not thread_id:
             start_params: Dict[str, Any] = {
@@ -835,6 +897,7 @@ class CodexBackend:
                 if not thread_id:
                     raise CodexAppServerError("thread/start 未返回有效 thread.id")
                 self._loaded_threads.add(thread_id)
+                self._loaded_thread_configs[thread_id] = desired_cfg
             except Exception as exc:
                 return TurnResult(
                     ok=False,
@@ -872,7 +935,33 @@ class CodexBackend:
             if model:
                 turn_params["model"] = model
 
-            turn_resp = self._rpc_call("turn/start", turn_params, timeout=25.0)
+            try:
+                turn_resp = self._rpc_call("turn/start", turn_params, timeout=25.0)
+            except Exception as start_exc:
+                if skipped_resume and not _retrying_turn_start and (_is_thread_missing_error(str(start_exc)) or _is_active_writer_error(str(start_exc))):
+                    # 缓存的 loaded_thread 在 app-server 侧已卸载或状态失效，清缓存后重试完整 resume/fork 流程
+                    self._loaded_threads.discard(thread_id)
+                    self._loaded_thread_configs.pop(thread_id, None)
+                    with self._active_turns_lock:
+                        if self._active_turns.get(thread_id) is tracker:
+                            self._active_turns.pop(thread_id, None)
+                    return self._run_turn_app_server(
+                        session_id=session_id,
+                        prompt=prompt,
+                        cwd=cwd,
+                        mode=mode,
+                        model=model,
+                        remote_thread_id=thread_id,
+                        image_paths=image_paths,
+                        developer_instructions=developer_instructions,
+                        timeout=timeout,
+                        auto_fallback_on_resume_error=auto_fallback_on_resume_error,
+                        on_event=on_event,
+                        on_interaction=on_interaction,
+                        on_session_id=on_session_id,
+                        _retrying_turn_start=True,
+                    )
+                raise
             turn_obj = (turn_resp or {}).get("turn") or {}
             if turn_obj.get("id"):
                 tracker.turn_id = str(turn_obj["id"])
@@ -1089,7 +1178,9 @@ class CodexBackend:
             rc = proc.wait(timeout=max(1.0, deadline - time.time()))
             t_err.join(timeout=2.0)
             err_joined = "\n".join(stderr_lines).strip()
-            if is_resume and rc != 0 and auto_fallback_on_resume_error and _is_thread_missing_error(err_joined):
+            if is_resume and rc != 0 and auto_fallback_on_resume_error and (
+                _is_thread_missing_error(err_joined) or _is_active_writer_error(err_joined)
+            ):
                 return self._run_turn_exec_json_fallback(
                     session_id=session_id,
                     prompt=prompt,

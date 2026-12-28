@@ -12,11 +12,13 @@ CLI Bridge v2 统一实时会话总线（CLIBridgeRuntime）：
 
 from __future__ import annotations
 
+import atexit
 from collections import deque
 import concurrent.futures
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -1121,15 +1123,58 @@ class CLIBridgeRuntime:
                 pass
         self.codex.close()
         self.claude.close()
+        slot = _get_global_runtime_slot()
+        with slot["lock"]:
+            if slot.get("instance") is self:
+                slot["instance"] = None
+
+
+_GLOBAL_RUNTIME_ATTR = "_eridanus_cli_bridge_runtime_slot"
+
+
+def _get_global_runtime_slot() -> Dict[str, Any]:
+    """
+    将全局单例槽位挂载到 sys 上，跨越插件热重载的 sys.modules 清理边界：
+    确保全进程最多只存在一个 CLIBridgeRuntime 与一个 codex app-server 子进程，
+    防止热重载残留旧 app-server 持有线程写入锁导致 `already has an active writer`。
+    """
+    slot = getattr(sys, _GLOBAL_RUNTIME_ATTR, None)
+    if not isinstance(slot, dict) or "lock" not in slot:
+        slot = {"lock": threading.RLock(), "instance": None, "atexit_registered": False}
+        setattr(sys, _GLOBAL_RUNTIME_ATTR, slot)
+    if not slot.get("atexit_registered"):
+        def _cleanup_on_exit() -> None:
+            inst = slot.get("instance")
+            if inst is not None:
+                try:
+                    inst.shutdown()
+                except Exception:
+                    pass
+        atexit.register(_cleanup_on_exit)
+        slot["atexit_registered"] = True
+    return slot
 
 
 _runtime_singleton: Optional[CLIBridgeRuntime] = None
-_runtime_lock = threading.Lock()
 
 
 def get_cli_runtime() -> CLIBridgeRuntime:
     global _runtime_singleton
-    with _runtime_lock:
-        if _runtime_singleton is None:
-            _runtime_singleton = CLIBridgeRuntime()
-        return _runtime_singleton
+    slot = _get_global_runtime_slot()
+    with slot["lock"]:
+        existing = slot.get("instance")
+        if existing is not None:
+            if type(existing) is CLIBridgeRuntime:
+                _runtime_singleton = existing
+                return existing
+            # 插件热重载产生了新类定义：先优雅销毁旧实例及其 codex app-server 进程，释放所有写入锁
+            logger.info("CLI bridge: 检测到插件热重载，先释放旧 Runtime 及 Codex app-server 写入锁...")
+            try:
+                existing.shutdown()
+            except Exception as exc:
+                logger.warning(f"CLI bridge: 释放旧 Runtime 异常: {exc}")
+            slot["instance"] = None
+        inst = CLIBridgeRuntime()
+        slot["instance"] = inst
+        _runtime_singleton = inst
+        return inst
