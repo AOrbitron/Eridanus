@@ -1,6 +1,7 @@
+import hashlib
 import os
 from ruamel.yaml import YAML
-from typing import Any, Callable, List
+from typing import Any, Callable, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import time
@@ -20,9 +21,18 @@ class YAMLFileHandler(FileSystemEventHandler):
     def __init__(self, yaml_manager):
         self.yaml_manager = yaml_manager
         self.pending_reloads = {}  # 待处理的重载任务
-        self.debounce_delay = 0.3  # 防抖延迟时间（秒）
+        self.debounce_delay = 0.5  # 防抖延迟时间（秒）
         self.lock = threading.Lock()
         super().__init__()
+
+    def cancel_all(self):
+        with self.lock:
+            for timer in self.pending_reloads.values():
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self.pending_reloads.clear()
 
     def on_modified(self, event):
         if event.is_directory:
@@ -95,6 +105,8 @@ class YAMLManager:
         self._reload_callbacks: List[Callable[[str], None]] = []  # 文件重载回调列表
         self._reload_callback_keys: dict = {}  # key -> callback 去重映射
         self._internal_save_ts: dict = {}  # 内部 save_yaml 写盘防回环时间戳
+        self._file_fingerprints: dict = {}  # norm_abs_path -> (mtime_ns, size, blake2b_hex)
+        self._fp_lock = threading.Lock()
 
         # 设置监控目录
         self.run_dir = os.path.join(os.getcwd(), plugins_dir or "run")
@@ -171,13 +183,31 @@ class YAMLManager:
             for plugin_name, config_name, file_path, data in executor.map(load_yaml_file, yaml_files):
                 self._store_config(plugin_name, config_name, file_path, data)
 
+    @staticmethod
+    def _norm_path_key(file_path: str) -> str:
+        return os.path.normcase(os.path.abspath(file_path))
+
+    def _record_file_fingerprint(self, file_path: str, raw_bytes: Optional[bytes] = None) -> None:
+        try:
+            st = os.stat(file_path)
+            if raw_bytes is None:
+                with open(file_path, 'rb') as f:
+                    raw_bytes = f.read()
+            digest = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+            with self._fp_lock:
+                self._file_fingerprints[self._norm_path_key(file_path)] = (st.st_mtime_ns, st.st_size, digest)
+        except OSError:
+            pass
+
     def _store_config(self, plugin_name, config_name, file_path, data):
         """存储配置数据"""
+        norm_key = self._norm_path_key(file_path)
         if plugin_name is None:
             # 根目录文件
             self.data[config_name] = data
             self.file_paths[config_name] = file_path
             self.path_to_key[file_path] = (None, config_name)
+            self.path_to_key[norm_key] = (None, config_name)
         else:
             # 插件文件夹中的文件
             if plugin_name not in self.data:
@@ -187,6 +217,8 @@ class YAMLManager:
             self.data[plugin_name][config_name] = data
             self.file_paths[plugin_name][config_name] = file_path
             self.path_to_key[file_path] = (plugin_name, config_name)
+            self.path_to_key[norm_key] = (plugin_name, config_name)
+        self._record_file_fingerprint(file_path)
 
     def _start_file_watcher(self):
         """启动文件监控"""
@@ -229,16 +261,38 @@ class YAMLManager:
                         pass
 
     def reload_file(self, file_path):
-        """重新加载单个文件，用新数据完全覆盖旧数据"""
-        if file_path not in self.path_to_key:
+        """重新加载单个文件，仅当文件内容哈希真实变化时才覆盖并触发回调。"""
+        norm_key = self._norm_path_key(file_path)
+        key_pair = self.path_to_key.get(file_path) or self.path_to_key.get(norm_key)
+        if key_pair is None:
             return
 
         # 跳过由自身 save_yaml 刚刚触发的 watchdog 回环事件，防止无意义刷屏重载
         last_self_ts = getattr(self, "_internal_save_ts", {}).get(os.path.abspath(file_path), 0.0)
         if time.time() - last_self_ts < 1.0:
+            self._record_file_fingerprint(file_path)
             return
 
-        plugin_name, config_name = self.path_to_key[file_path]
+        # 过滤仅涉及 NTFS 元数据/属性/杀毒扫描的伪 on_modified 事件
+        try:
+            st = os.stat(file_path)
+            with self._fp_lock:
+                prev_fp = self._file_fingerprints.get(norm_key)
+            if prev_fp is not None and prev_fp[0] == st.st_mtime_ns and prev_fp[1] == st.st_size:
+                return
+            with open(file_path, 'rb') as rf:
+                raw_bytes = rf.read()
+            new_digest = hashlib.blake2b(raw_bytes, digest_size=16).hexdigest()
+            with self._fp_lock:
+                prev_fp = self._file_fingerprints.get(norm_key)
+                if prev_fp is not None and prev_fp[2] == new_digest:
+                    # 仅时间戳/属性变更，内容完全一致：刷新缓存并跳过重载
+                    self._file_fingerprints[norm_key] = (st.st_mtime_ns, st.st_size, new_digest)
+                    return
+        except OSError:
+            return
+
+        plugin_name, config_name = key_pair
 
         try:
             # 创建新的YAML实例以保持注释
@@ -248,8 +302,7 @@ class YAMLManager:
             yaml_loader.allow_duplicate_keys = True
             yaml_loader.width = 4096
 
-            with open(file_path, 'r', encoding='utf-8') as file:
-                new_data = yaml_loader.load(file)
+            new_data = yaml_loader.load(raw_bytes.decode('utf-8'))
 
             if plugin_name is None:
                 # 根目录文件
@@ -265,6 +318,9 @@ class YAMLManager:
                     self._update_with_override(old_data, new_data)
                 else:
                     self.data[plugin_name][config_name] = new_data
+
+            with self._fp_lock:
+                self._file_fingerprints[norm_key] = (st.st_mtime_ns, st.st_size, new_digest)
 
             logger.info(f"文件重新加载完成: {file_path}")
 
@@ -283,6 +339,8 @@ class YAMLManager:
 
     def stop_watching(self):
         """停止文件监控"""
+        if hasattr(self, 'event_handler') and hasattr(self.event_handler, 'cancel_all'):
+            self.event_handler.cancel_all()
         if hasattr(self, 'observer'):
             self.observer.stop()
             self.observer.join()
@@ -311,6 +369,7 @@ class YAMLManager:
         self._internal_save_ts[os.path.abspath(file_path)] = time.time()
         with open(file_path, 'w', encoding='utf-8') as file:
             self.yaml.dump(data, file)
+        self._record_file_fingerprint(file_path)
 
     def __getattr__(self, name: str):
         """允许通过属性访问插件或直接 YAML 数据"""
@@ -327,7 +386,8 @@ class YAMLManager:
     def __setattr__(self, name: str, value: Any):
         """允许通过属性修改 YAML 数据"""
         if name in ["yaml", "data", "file_paths", "path_to_key", "run_dir", "event_handler", "observer", "_instance",
-                    "_lock", "_reload_callbacks", "_reload_callback_keys", "_internal_save_ts"]:
+                    "_lock", "_reload_callbacks", "_reload_callback_keys", "_internal_save_ts",
+                    "_file_fingerprints", "_fp_lock"]:
             super().__setattr__(name, value)
         elif hasattr(self, 'data') and name in self.data and not isinstance(self.data[name], dict):
             self.data[name] = value

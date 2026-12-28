@@ -1,4 +1,5 @@
 import gc
+import hashlib
 import os
 import sys
 import asyncio
@@ -9,7 +10,7 @@ import traceback
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Callable, Any, Set, Optional
+from typing import Dict, List, Callable, Any, Set, Optional, Tuple
 import time
 import weakref
 from framework_common.utils.install_and_import import install_and_import
@@ -22,7 +23,7 @@ from watchdog.watchmedo import load_config
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 import logging
-from threading import Lock
+from threading import Lock, Timer
 from concurrent.futures import ThreadPoolExecutor
 
 from framework_common.framework_util.websocket_fix import ExtendBot
@@ -241,9 +242,16 @@ class PluginManager:
         self.executor = ThreadPoolExecutor(max_workers=10)
         self.observer = None
 
-        # 文件修改时间缓存，用于防止重复热重载
+        # 文件指纹缓存与尾部防抖状态，防止伪修改事件与多文件连续触发导致热重载雪崩
         self._file_mod_times: Dict[str, float] = {}
-        self._reload_debounce_time = 0.5  # 防抖时间（秒）
+        self._file_fingerprints: Dict[str, Tuple[int, int, str]] = {}
+        self._fp_lock = Lock()
+        self._reload_debounce_time = 1.2  # 插件级尾部静默防抖窗口（秒）
+        self._debounce_timers: Dict[str, Timer] = {}
+        self._pending_changed_files: Dict[str, Set[str]] = {}
+        self._reload_semaphores: Dict[int, asyncio.Semaphore] = {}
+        self._max_concurrent_reloads = 2
+        self._fallback_reload_executor: Optional[ThreadPoolExecutor] = None
 
         # 设置日志
         self.logger = get_logger("PluginManager")
@@ -288,6 +296,109 @@ class PluginManager:
                 lock = asyncio.Lock()
                 self._plugin_op_locks[key] = lock
             return lock
+
+    def _get_reload_semaphore(self) -> asyncio.Semaphore:
+        """限制同一事件循环下并行热重载插件数量，防止导入锁争抢与线程池耗尽。"""
+        loop_id = id(asyncio.get_running_loop())
+        with self.plugin_lock:
+            sem = self._reload_semaphores.get(loop_id)
+            if sem is None:
+                sem = asyncio.Semaphore(max(1, int(self._max_concurrent_reloads)))
+                self._reload_semaphores[loop_id] = sem
+            return sem
+
+    @staticmethod
+    def _ignored_watch_dirs() -> Set[str]:
+        return {"data", "log", "logs", "cache", "__pycache__", ".git", "temp", "tmp"}
+
+    @staticmethod
+    def _norm_path_key(file_path: Path) -> str:
+        return os.path.normcase(os.path.abspath(str(file_path)))
+
+    def _snapshot_plugin_files(self, plugin_name: Optional[str] = None) -> None:
+        """对插件目录下的 .py 源码建立 (mtime_ns, size, blake2b) 内容指纹基线。"""
+        base_dir = (self.plugins_dir / plugin_name) if plugin_name else self.plugins_dir
+        if not base_dir.is_dir():
+            return
+        ignored = self._ignored_watch_dirs()
+        collected: Dict[str, Tuple[int, int, str]] = {}
+        for root, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in ignored and not d.startswith('.')]
+            for fname in files:
+                if not fname.lower().endswith('.py'):
+                    continue
+                fp = Path(root) / fname
+                try:
+                    st = fp.stat()
+                    data = fp.read_bytes()
+                    digest = hashlib.blake2b(data, digest_size=16).hexdigest()
+                    collected[self._norm_path_key(fp)] = (st.st_mtime_ns, st.st_size, digest)
+                except OSError:
+                    continue
+        if collected:
+            with self._fp_lock:
+                self._file_fingerprints.update(collected)
+
+    def _has_py_file_actually_changed(self, file_path: Path) -> bool:
+        """
+        严格校验 .py 文件内容哈希是否真实变化：
+        彻底过滤 Windows Defender / 杀毒扫描 / 同步工具 / ACL / 时间戳刷新触发的伪 on_modified 事件。
+        """
+        key = self._norm_path_key(file_path)
+        try:
+            st = file_path.stat()
+        except OSError:
+            return False
+
+        with self._fp_lock:
+            prev = self._file_fingerprints.get(key)
+        if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+            return False
+
+        try:
+            data = file_path.read_bytes()
+        except OSError:
+            return False
+
+        digest = hashlib.blake2b(data, digest_size=16).hexdigest()
+        with self._fp_lock:
+            prev = self._file_fingerprints.get(key)
+            self._file_fingerprints[key] = (st.st_mtime_ns, st.st_size, digest)
+
+        if prev is not None and prev[2] == digest:
+            # 仅文件属性或时间戳被触碰，源码字节完全未变
+            return False
+        return True
+
+    def _request_debounced_reload(self, plugin_name: str, reason: str = "") -> None:
+        """按插件粒度做尾部静默防抖：多文件或 .py + .yaml 连续变更合并为一次热重载。"""
+        with self._reload_state_lock:
+            reasons = self._pending_changed_files.setdefault(plugin_name, set())
+            if reason:
+                reasons.add(reason)
+            old_timer = self._debounce_timers.get(plugin_name)
+            if old_timer is not None:
+                old_timer.cancel()
+            timer = Timer(self._reload_debounce_time, self._flush_debounced_reload, args=(plugin_name,))
+            timer.daemon = True
+            self._debounce_timers[plugin_name] = timer
+            timer.start()
+
+    def _flush_debounced_reload(self, plugin_name: str) -> None:
+        with self._reload_state_lock:
+            self._debounce_timers.pop(plugin_name, None)
+            reasons = sorted(self._pending_changed_files.pop(plugin_name, set()))
+
+        if not reasons:
+            detail = "文件变更"
+        elif len(reasons) == 1:
+            detail = f"文件 {reasons[0]} 变更"
+        else:
+            preview = ", ".join(reasons[:4]) + (f" 等 {len(reasons)} 项" if len(reasons) > 4 else "")
+            detail = f"{len(reasons)} 项文件变更 ({preview})"
+
+        self.logger.info(f"检测到插件 {plugin_name} {detail}，触发防抖热重载...")
+        self._schedule_reload(plugin_name)
 
     def _enhance_bot_instance(self, bot: ExtendBot):
         """动态增强现有bot实例，添加插件感知功能"""
@@ -426,6 +537,7 @@ class PluginManager:
     async def start(self):
         """启动插件管理器"""
         self.logger.info(f"启动优化插件管理器 (策略: {self.load_config.load_strategy.value})")
+        self.bot.loop = asyncio.get_running_loop()
 
         # 记录初始内存使用
         initial_memory = self.memory_monitor.get_memory_usage()
@@ -439,11 +551,11 @@ class PluginManager:
         else:
             await self.load_all_plugins()
 
-        # 启动文件监控
+        # 启动文件监控（先建立内容指纹基线再启动监听）
         self.start_file_watcher()
 
         # 注册 YAML 配置变更回调，当插件配置文件被修改时触发插件重载
-        self.config.register_reload_callback(self._on_yaml_changed)
+        self.config.register_reload_callback(self._on_yaml_changed, key=f"plugin_manager:{id(self)}")
 
         # 输出加载统计
         self._log_load_statistics()
@@ -451,71 +563,79 @@ class PluginManager:
         await self.start_memory_monitoring()
 
     def _on_yaml_changed(self, plugin_name: str):
-        """YAML 配置文件变更时触发对应插件的重载"""
+        """YAML 配置文件变更时触发对应插件的防抖重载"""
         if not plugin_name:
             return
         if plugin_name in self._yaml_reload_excluded_plugins:
             self.logger.debug(f"插件 {plugin_name} 在配置变更排除列表中，跳过重载")
             return
         if plugin_name in self.loaded_plugins or plugin_name in self.failed_plugins:
-            self.logger.info(f"检测到插件 {plugin_name} 的配置文件变更，触发插件重载...")
-            self._schedule_reload(plugin_name)
+            self._request_debounced_reload(plugin_name, reason="配置文件")
 
     async def stop(self):
         """停止插件管理器"""
         self.logger.info("停止插件管理器...")
 
+        with self._reload_state_lock:
+            for timer in self._debounce_timers.values():
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self._debounce_timers.clear()
+            self._pending_changed_files.clear()
+
         if self.observer:
             self.observer.stop()
             self.observer.join()
+
+        if self._fallback_reload_executor is not None:
+            self._fallback_reload_executor.shutdown(wait=False)
+            self._fallback_reload_executor = None
 
         self.executor.shutdown(wait=True)
 
     def start_file_watcher(self):
         """启动文件监控以支持热重载"""
+        self._snapshot_plugin_files()
 
         class PluginFileHandler(FileSystemEventHandler):
             def __init__(self, plugin_manager):
                 self.plugin_manager = plugin_manager
 
+            def _handle_py_event(self, raw_path: str):
+                file_path = Path(raw_path)
+                if file_path.suffix.lower() != '.py' or not self._is_plugin_file(file_path):
+                    return
+                plugin_name = self._get_plugin_name_from_path(file_path)
+                if not plugin_name:
+                    return
+                if not self.plugin_manager._has_py_file_actually_changed(file_path):
+                    return
+                self.plugin_manager._file_mod_times[str(file_path)] = time.time()
+                self.plugin_manager._request_debounced_reload(plugin_name, reason=file_path.name)
+
             def on_modified(self, event):
                 if event.is_directory:
                     return
+                self._handle_py_event(event.src_path)
 
-                file_path = Path(event.src_path)
-
-                # 监控插件目录下的所有.py文件变化
-                if (file_path.suffix.lower() == '.py' and
-                        self._is_plugin_file(file_path)):
-
-                    plugin_name = self._get_plugin_name_from_path(file_path)
-                    if plugin_name: #and plugin_name not in self.plugin_manager._reloading_plugins:
-                        # 防抖处理
-                        current_time = time.time()
-                        file_key = str(file_path)
-
-                        if (file_key in self.plugin_manager._file_mod_times and
-                                current_time - self.plugin_manager._file_mod_times[file_key] <
-                                self.plugin_manager._reload_debounce_time):
-                            return
-
-                        self.plugin_manager._file_mod_times[file_key] = current_time
-
-                        self.plugin_manager.logger.info(
-                            f"检测到插件 {plugin_name} 的文件 {file_path.name} 变化，准备重载...")
-
-                        # 使用线程安全的方式调度重载任务
-                        self.plugin_manager._schedule_reload(plugin_name)
+            def on_moved(self, event):
+                if event.is_directory:
+                    return
+                dest = getattr(event, "dest_path", None)
+                if dest:
+                    self._handle_py_event(dest)
 
             def _is_plugin_file(self, file_path: Path) -> bool:
                 """检查是否是插件相关的文件"""
                 try:
                     # 确保文件在run目录下的某个插件目录中
-                    relative_path = file_path.relative_to(self.plugin_manager.plugins_dir)
+                    relative_path = file_path.resolve().relative_to(self.plugin_manager.plugins_dir.resolve())
                     parts = relative_path.parts
 
                     # 忽略插件产生的数据、日志与缓存子目录，避免插件写数据自发触发热重载
-                    ignored_dirs = {"data", "log", "logs", "cache", "__pycache__", ".git", "temp", "tmp"}
+                    ignored_dirs = self.plugin_manager._ignored_watch_dirs()
                     if any(part in ignored_dirs for part in parts[1:-1]):
                         return False
 
@@ -532,7 +652,7 @@ class PluginManager:
             def _get_plugin_name_from_path(self, file_path: Path) -> str:
                 """从文件路径提取插件名"""
                 try:
-                    relative_path = file_path.relative_to(self.plugin_manager.plugins_dir)
+                    relative_path = file_path.resolve().relative_to(self.plugin_manager.plugins_dir.resolve())
                     return relative_path.parts[0]  # 第一部分就是插件目录名
                 except (ValueError, IndexError):
                     return None
@@ -545,7 +665,7 @@ class PluginManager:
             recursive=True  # 改为True，监控所有子目录
         )
         self.observer.start()
-        self.logger.info("文件监控已启动（递归监控所有插件文件）")
+        self.logger.info("文件监控已启动（内容哈希防误报 + 插件级尾部防抖）")
 
 
 
@@ -903,6 +1023,9 @@ class PluginManager:
 
             with self.plugin_lock:
                 self.loaded_plugins[plugin_name] = plugin_info
+
+            # 刷新该插件源码指纹基线
+            self._snapshot_plugin_files(plugin_name)
 
             # 记录插件注册的处理器数量
             handler_count = self.bot._get_plugin_handlers_count(plugin_name)
@@ -1429,7 +1552,12 @@ class PluginManager:
         self.logger.info(f"核清理完成: 清理了 {cleared_count} 个模块，回收了 {collected} 个对象")
 
     def _schedule_reload(self, plugin_name: str):
-        """按插件粒度调度热重载（不同插件互不阻塞，同插件合并尾部变更，绝不静默丢弃重载请求）"""
+        """
+        按插件粒度非阻塞调度热重载：
+        - 绝不在 self.executor 线程中阻塞等待 future.result()，彻底根除与 load_plugin run_in_executor 的线程池自锁死锁；
+        - 通过事件循环级 asyncio.Semaphore 限制并发重载插件数，即使多插件同时更新也平滑分批完成；
+        - 同插件重载期间的新变更合并为一次尾部补重载。
+        """
         with self._reload_state_lock:
             if plugin_name in self._reloading_plugins:
                 self._pending_reloads.add(plugin_name)
@@ -1437,47 +1565,64 @@ class PluginManager:
                 return
             self._reloading_plugins.add(plugin_name)
 
-        def reload_task():
+        async def _run_reload_loop():
+            sem = self._get_reload_semaphore()
             try:
                 while True:
-                    # 优先投递回主 Bot 事件循环执行，避免在临时事件循环里与主循环并发重载
-                    bot_loop = getattr(self.bot, "loop", None)
-                    if bot_loop is not None and not bot_loop.is_closed() and bot_loop.is_running():
-                        future = asyncio.run_coroutine_threadsafe(
-                            self.reload_plugin(plugin_name), bot_loop)
-                        future.result(timeout=60)
-                    else:
-                        try:
-                            loop = asyncio.get_event_loop()
-                            if loop.is_closed():
-                                raise RuntimeError("Event loop is closed")
-                        except RuntimeError:
-                            loop = asyncio.new_event_loop()
-                            asyncio.set_event_loop(loop)
+                    async with sem:
+                        await asyncio.wait_for(self.reload_plugin(plugin_name), timeout=120.0)
 
-                        if loop.is_running():
-                            future = asyncio.run_coroutine_threadsafe(
-                                self.reload_plugin(plugin_name), loop)
-                            future.result(timeout=60)
-                        else:
-                            loop.run_until_complete(self.reload_plugin(plugin_name))
-
-                    # 若本次重载期间又产生了新的变更，继续合并补跑一次
                     with self._reload_state_lock:
                         if plugin_name in self._pending_reloads:
                             self._pending_reloads.discard(plugin_name)
                             continue
                         self._reloading_plugins.discard(plugin_name)
                         break
-
             except Exception as e:
-                self.logger.error(f"插件 {plugin_name} 热重载调度失败: {str(e)}")
+                err_detail = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                self.logger.error(f"插件 {plugin_name} 热重载调度失败: {err_detail}")
                 with self._reload_state_lock:
                     self._pending_reloads.discard(plugin_name)
                     self._reloading_plugins.discard(plugin_name)
 
-        # 在线程池中执行
-        self.executor.submit(reload_task)
+        bot_loop = getattr(self.bot, "loop", None)
+        if bot_loop is not None and not bot_loop.is_closed() and bot_loop.is_running():
+            def _spawn_on_bot_loop():
+                try:
+                    bot_loop.create_task(_run_reload_loop(), name=f"plugin-reload-{plugin_name}")
+                except Exception as exc:
+                    err_detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    self.logger.error(f"插件 {plugin_name} 热重载任务投递失败: {err_detail}")
+                    with self._reload_state_lock:
+                        self._pending_reloads.discard(plugin_name)
+                        self._reloading_plugins.discard(plugin_name)
+
+            try:
+                bot_loop.call_soon_threadsafe(_spawn_on_bot_loop)
+                return
+            except RuntimeError:
+                pass
+
+        # 兜底路径（仅主事件循环尚未启动时使用独立单线程执行器，绝不占用 self.executor）
+        def _fallback_runner():
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                loop.run_until_complete(_run_reload_loop())
+            finally:
+                try:
+                    loop.close()
+                finally:
+                    asyncio.set_event_loop(None)
+
+        with self.plugin_lock:
+            if self._fallback_reload_executor is None:
+                self._fallback_reload_executor = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="plugin-reload-fallback",
+                )
+            fb_exec = self._fallback_reload_executor
+        fb_exec.submit(_fallback_runner)
 
     def get_loaded_plugins(self) -> List[str]:
         """获取已加载的插件列表"""
