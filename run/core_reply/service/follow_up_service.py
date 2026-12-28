@@ -280,7 +280,12 @@ class FollowUpService:
             "不要替对方宣布已经释怀，不要求立即回复，不催其交代隐私，不把关心变成自我辩解或索取安慰。"
             "承接具体原话，不重复上一句，不另开话题，不编造事实，不施压责备，不提系统、超时或规则，不写动作描写。"
         )})
-        raw = await self.llm.chat(messages, system_prompt=_clean_system_prompt_for_proactive(system))
+        raw = await self.llm.chat(
+            messages,
+            system_prompt=_clean_system_prompt_for_proactive(system),
+            usage_scene="follow_up",
+            usage_user_id=user_id,
+        )
         return self.processor.process(raw) if raw else []
 
     @staticmethod

@@ -83,12 +83,13 @@ def _make_yaml() -> YAML:
 # ==============================================================================
 
 class RealtimeLogHub:
-    def __init__(self, maxlen: int = 1500):
+    def __init__(self, maxlen: int = 2500):
         self._lock = threading.Lock()
         self._seq = 0
         self._buffer: deque = deque(maxlen=maxlen)
         self._subscribers: Set[queue.Queue] = set()
         self._attached = False
+        self._handler: Optional[logging.Handler] = None
         self._func_call_hooks: List[Callable[[str], None]] = []
 
     def add_func_hook(self, fn: Callable[[str], None]):
@@ -164,17 +165,49 @@ class RealtimeLogHub:
         except Exception:
             pass
 
+    def _ensure_handler_installed(self):
+        """确保 _WebUILogHandler 始终挂载在主 logger、根 logger 及所有非传播活跃 logger 上（自愈防丢失）。"""
+        if self._handler is None:
+            return
+        ignored_prefixes = ("httpx", "httpcore", "apscheduler", "werkzeug", "urllib3", "asyncio", "watchdog")
+        target_loggers: List[logging.Logger] = [logging.getLogger("Eridanus"), logging.getLogger("")]
+        try:
+            for name, obj in list(logging.Logger.manager.loggerDict.items()):
+                if not isinstance(obj, logging.Logger):
+                    continue
+                if obj.propagate:
+                    continue
+                lname = str(name or "").lower()
+                if any(lname == p or lname.startswith(p + ".") for p in ignored_prefixes):
+                    continue
+                if obj.handlers and all(isinstance(h, logging.NullHandler) for h in obj.handlers):
+                    continue
+                target_loggers.append(obj)
+        except Exception:
+            pass
+
+        for lg in target_loggers:
+            if not any(h is self._handler or type(h).__name__ == "_WebUILogHandler" for h in lg.handlers):
+                lg.addHandler(self._handler)
+
     def attach(self):
         if self._attached:
+            self._ensure_handler_installed()
             return
         self._attached = True
-        self.seed_from_today_log()
+        self.seed_from_today_log(max_lines=300)
 
         hub = self
 
         class _WebUILogHandler(logging.Handler):
+            _preserve_on_reinit = True
+
             def emit(self, record: logging.LogRecord):
                 try:
+                    # 单条 LogRecord 仅入队一次，避免同时挂载多级 logger 时重复推送
+                    if getattr(record, "_webui_logged", False):
+                        return
+                    setattr(record, "_webui_logged", True)
                     msg = record.getMessage()
                     if record.exc_info:
                         msg = msg + "\n" + "".join(traceback.format_exception(*record.exc_info))
@@ -184,11 +217,9 @@ class RealtimeLogHub:
                     pass
 
         handler = _WebUILogHandler()
-        handler.setLevel(logging.INFO)
-        for logger_name in ("Eridanus", ""):
-            lg = logging.getLogger(logger_name)
-            if not any(type(h).__name__ == "_WebUILogHandler" for h in lg.handlers):
-                lg.addHandler(handler)
+        handler.setLevel(logging.DEBUG)
+        self._handler = handler
+        self._ensure_handler_installed()
 
 
 log_hub = RealtimeLogHub()
@@ -270,7 +301,7 @@ class TelemetryTracker:
 
         merged_recv = [max(recv_h[i], db_today_hourly[i]) for i in range(24)]
 
-        total_tokens = 0
+        legacy_tokens = 0
         total_users = 0
         if os.path.isfile(USER_MGMT_DB):
             try:
@@ -278,10 +309,60 @@ class TelemetryTracker:
                 row = conn.execute("SELECT COUNT(*), COALESCE(SUM(ai_token_record), 0) FROM users").fetchone()
                 if row:
                     total_users = int(row[0] or 0)
-                    total_tokens = int(row[1] or 0)
+                    legacy_tokens = int(row[1] or 0)
                 conn.close()
             except Exception:
                 pass
+
+        token_summary: Dict[str, Any] = {
+            "date": self._day,
+            "total_tokens": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "api_tokens": 0,
+            "estimated_tokens": 0,
+            "call_count": 0,
+            "tracked_users": 0,
+            "today_total": 0,
+            "today_prompt": 0,
+            "today_completion": 0,
+            "today_api": 0,
+            "today_estimated": 0,
+            "today_calls": 0,
+            "hourly": [
+                {"hour": f"{i:02d}:00", "prompt": 0, "completion": 0, "total": 0, "api": 0, "estimated": 0}
+                for i in range(24)
+            ],
+            "by_module": [],
+            "by_model": [],
+            "top_users": [],
+        }
+        try:
+            from framework_common.database_util.token_usage import get_token_summary
+            token_summary = get_token_summary(self._day)
+            top_u = token_summary.get("top_users") or []
+            if top_u and os.path.isfile(USER_MGMT_DB):
+                try:
+                    conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=2.0)
+                    ids = [int(u["user_id"]) for u in top_u if str(u.get("user_id", "")).isdigit()]
+                    if ids:
+                        ph = ",".join("?" for _ in ids)
+                        nmap = {
+                            str(r[0]): str(r[1] or r[2] or "")
+                            for r in conn.execute(
+                                f"SELECT user_id, nickname, card FROM users WHERE user_id IN ({ph})",
+                                ids,
+                            ).fetchall()
+                        }
+                        for u in top_u:
+                            u["nickname"] = nmap.get(str(u.get("user_id")), "")
+                    conn.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        tok_hourly = token_summary.get("hourly") or []
 
         return {
             "date": self._day,
@@ -289,7 +370,9 @@ class TelemetryTracker:
             "today_received": sum(merged_recv),
             "today_sent": sum(sent_h),
             "today_func_calls": sum(func_h),
-            "total_tokens": total_tokens,
+            "total_tokens": int(token_summary.get("total_tokens", 0)),
+            "legacy_tokens": legacy_tokens,
+            "token_usage": {k: v for k, v in token_summary.items() if k != "hourly"},
             "total_users": total_users,
             "hourly": [
                 {
@@ -297,6 +380,9 @@ class TelemetryTracker:
                     "received": merged_recv[i],
                     "sent": sent_h[i],
                     "func_calls": func_h[i],
+                    "token_prompt": int(tok_hourly[i].get("prompt", 0)) if i < len(tok_hourly) else 0,
+                    "token_completion": int(tok_hourly[i].get("completion", 0)) if i < len(tok_hourly) else 0,
+                    "token_total": int(tok_hourly[i].get("total", 0)) if i < len(tok_hourly) else 0,
                 }
                 for i in range(24)
             ],
@@ -1170,17 +1256,23 @@ def register_webui_v2_routes(
                         bc = _make_yaml().load(f) or {}
                 else:
                     bc = {}
+            from developTools.adapters.protocol_utils import normalize_protocol_type, summarize_config_endpoint
             pcfg = bc.get("protocol", {}) or {}
-            cfg_proto = str(pcfg.get("type", "onebot_v11")).lower()
-            if cfg_proto == "milky":
-                cfg_endpoint = str((pcfg.get("milky") or {}).get("client", {}).get("api_url", ""))
-            else:
-                cfg_endpoint = str(
-                    (pcfg.get("onebot_v11") or {}).get("ws_client", {}).get("url", "")
-                    or (bc.get("adapter") or {}).get("ws_client", {}).get("ws_link", "")
-                )
+            cfg_proto, _ = normalize_protocol_type(pcfg.get("type", "onebot_v11"))
+            cfg_endpoint = summarize_config_endpoint(bc)
         except Exception:
             pass
+
+        bot_endpoint = (
+            bot1.get_endpoint_summary()
+            if (bot1 is not None and hasattr(bot1, "get_endpoint_summary"))
+            else (getattr(bot1, "api_url", None) or getattr(bot1, "uri", None) or getattr(bot1, "ws_url", None) or cfg_endpoint)
+        )
+        bot_transports = (
+            bot1.get_transport_status()
+            if (bot1 is not None and hasattr(bot1, "get_transport_status"))
+            else {}
+        )
 
         result: Dict[str, Any] = {
             "protocol_type": "milky" if _is_milky_bot(bot1) else cfg_proto,
@@ -1188,7 +1280,8 @@ def register_webui_v2_routes(
             "impl_name": "",
             "impl_version": "",
             "qq_protocol_version": "",
-            "endpoint": getattr(bot1, "api_url", None) or getattr(bot1, "uri", None) or getattr(bot1, "ws_url", None) or cfg_endpoint,
+            "endpoint": bot_endpoint or cfg_endpoint,
+            "transports": bot_transports,
             "connected": False,
             "online": False,
             "rtt_ms": None,
@@ -1708,19 +1801,21 @@ def register_webui_v2_routes(
     @app.route("/api/logs/recent", methods=["GET"])
     @auth_decorator
     def api_logs_recent():
+        log_hub.attach()
         limit = int(request.args.get("limit", 300))
         return jsonify({"logs": log_hub.recent(limit)})
 
     @app.route("/api/logs/stream", methods=["GET"])
     @auth_decorator
     def api_logs_stream():
+        log_hub.attach()
         q = log_hub.subscribe()
 
         @stream_with_context
         def _gen():
             try:
-                # 先发最近 120 条快照
-                init_items = log_hub.recent(120)
+                # 先发最近 300 条快照
+                init_items = log_hub.recent(300)
                 yield f"event: snapshot\ndata: {json.dumps(init_items, ensure_ascii=False)}\n\n"
                 while True:
                     try:
@@ -3424,6 +3519,13 @@ def register_webui_v2_routes(
                         "has_impression": False,
                         "impression_preview": "",
                         "rag_facts_count": 0,
+                        "token_total": 0,
+                        "token_prompt": 0,
+                        "token_completion": 0,
+                        "token_api": 0,
+                        "token_estimated": 0,
+                        "token_calls": 0,
+                        "legacy_token_record": int(r["ai_token_record"] or 0),
                         "in_user_db": True,
                     }
                 conn.close()
@@ -3522,6 +3624,56 @@ def register_webui_v2_routes(
             except Exception:
                 pass
 
+        # 4. 新版独立 Token 消耗账本（token_usage.db，与 ai_llm 解耦）
+        try:
+            from framework_common.database_util.token_usage import get_user_token_map
+            tok_map = get_user_token_map()
+            for uid, td in tok_map.items():
+                if not uid.isdigit():
+                    continue
+                if uid not in users_map:
+                    users_map[uid] = {
+                        "user_id": int(uid),
+                        "nickname": f"用户{uid}",
+                        "card": "",
+                        "sex": "0",
+                        "age": 0,
+                        "city": "",
+                        "permission": 0,
+                        "signed_days_count": 0,
+                        "registration_date": "",
+                        "avatar": f"https://q1.qlogo.cn/g?b=qq&nk={uid}&s=100",
+                        "slots_count": 0,
+                        "has_impression": False,
+                        "impression_preview": "",
+                        "rag_facts_count": 0,
+                        "token_total": 0,
+                        "token_prompt": 0,
+                        "token_completion": 0,
+                        "token_api": 0,
+                        "token_estimated": 0,
+                        "token_calls": 0,
+                        "legacy_token_record": 0,
+                        "in_user_db": False,
+                    }
+                users_map[uid]["token_total"] = int(td.get("total_tokens", 0))
+                users_map[uid]["token_prompt"] = int(td.get("prompt_tokens", 0))
+                users_map[uid]["token_completion"] = int(td.get("completion_tokens", 0))
+                users_map[uid]["token_api"] = int(td.get("api_tokens", 0))
+                users_map[uid]["token_estimated"] = int(td.get("estimated_tokens", 0))
+                users_map[uid]["token_calls"] = int(td.get("call_count", 0))
+        except Exception:
+            pass
+
+        for u in users_map.values():
+            u.setdefault("token_total", 0)
+            u.setdefault("token_prompt", 0)
+            u.setdefault("token_completion", 0)
+            u.setdefault("token_api", 0)
+            u.setdefault("token_estimated", 0)
+            u.setdefault("token_calls", 0)
+            u.setdefault("legacy_token_record", 0)
+
         items = list(users_map.values())
         if q:
             items = [
@@ -3534,7 +3686,8 @@ def register_webui_v2_routes(
             ]
 
         key_map = {
-            "permission": lambda u: (u["permission"], u["slots_count"] + u["rag_facts_count"], u["signed_days_count"]),
+            "permission": lambda u: (u["permission"], u["token_total"], u["slots_count"] + u["rag_facts_count"]),
+            "tokens": lambda u: (u["token_total"], u["legacy_token_record"], u["permission"]),
             "signed_days": lambda u: (u["signed_days_count"], u["permission"]),
             "slots_count": lambda u: (u["slots_count"], 1 if u["has_impression"] else 0, u["rag_facts_count"]),
             "rag_facts_count": lambda u: (u["rag_facts_count"], u["slots_count"]),
@@ -3558,6 +3711,8 @@ def register_webui_v2_routes(
                 "with_slots": sum(1 for u in users_map.values() if u["slots_count"] > 0),
                 "with_impression": sum(1 for u in users_map.values() if u["has_impression"]),
                 "with_rag": sum(1 for u in users_map.values() if u["rag_facts_count"] > 0),
+                "with_tokens": sum(1 for u in users_map.values() if u["token_total"] > 0),
+                "total_core_tokens": sum(u["token_total"] for u in users_map.values()),
             },
         })
 
@@ -3669,12 +3824,31 @@ def register_webui_v2_routes(
             except Exception:
                 pass
 
+        token_detail: Dict[str, Any] = {
+            "user_id": uid_str,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "api_tokens": 0,
+            "estimated_tokens": 0,
+            "call_count": 0,
+            "today_tokens": 0,
+            "last_model": "",
+            "by_module": [],
+        }
+        try:
+            from framework_common.database_util.token_usage import get_user_token_detail
+            token_detail = get_user_token_detail(uid_str)
+        except Exception:
+            pass
+
         return jsonify({
             "basic": basic,
             "core_flags": _read_core_profile_flags(),
             "slots": slots,
             "impression": impression,
             "rag_facts": rag_facts,
+            "token_usage": token_detail,
         })
 
     @app.route("/api/usermgr/impression/save", methods=["POST"])

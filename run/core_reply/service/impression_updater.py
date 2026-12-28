@@ -341,7 +341,14 @@ class ImpressionUpdater:
     def _counter_key(self, user_id: int, group_id) -> str:
         return f"{group_id or 'priv'}:{user_id}"
 
-    async def _call_llm(self, prompt: str, tools=None, system_prompt: Optional[str] = None) -> str:
+    async def _call_llm(
+        self,
+        prompt: str,
+        tools=None,
+        system_prompt: Optional[str] = None,
+        user_id: Optional[Any] = None,
+        group_id: Optional[Any] = None,
+    ) -> str:
         """统一的LLM调用入口，优先走支持 Function Calling 的记忆专用 LLMClient（配置优先使用 trigger_llm，未配置时回退主回复模型）"""
         sys_p = system_prompt or "你是一个情感与记忆管理专家，负责帮助Bot记住他人的客观事实、更新自身独立生活记忆、并提炼主观情感态度。"
         target_llm = self._slot_llm or self._main_llm
@@ -355,6 +362,9 @@ class ImpressionUpdater:
                         system_prompt=sys_p,
                         tools=tools,
                         model=self.model,
+                        usage_scene="impression",
+                        usage_user_id=user_id,
+                        usage_group_id=group_id,
                     )
                     if res is not None:
                         return res
@@ -366,6 +376,9 @@ class ImpressionUpdater:
                                 messages=[{"role": "user", "content": prompt}],
                                 system_prompt=sys_p,
                                 tools=tools,
+                                usage_scene="impression",
+                                usage_user_id=user_id,
+                                usage_group_id=group_id,
                             )
                             if res is not None:
                                 return res
@@ -380,6 +393,9 @@ class ImpressionUpdater:
                     messages=[{"role": "user", "content": prompt}],
                     system_prompt=sys_p,
                     model=self.model,
+                    usage_scene="impression",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
                 )
                 if res is not None:
                     return res
@@ -390,6 +406,9 @@ class ImpressionUpdater:
                         res = await self._main_llm.chat(
                             messages=[{"role": "user", "content": prompt}],
                             system_prompt=sys_p,
+                            usage_scene="impression",
+                            usage_user_id=user_id,
+                            usage_group_id=group_id,
                         )
                         if res is not None:
                             return res
@@ -403,6 +422,9 @@ class ImpressionUpdater:
                 self.model,
                 self.api_key,
                 system_prompt=sys_p,
+                usage_scene="impression",
+                usage_user_id=user_id,
+                usage_group_id=group_id,
             )
             return res or ""
         return ""
@@ -565,6 +587,8 @@ class ImpressionUpdater:
                 prompt,
                 tools=wrapped_tools,
                 system_prompt="你是一个严谨客观的硬事实记忆提取专家，负责提取客观事实并调用工具更新记忆槽位。切忌主观抒情。",
+                user_id=user_id,
+                group_id=group_id,
             )
 
             if executed_calls:
@@ -700,6 +724,7 @@ class ImpressionUpdater:
                 prompt,
                 tools=wrapped_tools,
                 system_prompt="你是一个严谨客观的群聊社群特征分析专家，负责提取社群硬事实并更新群记忆槽位。切忌个人化抒情。",
+                group_id=group_id,
             )
 
             if executed_calls:
@@ -775,7 +800,9 @@ class ImpressionUpdater:
 
                 new_impression = await self._call_llm(
                     prompt,
-                    system_prompt="你是一个情感记忆提取器，帮助机器人记住并压缩对他人的主观印象。不加任何前缀。"
+                    system_prompt="你是一个情感记忆提取器，帮助机器人记住并压缩对他人的主观印象。不加任何前缀。",
+                    user_id=user_id,
+                    group_id=group_id,
                 )
                 if new_impression:
                     new_impression = new_impression.strip()
@@ -787,7 +814,7 @@ class ImpressionUpdater:
                             old_impression=new_impression,
                             chars=self.max_chars
                         )
-                        compressed = await self._call_llm(compress_prompt)
+                        compressed = await self._call_llm(compress_prompt, user_id=user_id, group_id=group_id)
                         if compressed and compressed.strip():
                             new_impression = compressed.strip()
 
@@ -864,7 +891,7 @@ class ImpressionUpdater:
                     old_impression=old_impression or "（暂无，刚开始旁观这个群）",
                     chars=self.group_imp_max_chars
                 )
-                new_impression = await self._call_llm(prompt)
+                new_impression = await self._call_llm(prompt, group_id=group_id)
                 if new_impression:
                     new_impression = new_impression.strip()
                     if len(new_impression) > self.group_imp_max_chars:
@@ -875,7 +902,7 @@ class ImpressionUpdater:
                             old_impression=new_impression,
                             chars=self.group_imp_max_chars
                         )
-                        compressed = await self._call_llm(compress_prompt)
+                        compressed = await self._call_llm(compress_prompt, group_id=group_id)
                         if compressed and compressed.strip():
                             new_impression = compressed.strip()
 

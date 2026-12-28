@@ -28,6 +28,7 @@ from run.core_reply.service.reply_processor import strip_thinking
 
 from framework_common.utils.system_logger import get_logger
 from framework_common.framework_util.yamlLoader import YAMLManager  # 【新增】引入框架配置管理器
+from framework_common.database_util.token_usage import extract_api_usage, resolve_and_record_usage
 
 logger=get_logger(__name__)
 
@@ -37,8 +38,9 @@ DUMMY_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
 
 class LLMClient:
 
-    def __init__(self, config, custom_llm_cfg: Optional[Dict[str, Any]] = None):
+    def __init__(self, config, custom_llm_cfg: Optional[Dict[str, Any]] = None, default_scene: str = "core_reply"):
         self.cfg = config
+        self.default_scene: str = default_scene or "core_reply"
         core_lcfg: Dict[str, Any] = {}
         if hasattr(config, "core_reply") and hasattr(config.core_reply, "config"):
             core_lcfg = config.core_reply.config.get("llm", {}) or {}
@@ -126,6 +128,20 @@ class LLMClient:
             self._http = httpx.AsyncClient(timeout=360.0, limits=limits)
         return self._http
 
+    @staticmethod
+    def _resolve_usage_ids(event=None, usage_user_id=None, usage_group_id=None) -> Tuple[Any, Any]:
+        uid = usage_user_id
+        gid = usage_group_id
+        if event is not None:
+            if uid is None:
+                uid = getattr(event, "user_id", None)
+                if uid is None:
+                    sender = getattr(event, "sender", None)
+                    uid = getattr(sender, "user_id", None) if sender is not None else None
+            if gid is None:
+                gid = getattr(event, "group_id", None)
+        return uid, gid
+
     # ------------------------------------------------------------------ 统一入口
     async def chat(
         self,
@@ -138,6 +154,9 @@ class LLMClient:
         event=None,
         model=None,
         on_intermediate_text: Optional[Callable[[str], Awaitable[None]]] = None,
+        usage_scene: Optional[str] = None,
+        usage_user_id: Optional[Any] = None,
+        usage_group_id: Optional[Any] = None,
     ) -> Optional[str]:
         """
         发送对话请求。
@@ -145,13 +164,21 @@ class LLMClient:
         """
         self._sync_runtime_llm_config()
         should_stream = self.use_stream if stream is None else stream
+        scene = usage_scene or getattr(self, "default_scene", "core_reply")
+        uid, gid = self._resolve_usage_ids(event, usage_user_id, usage_group_id)
 
         while True:
             try:
                 if should_stream:
-                    return await self._chat_stream_with_retries(messages, system_prompt, tools, retries, bot, event, model, on_intermediate_text)
+                    return await self._chat_stream_with_retries(
+                        messages, system_prompt, tools, retries, bot, event, model, on_intermediate_text,
+                        usage_scene=scene, usage_user_id=uid, usage_group_id=gid,
+                    )
                 else:
-                    return await self._chat_non_stream_with_retries(messages, system_prompt, tools, retries, bot, event, model, on_intermediate_text)
+                    return await self._chat_non_stream_with_retries(
+                        messages, system_prompt, tools, retries, bot, event, model, on_intermediate_text,
+                        usage_scene=scene, usage_user_id=uid, usage_group_id=gid,
+                    )
             except LLMResponseError as e:
                 logger.warning("Discarded upstream response (%s); retrying in 1 second", e)
                 await asyncio.sleep(1)
@@ -186,15 +213,24 @@ class LLMClient:
     # ==================================================================
     # 流式 (Stream) 执行引擎 (内部消费生成器，合并后返回)
     # ==================================================================
-    async def _chat_stream_with_retries(self, messages, system_prompt, tools, retries, bot, event, model=None, on_intermediate_text=None) -> Optional[str]:
+    async def _chat_stream_with_retries(
+        self, messages, system_prompt, tools, retries, bot, event, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> Optional[str]:
         for attempt in range(retries):
             try:
                 full_text = ""
                 if self.provider == "gemini":
-                    async for chunk in self._chat_gemini_stream(messages, system_prompt, tools, bot, event, model, on_intermediate_text):
+                    async for chunk in self._chat_gemini_stream(
+                        messages, system_prompt, tools, bot, event, model, on_intermediate_text,
+                        usage_scene=usage_scene, usage_user_id=usage_user_id, usage_group_id=usage_group_id,
+                    ):
                         full_text += chunk
                 else:
-                    async for chunk in self._chat_openai_stream(messages, system_prompt, tools, bot, event, model, on_intermediate_text):
+                    async for chunk in self._chat_openai_stream(
+                        messages, system_prompt, tools, bot, event, model, on_intermediate_text,
+                        usage_scene=usage_scene, usage_user_id=usage_user_id, usage_group_id=usage_group_id,
+                    ):
                         full_text += chunk
 
                 self._validate_response_content(full_text)
@@ -210,7 +246,10 @@ class LLMClient:
                     raise e
         return None
 
-    async def _chat_openai_stream(self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None) -> AsyncGenerator[str, None]:
+    async def _chat_openai_stream(
+        self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> AsyncGenerator[str, None]:
         api_key = next(self._oa_key_cycle)
         url = f"{self._oa_base_url}/chat/completions"
 
@@ -219,11 +258,13 @@ class LLMClient:
             full_messages.append({"role": "system", "content": system_prompt})
         full_messages.extend(messages)
         tool_defs = self._build_openai_tool_defs(tools) if tools else None
+        active_model = self._oa_model if not model else model
         #print(tool_defs)
         for _round in range(self.max_tool_rounds):
+            req_messages = self._build_openai_messages(full_messages)
             payload = {
-                "model": self._oa_model if not model else model,
-                "messages": self._build_openai_messages(full_messages),
+                "model": active_model,
+                "messages": req_messages,
 
                 #"max_tokens": self._oa_max_tokens,
                 "stream": True
@@ -251,6 +292,8 @@ class LLMClient:
                 is_tool_call = False
                 tool_calls_dict = {}
                 round_text = ""
+                round_reasoning = ""
+                round_api_usage = None
 
                 async for line in self._openai_response_lines(resp):
                     line = line.strip()
@@ -260,6 +303,9 @@ class LLMClient:
                     try:
                         data = json.loads(data_str)
                         self._validate_openai_response_model(data)
+                        chunk_usage = extract_api_usage(data)
+                        if chunk_usage is not None:
+                            round_api_usage = chunk_usage
                         choices = data.get("choices", [])
                         if not choices:
                             continue
@@ -267,6 +313,10 @@ class LLMClient:
 
                         if "content" in delta and delta["content"]:
                             round_text += delta["content"]
+
+                        r_chunk = delta.get("reasoning_content") or delta.get("reasoning")
+                        if r_chunk and isinstance(r_chunk, str):
+                            round_reasoning += r_chunk
 
                         if "tool_calls" in delta and delta["tool_calls"]:
                             is_tool_call = True
@@ -294,6 +344,21 @@ class LLMClient:
                     except json.JSONDecodeError:
                         pass
 
+                round_tc_list = [tool_calls_dict[k] for k in sorted(tool_calls_dict.keys())] if is_tool_call else None
+                resolve_and_record_usage(
+                    api_usage=round_api_usage,
+                    messages=req_messages,
+                    tools=payload.get("tools"),
+                    output_text=round_text,
+                    reasoning_text=round_reasoning,
+                    tool_calls=round_tc_list,
+                    module=usage_scene,
+                    provider="openai",
+                    model=str(active_model or ""),
+                    user_id=usage_user_id,
+                    group_id=usage_group_id,
+                )
+
                 if round_text:
                     self._validate_response_content(round_text)
                 cleaned_round_text = strip_thinking(round_text)
@@ -306,7 +371,7 @@ class LLMClient:
                 if cleaned_round_text and on_intermediate_text:
                     await on_intermediate_text(cleaned_round_text)
 
-                tool_calls_list =[tool_calls_dict[k] for k in sorted(tool_calls_dict.keys())]
+                tool_calls_list = round_tc_list or []
                 if self.enable_thought_signature:
                     for tc in tool_calls_list:
                         if not any(k in tc for k in ("thought_signature", "signature", "thoughtSignature")):
@@ -318,7 +383,10 @@ class LLMClient:
                     return
                 full_messages.extend(tool_results)
 
-    async def _chat_gemini_stream(self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None) -> AsyncGenerator[str, None]:
+    async def _chat_gemini_stream(
+        self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> AsyncGenerator[str, None]:
         api_key = next(self._gm_key_cycle)
         model=self._gm_model if not model else model
         url = f"{self._gm_base_url}/v1beta/models/{model}:streamGenerateContent?alt=sse&key={api_key}"
@@ -343,6 +411,8 @@ class LLMClient:
                 is_tool_call = False
                 func_call_parts_accum =[]
                 round_text_parts = []
+                round_thought_parts = []
+                round_api_usage = None
 
                 async for line in resp.aiter_lines():
                     line = line.strip()
@@ -351,12 +421,17 @@ class LLMClient:
                     try:
                         data = json.loads(data_str)
                         self._validate_openai_response_model(data)
+                        chunk_usage = extract_api_usage(data)
+                        if chunk_usage is not None:
+                            round_api_usage = chunk_usage
                         if "candidates" not in data or not data["candidates"]: continue
                         candidate = data["candidates"][0]
                         parts = candidate.get("content", {}).get("parts",[])
 
                         for part in parts:
                             if part.get("thought") is True:
+                                if "text" in part and part["text"]:
+                                    round_thought_parts.append(part["text"])
                                 continue
                             if "text" in part:
                                 round_text_parts.append(part["text"])
@@ -367,6 +442,20 @@ class LLMClient:
                         pass
 
                 round_text = "".join(round_text_parts)
+                resolve_and_record_usage(
+                    api_usage=round_api_usage,
+                    messages=contents,
+                    system_prompt=system_prompt,
+                    tools=gemini_tools,
+                    output_text=round_text,
+                    reasoning_text="".join(round_thought_parts),
+                    tool_calls=func_call_parts_accum or None,
+                    module=usage_scene,
+                    provider="gemini",
+                    model=str(model or ""),
+                    user_id=usage_user_id,
+                    group_id=usage_group_id,
+                )
                 if round_text:
                     self._validate_response_content(round_text)
                 cleaned_round_text = strip_thinking(round_text)
@@ -393,13 +482,22 @@ class LLMClient:
     # ==================================================================
     # 非流式 (Non-Stream) 传统执行引擎
     # ==================================================================
-    async def _chat_non_stream_with_retries(self, messages, system_prompt, tools, retries, bot, event, model=None, on_intermediate_text=None) -> Optional[str]:
+    async def _chat_non_stream_with_retries(
+        self, messages, system_prompt, tools, retries, bot, event, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> Optional[str]:
         for attempt in range(retries):
             try:
                 if self.provider == "gemini":
-                    return await self._chat_gemini_non_stream(messages, system_prompt, tools, bot, event, model, on_intermediate_text)
+                    return await self._chat_gemini_non_stream(
+                        messages, system_prompt, tools, bot, event, model, on_intermediate_text,
+                        usage_scene=usage_scene, usage_user_id=usage_user_id, usage_group_id=usage_group_id,
+                    )
                 else:
-                    return await self._chat_openai_non_stream(messages, system_prompt, tools, bot, event, model, on_intermediate_text)
+                    return await self._chat_openai_non_stream(
+                        messages, system_prompt, tools, bot, event, model, on_intermediate_text,
+                        usage_scene=usage_scene, usage_user_id=usage_user_id, usage_group_id=usage_group_id,
+                    )
             except LLMResponseError:
                 raise
             except Exception as e:
@@ -410,7 +508,10 @@ class LLMClient:
                     raise e
         return None
 
-    async def _chat_openai_non_stream(self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None) -> Optional[str]:
+    async def _chat_openai_non_stream(
+        self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> Optional[str]:
         api_key = next(self._oa_key_cycle)
         url = f"{self._oa_base_url}/chat/completions"
         full_messages =[{"role": "system", "content": system_prompt}] if system_prompt else[]
@@ -419,8 +520,9 @@ class LLMClient:
         temp_model=model if model else self._oa_model
         accumulated_text = ""
         for _round in range(self.max_tool_rounds):
+            req_messages = self._build_openai_messages(full_messages)
             payload: Dict[str, Any] = {
-                "model": temp_model, "messages": self._build_openai_messages(full_messages),
+                "model": temp_model, "messages": req_messages,
                 #"max_tokens": self._oa_max_tokens,
             }
             if not self.no_extra_paramters:
@@ -444,6 +546,19 @@ class LLMClient:
             finish_reason = choice.get("finish_reason", "")
 
             tool_calls = message.get("tool_calls")
+            resolve_and_record_usage(
+                api_usage=extract_api_usage(data),
+                messages=req_messages,
+                tools=payload.get("tools"),
+                output_text=message.get("content") or "",
+                reasoning_text=str(message.get("reasoning_content") or message.get("reasoning") or ""),
+                tool_calls=tool_calls,
+                module=usage_scene,
+                provider="openai",
+                model=str(temp_model or ""),
+                user_id=usage_user_id,
+                group_id=usage_group_id,
+            )
             if not tool_calls:
                 raw_part = message.get("content") or ""
                 self._validate_response_content(accumulated_text + raw_part)
@@ -472,7 +587,10 @@ class LLMClient:
             full_messages.extend(tool_results)
         return None
 
-    async def _chat_gemini_non_stream(self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None) -> Optional[str]:
+    async def _chat_gemini_non_stream(
+        self, messages: List[Dict], system_prompt: str, tools=None, bot=None, event=None, model=None, on_intermediate_text=None,
+        usage_scene: str = "core_reply", usage_user_id=None, usage_group_id=None,
+    ) -> Optional[str]:
         api_key = next(self._gm_key_cycle)
         temp_model=model if model else self._gm_model
         url = f"{self._gm_base_url}/v1beta/models/{temp_model}:generateContent?key={api_key}"
@@ -497,6 +615,22 @@ class LLMClient:
             parts = candidate.get("content", {}).get("parts",[])
             func_call_parts =[p for p in parts if "functionCall" in p]
             text_parts =[p for p in parts if "text" in p and p.get("thought") is not True]
+            thought_parts = [p for p in parts if "text" in p and p.get("thought") is True]
+
+            resolve_and_record_usage(
+                api_usage=extract_api_usage(data),
+                messages=contents,
+                system_prompt=system_prompt,
+                tools=gemini_tools,
+                output_text="".join(p.get("text", "") for p in text_parts),
+                reasoning_text="".join(p.get("text", "") for p in thought_parts),
+                tool_calls=func_call_parts or None,
+                module=usage_scene,
+                provider="gemini",
+                model=str(temp_model or ""),
+                user_id=usage_user_id,
+                group_id=usage_group_id,
+            )
 
             if not func_call_parts:
                 raw_part = "".join(p["text"] for p in text_parts)

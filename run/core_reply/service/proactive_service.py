@@ -378,6 +378,7 @@ class ProactiveService:
             res = await self.decision_llm.chat(
                 [{"role": "user", "content": analysis_prompt}],
                 system_prompt="你是一个高情商的拟人关怀决策系统。只输出合法的标准 JSON，严禁输出任何解释或 Markdown 格式包裹。",
+                usage_scene="proactive",
             )
             if not res:
                 return None
@@ -456,6 +457,8 @@ class ProactiveService:
             raw_reply = await self.llm.chat(
                 [{"role": "user", "content": prompt_content}],
                 system_prompt=cleaned_sys_prompt,
+                usage_scene="proactive",
+                usage_user_id=user_id,
             )
             if not raw_reply or "cannot assist" in raw_reply.lower() or "i'm sorry" in raw_reply.lower():
                 logger.warning(f"[MaiReply Proactive] 角色卡触发拦截或生成为空，使用纯净人设重试...")
@@ -463,6 +466,8 @@ class ProactiveService:
                 raw_reply = await self.llm.chat(
                     [{"role": "user", "content": prompt_content}],
                     system_prompt=fallback_prompt,
+                    usage_scene="proactive",
+                    usage_user_id=user_id,
                 )
 
             if not raw_reply or "cannot assist" in raw_reply.lower():

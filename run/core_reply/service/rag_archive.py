@@ -24,6 +24,7 @@ from run.core_reply.service.memory_guard import (
 )
 
 from run.core_reply.service.reply_processor import strip_thinking
+from framework_common.database_util.token_usage import extract_api_usage, resolve_and_record_usage
 
 logger = get_logger(__name__)
 
@@ -505,7 +506,21 @@ class EpisodeArchive:
         if resp.status_code != 200:
             self._warn(f"[MaiReply RAG] 事实提取模型请求失败 HTTP {resp.status_code}: {resp.text[:200]}")
             return []
-        content = strip_thinking(resp.json()["choices"][0]["message"]["content"])
+        resp_json = resp.json()
+        msg_obj = resp_json["choices"][0]["message"]
+        raw_content = msg_obj.get("content") or ""
+        resolve_and_record_usage(
+            api_usage=extract_api_usage(resp_json),
+            messages=payload["messages"],
+            output_text=raw_content,
+            reasoning_text=str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or ""),
+            module="rag_extract",
+            provider="openai",
+            model=str(self._trig_model or ""),
+            user_id=user_id,
+            group_id=group_id,
+        )
+        content = strip_thinking(raw_content)
 
         # 解析 JSON
         clean_json = re.sub(r"^```(?:json)?\s*", "", content, flags=re.MULTILINE)

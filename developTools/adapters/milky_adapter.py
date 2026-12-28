@@ -15,8 +15,14 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Type, Union, Dict, Optional, List, Any
 
+from aiohttp import web
 import httpx
 import websockets
+
+from developTools.adapters.protocol_utils import (
+    build_ws_connect_kwargs,
+    verify_token_auth,
+)
 
 from developTools.event.base import EventBase
 from developTools.event.eventFactory import EventFactory
@@ -106,11 +112,26 @@ class MilkyAdapter:
         handler_timeout_warning: float = 10.0,
         api_timeout: float = 60.0,
         message_cache_path: Optional[str] = None,
+        client_enable: bool = True,
+        api_enable: Optional[bool] = None,
+        webhook_enable: bool = False,
+        webhook_host: str = "0.0.0.0",
+        webhook_port: int = 8082,
         **kwargs
     ):
-        self.api_url = api_url.rstrip("/")
-        self.event_ws_url = event_ws_url
-        self.access_token = access_token or ""
+        self.api_url = (api_url or "").strip().rstrip("/")
+        self.event_ws_url = (event_ws_url or "").strip()
+        self.access_token = (access_token or "").strip()
+        self.client_enable = bool(client_enable)
+        self.webhook_enable = bool(webhook_enable)
+        self.webhook_host = (webhook_host or "0.0.0.0").strip() or "0.0.0.0"
+        self.webhook_port = int(webhook_port)
+        self.api_enable = (
+            bool(api_enable)
+            if api_enable is not None
+            else bool(self.api_url and (self.client_enable or self.webhook_enable))
+        )
+        self._event_ws_enabled = bool(self.client_enable and self.event_ws_url)
         self.config = config
         self.id = 1000000
         self.is_secondary = False
@@ -123,6 +144,12 @@ class MilkyAdapter:
         self.receive_task: Optional[asyncio.Task] = None
         self._processing_task: Optional[asyncio.Task] = None
         self._running = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self._webhook_runner: Optional[web.AppRunner] = None
+        self._webhook_bound_port: Optional[int] = None
+        self._webhook_error: str = ""
+        self._recent_dual_events: Dict[tuple, float] = {}
         self._message_context = {}
         self._request_context = {}
         cache_path = Path(message_cache_path) if message_cache_path else Path("data/dataBase/milky_recent_messages.db")
@@ -146,6 +173,37 @@ class MilkyAdapter:
             headers=headers, timeout=httpx.Timeout(self._api_timeout, connect=10.0), trust_env=False
         )
 
+    def get_endpoint_summary(self) -> str:
+        """返回不包含鉴权密钥的已启用 Milky 通道摘要。"""
+        parts = []
+        if self.api_enable and self.api_url:
+            parts.append(self.api_url)
+        if self._event_ws_enabled and self.event_ws_url:
+            parts.append(f"WS({self.event_ws_url})")
+        if self.webhook_enable:
+            port = self._webhook_bound_port if self._webhook_bound_port is not None else self.webhook_port
+            parts.append(f"Webhook(http://{self.webhook_host}:{port})")
+        return " + ".join(parts) if parts else "离线模式（未启用通道）"
+
+    def get_transport_status(self) -> Dict[str, Any]:
+        """返回当前 Milky 各传输通道状态（不含 access_token）。"""
+        return {
+            "client": {
+                "enable": self.client_enable,
+                "api_enable": self.api_enable,
+                "api_url": self.api_url if self.api_enable else "",
+                "event_ws_url": self.event_ws_url if self._event_ws_enabled else "",
+                "ws_connected": self.websocket is not None,
+            },
+            "webhook_server": {
+                "enable": self.webhook_enable,
+                "host": self.webhook_host,
+                "port": self._webhook_bound_port if self._webhook_bound_port is not None else self.webhook_port,
+                "listening": self._webhook_runner is not None,
+                "error": self._webhook_error,
+            },
+        }
+
     @property
     def self_id(self):
         return self.id
@@ -154,6 +212,9 @@ class MilkyAdapter:
         return self.event_bus.on(event)
 
     async def _call_api(self, action: str, params: Optional[dict] = None, timeout: Optional[float] = None) -> dict:
+        if not self.api_enable or not self.api_url:
+            self.logger.warning(f"Milky API [{action}] 未执行：client 未启用或未配置 api_url")
+            return {"status": "failed", "retcode": -1, "data": None, "msg": "Milky HTTP API 未启用或未配置 api_url"}
         params = dict(params or {})
         endpoint = action
         if action == "send_group_msg":
@@ -981,66 +1042,136 @@ class MilkyAdapter:
 
         asyncio.create_task(self.event_bus.emit(event_obj))
 
+    def _is_duplicate_dual_event(self, data: dict) -> bool:
+        """当 WS 事件流与 Webhook 同时开启时，对相同 message_seq 的重复推送进行短窗口去重。"""
+        if not (self._event_ws_enabled and self.webhook_enable):
+            return False
+        event_type = data.get("event_type", "")
+        if event_type not in ("message_receive", "message_recall", "group_message_recall", "friend_message_recall"):
+            return False
+        event_data = data.get("data") if isinstance(data.get("data"), dict) else {}
+        seq = self._to_int_id(event_data.get("message_seq"), 0)
+        if seq <= 0:
+            return False
+        scene = event_data.get("message_scene", "group" if "group_id" in event_data else "friend")
+        peer = self._to_int_id(
+            event_data.get("peer_id")
+            if event_data.get("peer_id") is not None
+            else event_data.get("group_id", event_data.get("sender_id", event_data.get("user_id"))),
+            0,
+        )
+        key = (event_type, self._to_int_id(data.get("self_id"), self.id), str(scene), peer, seq)
+        now = time.monotonic()
+        if len(self._recent_dual_events) > 512:
+            self._recent_dual_events = {k: ts for k, ts in self._recent_dual_events.items() if now - ts < 5.0}
+        prev = self._recent_dual_events.get(key)
+        if prev is not None and (now - prev) < 5.0:
+            return True
+        self._recent_dual_events[key] = now
+        return False
+
     async def _receive(self):
         try:
             async for raw in self.websocket:
                 await self._message_queue.put(raw)
         except websockets.exceptions.ConnectionClosed as e:
             self.logger.warning(f"Milky Event WebSocket 连接关闭: {e}")
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             self.logger.error(f"Milky Event WS 接收异常: {e}", exc_info=True)
 
     async def _process_messages(self):
-        while self._running:
-            try:
-                raw = await self._message_queue.get()
-                try:
-                    data = json.loads(raw)
-                    await self._dispatch_milky_event(data)
-                finally:
-                    self._message_queue.task_done()
-            except asyncio.CancelledError:
-                break
-            except Exception as e:
-                self.logger.error(f"处理 Milky 事件发生异常: {e}", exc_info=True)
-
-    async def _connect(self):
         try:
-            headers = {}
-            if self.access_token:
-                headers["Authorization"] = f"Bearer {self.access_token}"
-            import inspect
-            sig = inspect.signature(websockets.connect)
-            conn_kwargs = {"max_size": None}
-            if "proxy" in sig.parameters:
-                conn_kwargs["proxy"] = None
-            if "additional_headers" in sig.parameters:
-                if headers:
-                    conn_kwargs["additional_headers"] = headers
-            else:
-                if headers:
-                    conn_kwargs["extra_headers"] = list(headers.items())
-            self.websocket = await websockets.connect(
-                self.event_ws_url,
-                **conn_kwargs
+            while self._running:
+                try:
+                    raw = await self._message_queue.get()
+                    try:
+                        data = raw if isinstance(raw, dict) else json.loads(raw)
+                        if isinstance(data, dict):
+                            if self._is_duplicate_dual_event(data):
+                                continue
+                            await self._dispatch_milky_event(data)
+                    finally:
+                        self._message_queue.task_done()
+                except asyncio.CancelledError:
+                    break
+                except Exception as e:
+                    self.logger.error(f"处理 Milky 事件发生异常: {e}", exc_info=True)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self._processing_task = None
+
+    async def _webhook_get_handler(self, request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "protocol": "milky", "mode": "webhook_server"})
+
+    async def _webhook_post_handler(self, request: web.Request) -> web.Response:
+        """Milky 1.3 Webhook HTTP 事件接收处理器（支持 Authorization: Bearer / ?access_token= 鉴权）。"""
+        ok, status_code, reason = verify_token_auth(self.access_token, request.headers, request.query)
+        if not ok:
+            self.logger.warning(f"Milky Webhook 鉴权失败 ({request.remote} {request.path}): {reason}")
+            return web.json_response({"status": "failed", "message": reason}, status=status_code)
+
+        try:
+            data = await request.json()
+        except Exception:
+            return web.json_response({"status": "failed", "message": "Invalid JSON body"}, status=400)
+
+        if not isinstance(data, dict):
+            return web.json_response({"status": "failed", "message": "Event payload must be a JSON object"}, status=400)
+
+        if self._processing_task is not None and not self._processing_task.done():
+            await self._message_queue.put(data)
+        else:
+            if not self._is_duplicate_dual_event(data):
+                asyncio.create_task(self._dispatch_milky_event(data))
+        return web.json_response({"status": "ok"}, status=200)
+
+    async def _start_webhook_server(self) -> None:
+        self._webhook_error = ""
+        app = web.Application(client_max_size=64 * 1024 * 1024)
+        app.router.add_route("GET", "/{tail:.*}", self._webhook_get_handler)
+        app.router.add_route("POST", "/{tail:.*}", self._webhook_post_handler)
+        runner = web.AppRunner(app, access_log=None)
+        try:
+            await runner.setup()
+            site = web.TCPSite(runner, self.webhook_host, self.webhook_port)
+            await site.start()
+            server = getattr(site, "_server", None)
+            sockets = getattr(server, "sockets", None) if server is not None else None
+            bound_port = int(sockets[0].getsockname()[1]) if sockets else self.webhook_port
+            self._webhook_runner = runner
+            self._webhook_bound_port = bound_port
+            self.logger.info(
+                f"🚀 Milky Webhook 服务端已启动，监听 http://{self.webhook_host}:{bound_port}/"
             )
-            self.logger.info_msg("Milky Event WebSocket 连接已建立")
         except Exception as e:
-            self.websocket = None
-            self.logger.error(f"Milky Event WebSocket 连接错误: {e}")
+            self._webhook_error = f"{type(e).__name__}: {e}"
+            self.logger.error(
+                f"❌ Milky Webhook 服务端启动失败 ({self.webhook_host}:{self.webhook_port}): {e}"
+            )
+            try:
+                await runner.cleanup()
+            except Exception:
+                pass
 
-    async def _connect_and_run(self):
-        self._running = True
-        while self._running:
-            await self._run_connection()
-            if self._running:
-                await asyncio.sleep(5)
+    async def _stop_webhook_server(self) -> None:
+        runner = self._webhook_runner
+        self._webhook_runner = None
+        self._webhook_bound_port = None
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception:
+                pass
 
-    async def _run_connection(self):
-
+    async def _probe_login_info(self) -> None:
+        if not (self.api_enable and self.api_url):
+            return
         try:
             info = await self._call_api("get_login_info")
-            if info.get("status") == "ok" and "data" in info:
+            if info.get("status") == "ok" and isinstance(info.get("data"), dict):
                 self.id = int(info["data"].get("uin", self.id))
                 self.logger.info(f"Milky 连接成功，当前登录 UIN: {self.id}, 昵称: {info['data'].get('nickname', '')}")
                 meta_event = LifecycleMetaEvent(
@@ -1054,20 +1185,105 @@ class MilkyAdapter:
         except Exception as e:
             self.logger.warning(f"获取 Milky 登录信息失败: {e}")
 
+    async def _connect(self):
+        if not self._event_ws_enabled or not self.event_ws_url:
+            self.websocket = None
+            return
+        try:
+            conn_kwargs = build_ws_connect_kwargs(
+                websockets.connect,
+                access_token=self.access_token,
+                disable_proxy=True,
+            )
+            self.websocket = await websockets.connect(
+                self.event_ws_url,
+                **conn_kwargs
+            )
+            self.logger.info_msg("Milky Event WebSocket 连接已建立")
+        except Exception as e:
+            self.websocket = None
+            self.logger.error(f"Milky Event WebSocket 连接错误: {e}")
+
+    async def _wait_or_stop(self, seconds: float) -> None:
+        if self._stop_event is None:
+            await asyncio.sleep(seconds)
+            return
+        try:
+            await asyncio.wait_for(self._stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+    async def _connect_and_run(self):
+        self._loop = asyncio.get_running_loop()
+        self._running = True
+        self._stop_event = asyncio.Event()
+
+        if not (self._event_ws_enabled or self.webhook_enable or self.api_enable):
+            self.logger.info("Milky 未启用任何通信通道（client / webhook_server），跳过连接（离线模式）。")
+            self._running = False
+            return
+
+        if self._event_ws_enabled or self.webhook_enable:
+            self._processing_task = asyncio.create_task(self._process_messages())
+
+        try:
+            if self.webhook_enable:
+                await self._start_webhook_server()
+
+            if self._event_ws_enabled:
+                while self._running and not self._stop_event.is_set():
+                    await self._run_connection()
+                    if self._running and not self._stop_event.is_set():
+                        await self._wait_or_stop(5)
+            else:
+                if self.api_enable:
+                    await self._probe_login_info()
+                await self._stop_event.wait()
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._running = False
+            if self._stop_event is not None:
+                self._stop_event.set()
+            await self._stop_webhook_server()
+            if self._processing_task and not self._processing_task.done():
+                self._processing_task.cancel()
+                await asyncio.gather(self._processing_task, return_exceptions=True)
+            self._processing_task = None
+            if self.websocket:
+                try:
+                    await self.websocket.close()
+                except Exception:
+                    pass
+                self.websocket = None
+
+    async def _run_connection(self):
+        await self._probe_login_info()
+
         await self._connect()
         if self.websocket:
             self.receive_task = asyncio.create_task(self._receive())
-            self._processing_task = asyncio.create_task(self._process_messages())
+            created_local_processor = False
+            if self._processing_task is None or self._processing_task.done():
+                self._processing_task = asyncio.create_task(self._process_messages())
+                created_local_processor = True
             try:
                 await self.receive_task
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 self.logger.error(f"Milky 接收任务退出: {e}")
             finally:
-                if self._processing_task and not self._processing_task.done():
+                self.receive_task = None
+                if created_local_processor and self._processing_task and not self._processing_task.done():
                     self._processing_task.cancel()
                     await asyncio.gather(self._processing_task, return_exceptions=True)
+                    self._processing_task = None
                 if self.websocket:
-                    await self.websocket.close()
+                    try:
+                        await self.websocket.close()
+                    except Exception:
+                        pass
                 self.websocket = None
 
     async def send(self, event: EventBase, components: Union[str, list], Quote: bool = False):
@@ -1721,17 +1937,21 @@ class MilkyAdapter:
 
     async def close(self):
         self._running = False
+        if self._stop_event is not None:
+            self._stop_event.set()
         tasks = [task for task in (self.receive_task, self._processing_task)
                  if task and task is not asyncio.current_task() and not task.done()]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._stop_webhook_server()
         if self.websocket:
             try:
                 await self.websocket.close()
             except Exception:
                 pass
+            self.websocket = None
         if hasattr(self, '_http_client') and self._http_client:
             try:
                 await self._http_client.aclose()

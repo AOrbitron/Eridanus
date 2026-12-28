@@ -1,14 +1,9 @@
-#实现黑白名单判断，后续aiReplyCore的阻断也将在这里实现
+# 实现黑白名单判断，后续 aiReplyCore 的阻断也将在这里实现
 import asyncio
-import json
 from typing import Union
-
-import websockets
 
 from developTools.adapters.websocket_adapter import WebSocketBot
 from developTools.event.base import EventBase
-from developTools.event.eventFactory import EventFactory
-from developTools.event.events import is_self_message_event
 from developTools.message.message_components import MessageComponent, Reply, Text, Music, At, Poke, File, Node
 from framework_common.utils.utils import convert_list_to_type
 
@@ -19,145 +14,54 @@ class ExtendBot(WebSocketBot):
         self.config = config
         self.id = 1000000
 
-    # ------------------------------------------------------------------
-    # 离线模式：uri 为空时跳过连接，对象保持存活
-    # ------------------------------------------------------------------
-    async def _connect(self):
-        if not self.uri:
-            self.logger.info("WebSocket URI 为空，跳过连接（离线模式）。")
-            return
-        await super()._connect()
+    def _should_dispatch_event(self, event_obj: EventBase) -> bool:
+        """按群/用户黑白名单配置决定是否放行事件（覆盖 ws_client / ws_server / http_server 全通道）。"""
+        if not self.config or not hasattr(self.config, "common_config"):
+            return True
 
-    async def _connect_and_run(self):
-        if not self.uri:
-            self.logger.info("WebSocket URI 为空，跳过连接（离线模式）。")
-            return
-        await super()._connect_and_run()
+        common_cfg = self.config.common_config
+        basic = getattr(common_cfg, "basic_config", None) or {}
+        censor_group = getattr(common_cfg, "censor_group", None) or {}
+        censor_user = getattr(common_cfg, "censor_user", None) or {}
 
-    # ------------------------------------------------------------------
+        group_logic = basic.get("group_handle_logic", "blacklist")
+        user_logic = basic.get("user_handle_logic", "blacklist")
 
-    async def _receive(self):
-        """
-        接收服务端消息并放入队列。
-        """
-        try:
-            async for response in self.websocket:
-                await self._message_queue.put(response)
-        except websockets.exceptions.ConnectionClosedError as e:
-            self.logger.warning(f"WebSocket 连接关闭: {e}")
-        except Exception as e:
-            self.logger.error(f"接收消息时发生错误: {e}", exc_info=True)
-        finally:
-            # 取消所有未完成的 Future
-            for future in self.response_callbacks.values():
-                if not future.done():
-                    future.cancel()
-            self.response_callbacks.clear()
-            self.receive_task = None
+        if hasattr(event_obj, "group_id") and event_obj.group_id is not None:
+            if group_logic == "blacklist":
+                blocked_groups = convert_list_to_type(censor_group.get("blacklist", []))
+                if event_obj.group_id in blocked_groups:
+                    self.logger.info(f"群{event_obj.group_id}在黑名单中，跳过处理。")
+                    return False
+            elif group_logic == "whitelist":
+                allowed_groups = convert_list_to_type(censor_group.get("whitelist", []))
+                if event_obj.group_id not in allowed_groups:
+                    self.logger.info(f"群{event_obj.group_id}不在白名单中，跳过处理。")
+                    return False
 
-    async def _process_messages(self):
-        """
-        从队列中处理消息。
-        """
-        try:
-            while True:
-                try:
-                    # 从队列中获取消息
-                    response = await self._message_queue.get()
-                    data = json.loads(response)
-                    self.logger.info_msg(f"收到服务端响应: {data}")
+            if hasattr(event_obj, "user_id") and event_obj.user_id is not None:
+                if user_logic == "blacklist":
+                    if event_obj.user_id in convert_list_to_type(censor_user.get("blacklist", [])):
+                        self.logger.info(f"用户{event_obj.user_id}在黑名单中，跳过处理。")
+                        return False
+                elif user_logic == "whitelist":
+                    if event_obj.user_id not in convert_list_to_type(censor_user.get("whitelist", [])):
+                        self.logger.info(f"用户{event_obj.user_id}不在白名单中，跳过处理。")
+                        return False
+            return True
 
-                    # 如果是响应消息
-                    if "status" in data and "echo" in data:
-                        echo = data["echo"]
-                        future = self.response_callbacks.pop(echo, None)
-                        if future and not future.done():
-                            future.set_result(data)
-                    elif "post_type" in data:
-                        event_obj = EventFactory.create_event(data)
-                        if event_obj and not getattr(event_obj, "adapter_source", None):
-                            event_obj.adapter_source = data.get("adapter_source", "onebot_v11")
-                        try:
-                            if event_obj.post_type == "meta_event":
-                                if event_obj.meta_event_type == "lifecycle":
-                                    self.id = int(event_obj.self_id)
-                                    self.logger.info_msg(f"Bot ID: {self.id}")
-                        except:
-                            pass
-                        if is_self_message_event(event_obj, bot_id=getattr(self, "id", None)):
-                            self.logger.debug(f"收到 Bot 自身发送的消息事件，已作废并跳过广播: {type(event_obj).__name__}")
-                        elif hasattr(event_obj, "group_id") and event_obj.group_id is not None:
-                            if self.config.common_config.basic_config["group_handle_logic"] == "blacklist":
-                                if event_obj.group_id not in self.config.common_config.censor_group["blacklist"]:
-                                    if hasattr(event_obj, "user_id"):
-                                        if self.config.common_config.basic_config["user_handle_logic"] == "blacklist":
-                                            if event_obj.user_id not in convert_list_to_type(
-                                                    self.config.common_config.censor_user["blacklist"]):
-                                                asyncio.create_task(self.event_bus.emit(event_obj))
-                                            else:
-                                                self.logger.info(f"用户{event_obj.user_id}在黑名单中，跳过处理。")
-                                        elif self.config.common_config.basic_config["user_handle_logic"] == "whitelist":
-                                            if event_obj.user_id in convert_list_to_type(
-                                                    self.config.common_config.censor_user["whitelist"]):
-                                                asyncio.create_task(self.event_bus.emit(event_obj))
-                                            else:
-                                                self.logger.info(f"用户{event_obj.user_id}不在白名单中，跳过处理。")
-                                    else:
-                                        asyncio.create_task(self.event_bus.emit(event_obj))
-                                else:
-                                    self.logger.info(f"群{event_obj.group_id}在黑名单中，跳过处理。")
-                            elif self.config.common_config.basic_config["group_handle_logic"] == "whitelist":
-                                if event_obj.group_id in convert_list_to_type(
-                                        self.config.common_config.censor_group["whitelist"]):
-                                    if hasattr(event_obj, "user_id"):
-                                        if self.config.common_config.basic_config["user_handle_logic"] == "blacklist":
-                                            if event_obj.user_id not in convert_list_to_type(
-                                                    self.config.common_config.censor_user["blacklist"]):
-                                                asyncio.create_task(self.event_bus.emit(event_obj))
-                                            else:
-                                                self.logger.info(f"用户{event_obj.user_id}在黑名单中，跳过处理。")
-                                        elif self.config.common_config.basic_config["user_handle_logic"] == "whitelist":
-                                            if event_obj.user_id in convert_list_to_type(
-                                                    self.config.common_config.censor_user["whitelist"]):
-                                                asyncio.create_task(self.event_bus.emit(event_obj))
-                                            else:
-                                                self.logger.info(f"用户{event_obj.user_id}不在白名单中，跳过处理。")
-                                    else:
-                                        asyncio.create_task(self.event_bus.emit(event_obj))
-                                else:
-                                    self.logger.info(f"群{event_obj.group_id}不在白名单中，跳过处理。")
-                        elif hasattr(event_obj, "user_id"):
-                            if self.config.common_config.basic_config["user_handle_logic"] == "blacklist":
-                                if event_obj.user_id not in convert_list_to_type(
-                                        self.config.common_config.censor_user["blacklist"]):
-                                    asyncio.create_task(self.event_bus.emit(event_obj))
-                                else:
-                                    self.logger.info(f"用户{event_obj.user_id}在黑名单中，跳过处理。")
-                            elif self.config.common_config.basic_config["user_handle_logic"] == "whitelist":
-                                if event_obj.user_id in convert_list_to_type(
-                                        self.config.common_config.censor_user["whitelist"]):
-                                    asyncio.create_task(self.event_bus.emit(event_obj))
-                                else:
-                                    self.logger.info(f"用户{event_obj.user_id}不在白名单中，跳过处理。")
-                        elif event_obj:
-                            asyncio.create_task(self.event_bus.emit(event_obj))  # 不能await，
-                        else:
-                            self.logger.warning(f"无法匹配的事件类型，请向开发群913122269反馈。源数据：{data}。")
-                    else:
-                        self.logger.warning("收到未知消息格式，已忽略。")
+        if hasattr(event_obj, "user_id") and event_obj.user_id is not None:
+            if user_logic == "blacklist":
+                if event_obj.user_id in convert_list_to_type(censor_user.get("blacklist", [])):
+                    self.logger.info(f"用户{event_obj.user_id}在黑名单中，跳过处理。")
+                    return False
+            elif user_logic == "whitelist":
+                if event_obj.user_id not in convert_list_to_type(censor_user.get("whitelist", [])):
+                    self.logger.info(f"用户{event_obj.user_id}不在白名单中，跳过处理。")
+                    return False
+            return True
 
-                    # 标记任务完成
-                    self._message_queue.task_done()
-
-                except asyncio.CancelledError:
-                    break
-                except Exception as e:
-                    self.logger.error(f"处理消息时发生错误: {e}", exc_info=True)
-
-        except asyncio.CancelledError:
-            pass
-        finally:
-            self._processing_task = None
+        return True
 
     async def send(self, event: EventBase, components: list[Union[MessageComponent, str]], Quote: bool = False):
         """
@@ -168,36 +72,49 @@ class ExtendBot(WebSocketBot):
         """
         if isinstance(components, str):
             components = [Text(components)]
-        if not isinstance(components, list):
+        elif not isinstance(components, list):
             components = [components]
-        if hasattr(event, "message_id"):
-            if event.message_id in (None, 0, "0", 114514, "114514"):   #自己构建的假事件没有真正的message_id，这里直接跳过
-                Quote=False
+        else:
+            components = list(components)
 
-        if self.config.common_config.basic_config["protocol"]["onebot_v11"]["adapter_name"] == "Lagrange":
+        if hasattr(event, "message_id"):
+            if event.message_id in (None, 0, "0", 114514, "114514"):  # 自己构建的假事件没有真正的message_id，这里直接跳过
+                Quote = False
+
+        cfg_adapter_name = ""
+        bot_nickname = "Eridanus"
+        if self.config and hasattr(self.config, "common_config"):
+            basic = getattr(self.config.common_config, "basic_config", None) or {}
+            cfg_adapter_name = str(
+                ((basic.get("protocol") or {}).get("onebot_v11") or {}).get("adapter_name", "")
+            ).strip()
+            bot_nickname = str(basic.get("bot", "Eridanus"))
+
+        effective_adapter = (cfg_adapter_name or getattr(self, "adapter_name", "any") or "any").strip().lower()
+        if effective_adapter == "lagrange":
             if Quote:
                 components.insert(0, Reply(id=str(event.message_id)))
             for index, item in enumerate(components):
                 if isinstance(item, Music):
-                    item.id=str(item.id)
+                    item.id = str(item.id)
                 elif isinstance(item, At):
-                    item.qq=str(item.qq)
+                    item.qq = str(item.qq)
                 elif isinstance(item, Poke):
-                    item.type=str(item.type)
-                    item.id=str(item.id)
-                elif isinstance(item,File):
-                    item.file=item.file.replace("file://","")
-                elif isinstance(item,Reply):
-                    item.id=str(item.id)
-                elif isinstance(item,Node):
-                    item.user_id=str(self.id)
-                    item.nickname=str(self.config.common_config.basic_config["bot"]) #yaml
+                    item.type = str(item.type)
+                    item.id = str(item.id)
+                elif isinstance(item, File):
+                    item.file = item.file.replace("file://", "")
+                elif isinstance(item, Reply):
+                    item.id = str(item.id)
+                elif isinstance(item, Node):
+                    item.user_id = str(self.id)
+                    item.nickname = bot_nickname
                 components[index] = item
             return await super().send(event, components)
         else:
             return await super().send(event, components, Quote)
 
-    async def delay_recall(self,msg, interval=20):
+    async def delay_recall(self, msg, interval=20):
         """
         延迟撤回消息的非阻塞封装函数，撤回机器人自身消息可以先msg = await bot.send(event, 'xxx')然后调用await delay_recall(bot, msg, 20)这样来不阻塞的撤回，默认20秒后撤回
 

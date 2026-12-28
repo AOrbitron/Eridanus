@@ -98,9 +98,21 @@ class AuditSystem:
                     messages=[{"role": "user", "content": prompt}],
                     system_prompt="你是一个严格的内容安全防御矩阵，只负责客观审查。",
                     model=self.model,
+                    usage_scene="audit",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
                 )
             else:
-                summary = await simplified_chat(self.base_url,[{"role": "user", "content": prompt}],model=self.model,api_key=self.api_key,system_prompt="你是一个严格的内容安全防御矩阵，只负责客观审查。")
+                summary = await simplified_chat(
+                    self.base_url,
+                    [{"role": "user", "content": prompt}],
+                    model=self.model,
+                    api_key=self.api_key,
+                    system_prompt="你是一个严格的内容安全防御矩阵，只负责客观审查。",
+                    usage_scene="audit",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
+                )
             logger.info(f"[MaiReply Audit] 审查结果: {summary}")
             if not summary:
                 return

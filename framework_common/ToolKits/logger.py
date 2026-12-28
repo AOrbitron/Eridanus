@@ -83,8 +83,10 @@ def createLogger(blocked_loggers=None):
     logger.setLevel(logging.INFO)  # 设置为INFO级别，禁用DEBUG
     logger.propagate = False  # 防止重复日志
 
-    # 清除已有的handlers，避免重复添加
+    # 清除已有的内置 handlers，避免重复添加（保留 WebUI 实时日志等外部监听）
     for handler in logger.handlers[:]:
+        if getattr(handler, "_preserve_on_reinit", False):
+            continue
         logger.removeHandler(handler)
 
     # 自定义过滤器，用于屏蔽指定的日志类别
@@ -249,20 +251,17 @@ class LoggerWrapper:
 
 def get_logger(name=None, blocked_loggers=None) -> LoggerWrapper:
     """
-    获取logger实例，支持自定义显示名称
-
-    Args:
-        name: 自定义的显示名称，如果为None则使用默认的"Eridanus"
-        blocked_loggers: 要屏蔽的日志类别列表
-
-    Returns:
-        LoggerWrapper: 包装后的logger实例
+    统一委托给 developTools.utils.logger.get_logger，避免二次初始化时清空主 logger 的 handlers。
     """
-    global _logger
-    with _lock:  # 使用锁确保线程安全
-        if _logger is None:
-            createLogger(blocked_loggers)
-    return LoggerWrapper(_logger, name)
+    try:
+        from developTools.utils.logger import get_logger as _main_get_logger
+        return _main_get_logger(name=name, blocked_loggers=blocked_loggers)
+    except Exception:
+        global _logger
+        with _lock:  # 使用锁确保线程安全
+            if _logger is None:
+                createLogger(blocked_loggers)
+        return LoggerWrapper(_logger, name)
 
 
 # 添加一个用于测试的辅助函数

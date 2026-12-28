@@ -20,6 +20,7 @@ from developTools.message.message_components import At, Text
 from run.core_reply.service.message_identity import render_message_text, sender_display_name
 from run.core_reply.service.reply_processor import strip_thinking
 from developTools.utils.logger import get_logger
+from framework_common.database_util.token_usage import extract_api_usage, resolve_and_record_usage
 
 logger = get_logger(__name__)
 
@@ -475,6 +476,8 @@ class TriggerChecker:
             # 2. 发起请求（兼容 Stream 防超时 与 Non-Stream）
             # =========================================================
             result_text = ""
+            trig_reasoning = ""
+            trig_api_usage = None
             if self.use_stream:
                 async with self.http_client.stream("POST", f"{self.base_url}/chat/completions", json=payload, headers=headers, timeout=1000) as resp:
                     resp.raise_for_status()
@@ -485,15 +488,40 @@ class TriggerChecker:
                         if data_str == "[DONE]": break
                         try:
                             data = json.loads(data_str)
-                            delta = data["choices"][0].get("delta", {})
+                            cu = extract_api_usage(data)
+                            if cu is not None:
+                                trig_api_usage = cu
+                            choices = data.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta", {})
                             if "content" in delta and delta["content"]:
                                 result_text += delta["content"]
+                            rc = delta.get("reasoning_content") or delta.get("reasoning")
+                            if rc and isinstance(rc, str):
+                                trig_reasoning += rc
                         except Exception:
                             pass
             else:
                 resp = await self.http_client.post(f"{self.base_url}/chat/completions", json=payload, headers=headers)
                 resp.raise_for_status()
-                result_text = resp.json()["choices"][0]["message"]["content"]
+                resp_json = resp.json()
+                trig_api_usage = extract_api_usage(resp_json)
+                msg_obj = resp_json["choices"][0]["message"]
+                result_text = msg_obj.get("content") or ""
+                trig_reasoning = str(msg_obj.get("reasoning_content") or msg_obj.get("reasoning") or "")
+
+            resolve_and_record_usage(
+                api_usage=trig_api_usage,
+                messages=payload["messages"],
+                output_text=result_text,
+                reasoning_text=trig_reasoning,
+                module="trigger",
+                provider="openai",
+                model=str(self.model or ""),
+                user_id=latest_item.get("user_id") if isinstance(latest_item, dict) else None,
+                group_id=group_id,
+            )
 
             result_text = strip_thinking(result_text)
             logger.info(f"[Trigger LLM Window] 窗口({total}条) 判断结果: {result_text.strip()}")

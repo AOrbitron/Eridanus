@@ -9,6 +9,7 @@ import os
 import json
 import logging
 import threading
+import time
 from typing import Dict, Any, Optional, List
 
 
@@ -30,7 +31,11 @@ except ImportError:
     _has_yaml_manager = False
     YAMLManager = None
 
-logger = logging.getLogger("Wardrobe")
+try:
+    from framework_common.utils.system_logger import get_logger as _get_sys_logger
+    logger = _get_sys_logger("Wardrobe")
+except Exception:
+    logger = logging.getLogger("Wardrobe")
 
 YAML_CONFIG_PATH = os.path.join("run", "wardrobe", "config.yaml")
 OUTFITS_KEY = "outfits_v7"  # Stable configuration key; adding presets does not change it.
@@ -77,6 +82,8 @@ class WardrobeManager:
         self._commented_map = None
         self._yaml_manager = None
         self._registered_reload_cb = False
+        self._last_reload_ts = 0.0
+        self._last_self_save_ts = 0.0
         if _has_ruamel:
             self._yaml_rt = YAML()
             self._yaml_rt.preserve_quotes = True
@@ -93,11 +100,19 @@ class WardrobeManager:
             if ym and not self._registered_reload_cb:
                 def on_yaml_reload(plugin_name: Optional[str]):
                     if plugin_name == "wardrobe":
+                        now = time.time()
+                        # 跳过自身保存回环或 1.5 秒内的重复触发，避免刷屏
+                        if now - self._last_self_save_ts < 1.5 or now - self._last_reload_ts < 1.5:
+                            return
+                        self._last_reload_ts = now
                         logger.info("[Wardrobe] 检测到 wardrobe/config.yaml 被外部修改，正在同步热重载...")
                         self.load_config()
                         from run.wardrobe import refresh_function_declarations
                         refresh_function_declarations("wardrobe")
-                ym.register_reload_callback(on_yaml_reload)
+                try:
+                    ym.register_reload_callback(on_yaml_reload, key="wardrobe_manager")
+                except TypeError:
+                    ym.register_reload_callback(on_yaml_reload)
                 self._registered_reload_cb = True
                 self._yaml_manager = ym
         except Exception as e:
@@ -193,6 +208,7 @@ class WardrobeManager:
 
     def _save_to_disk(self) -> None:
         """将配置持久化至磁盘，优先通过统一 YAMLManager 保存，保留全部注释与排版"""
+        self._last_self_save_ts = time.time()
         self._sync_to_commented_map()
 
         # 1. 若当前受 YAMLManager 管理，优先使用 YAMLManager.save_yaml

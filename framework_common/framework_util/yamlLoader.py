@@ -93,6 +93,8 @@ class YAMLManager:
         self.file_paths = {}
         self.path_to_key = {}  # 文件路径到配置键的映射
         self._reload_callbacks: List[Callable[[str], None]] = []  # 文件重载回调列表
+        self._reload_callback_keys: dict = {}  # key -> callback 去重映射
+        self._internal_save_ts: dict = {}  # 内部 save_yaml 写盘防回环时间戳
 
         # 设置监控目录
         self.run_dir = os.path.join(os.getcwd(), plugins_dir or "run")
@@ -109,12 +111,23 @@ class YAMLManager:
 
         YAMLManager._instance = self
 
-    def register_reload_callback(self, callback: Callable[[str], None]):
+    def register_reload_callback(self, callback: Callable[[str], None], key: str = None):
         """
-        注册一个在 YAML 文件重载完成后触发的回调。
+        注册一个在 YAML 文件重载完成后触发的回调（支持按 key 或函数对象去重，防止重载后重复触发刷屏）。
         callback 接收一个参数：plugin_name (str)，根目录文件为 None。
         """
-        self._reload_callbacks.append(callback)
+        if key:
+            old_cb = self._reload_callback_keys.get(key)
+            if old_cb is not None:
+                try:
+                    self._reload_callbacks.remove(old_cb)
+                except ValueError:
+                    pass
+            self._reload_callback_keys[key] = callback
+            self._reload_callbacks.append(callback)
+            return
+        if callback not in self._reload_callbacks:
+            self._reload_callbacks.append(callback)
 
     def _load_all_files(self):
         """加载所有YAML文件"""
@@ -220,6 +233,11 @@ class YAMLManager:
         if file_path not in self.path_to_key:
             return
 
+        # 跳过由自身 save_yaml 刚刚触发的 watchdog 回环事件，防止无意义刷屏重载
+        last_self_ts = getattr(self, "_internal_save_ts", {}).get(os.path.abspath(file_path), 0.0)
+        if time.time() - last_self_ts < 1.0:
+            return
+
         plugin_name, config_name = self.path_to_key[file_path]
 
         try:
@@ -290,6 +308,7 @@ class YAMLManager:
             file_path = self.file_paths[plugin_name][config_name]
             data = self.data[plugin_name][config_name]
 
+        self._internal_save_ts[os.path.abspath(file_path)] = time.time()
         with open(file_path, 'w', encoding='utf-8') as file:
             self.yaml.dump(data, file)
 
@@ -308,7 +327,7 @@ class YAMLManager:
     def __setattr__(self, name: str, value: Any):
         """允许通过属性修改 YAML 数据"""
         if name in ["yaml", "data", "file_paths", "path_to_key", "run_dir", "event_handler", "observer", "_instance",
-                    "_lock", "_reload_callbacks"]:
+                    "_lock", "_reload_callbacks", "_reload_callback_keys", "_internal_save_ts"]:
             super().__setattr__(name, value)
         elif hasattr(self, 'data') and name in self.data and not isinstance(self.data[name], dict):
             self.data[name] = value

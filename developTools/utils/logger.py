@@ -84,8 +84,10 @@ def createLogger(blocked_loggers=None):
     logger.setLevel(logging.INFO)  # 设置为INFO级别，禁用DEBUG
     logger.propagate = False  # 防止重复日志
 
-    # 清除已有的handlers，避免重复添加
+    # 清除已有的内置 handlers，避免重复添加（保留 WebUI 实时日志等标记了 _preserve_on_reinit 的外部监听）
     for handler in logger.handlers[:]:
+        if getattr(handler, "_preserve_on_reinit", False):
+            continue
         logger.removeHandler(handler)
 
     # 自定义过滤器，用于屏蔽指定的日志类别
