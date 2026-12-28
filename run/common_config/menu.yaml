@@ -27,7 +27,7 @@ help_menu: # 修改本文件或使用 WebUI 菜单编辑器保存后，发送 /r
         类型: 文字
         是否跳转至下一页: true
         内容文本:
-          - "[title]CLI 终端[/title]\n  /codex {需求}      [des]调用 Codex CLI 多轮图文编程[/des]\n  /claude {需求}     [des]调用 Claude CLI 执行任务[/des]\n  /codex new         [des]重置会话上下文（同 reset）[/des]\n  /codex stop        [des]强行中止当前后台任务[/des]\n  /codex status      [des]查看运行状态（/codex help 看帮助）[/des]\n  [des]支持函数调用与引用图片，超长输出自动合并转发[/des]"
+          - "[title]CLI 终端[/title]\n  /codex {需求}       [des]调用 Codex（运行中再发自动中途纠偏）[/des]\n  /claude {需求}      [des]调用 Claude Code（结构化流 + 断线保护）[/des]\n  /codex chat / exit  [des]开启/退出连续对话模式（引用消息也可续聊）[/des]\n  /codex mode {档位}  [des]切换权限：auto / ask(双向审批) / readonly[/des]\n  /codex cd {目录}    [des]切换项目工作目录（支持 sessions / diff / stop）[/des]\n  [des]与 WebUI「CLI 工作台」共享会话、实时 Diff 及远程审批[/des]"
       序号6:
         类型: 文字
         内容文本:

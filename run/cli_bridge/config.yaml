@@ -1,19 +1,39 @@
-﻿# CLI Bridge 配置文件
+﻿# CLI Bridge v2 配置文件（Codex app-server JSON-RPC / Claude stream-json 双协议交互引擎）
 enable: true
 
 # 最低使用权限等级（默认 10 级）
 permission_level: 10
 
-# 进程最大执行超时时间（秒，默认 900 秒即 15 分钟）
+# 默认权限档位：full-auto（全自动执行）| ask（危险命令/文件修改/追问双向审批）| readonly（只读分析）
+default_mode: "full-auto"
+
+# 默认工作目录（留空表示 Eridanus 项目根目录）
+default_cwd: ""
+
+# 进程单轮最大执行超时时间（秒，默认 900 秒即 15 分钟）
 timeout: 900
 
-# 任务运行中向用户汇报执行进度的间隔时间（秒，默认 180 秒即 3 分钟；设为 0 则关闭定期汇报）
-report_interval: 180
+# 双向交互审批/追问等待超时时间（秒，默认 300 秒）
+interaction_timeout: 300
 
-# 是否在展示原始结果后，由 MaiReply 角色进行拟人化总结转述
+# 任务运行中向 QQ 汇报结构化执行进度的间隔时间（秒，默认 90 秒；设为 0 则关闭定期汇报）
+report_interval: 90
+
+# 自然语言 Function Calling 调用 run_cli_tool 时的前台等待时长（秒）
+# 默认 0（立即后台异步执行，零阻塞主回复模型和正常聊天，原始输出不进主模型上下文）；
+# 若希望极短任务同步返回，可改为如 10~20
+fc_inline_wait_seconds: 0
+
+# 任务完成后是否向 QQ 发送原始结构化结果卡片（支持引用续聊；设为 false 时仅发送转述汇报）
+send_raw_result: true
+
+# Claude 上游接口连续 5xx 重试熔断次数（避免无限静默重试假死）
+claude_max_api_retries: 6
+
+# 是否在任务完成后：先由廉价 trigger_llm 压缩总结，再交由主回复模型以人设口吻转述并将精简汇报写入聊天上下文
 enable_summary: true
 
-# 单次返回给消息端或大模型工具的最大输出字符长度（超出则截断）
+# 单次返回给 QQ 端或大模型工具的最大输出字符长度（超出则截断）
 max_output_length: 6000
 
 # 是否优先使用合并转发节点（Node）发送长内容（失败时自动降级为普通分段消息）
@@ -22,7 +42,7 @@ forward_nodes: true
 # 当会话 Resume 恢复失败（如会话在外部已过期或被删）时，是否自动开启全新会话重试
 auto_fallback_on_resume_error: true
 
-# 底层 CLI 工具命令映射配置
+# 底层可执行命令名（兼容自定义路径）
 commands:
-  codex: "codex exec --dangerously-bypass-approvals-and-sandbox"
-  claude: "claude -p --dangerously-skip-permissions"
+  codex: "codex"
+  claude: "claude"

@@ -1,356 +1,478 @@
 ﻿# -*- coding: utf-8 -*-
+"""
+CLI Bridge v2 执行辅助、图片解析、结果格式化、无历史污染拟人转述及旧接口兼容层。
+"""
+
+from __future__ import annotations
+
 import asyncio
-import collections
 import os
 import re
-import shlex
-import shutil
-import subprocess
-import tempfile
-import threading
-import time
-from typing import Optional, Tuple, Dict, Any, List
+from typing import Any, Dict, List, Optional
 
-from framework_common.utils.utils import get_img, download_img, get_local_file_path, is_local_file_path
-from .session_manager import get_session_id, save_session, clear_session
+from framework_common.utils.system_logger import get_logger
+from framework_common.utils.utils import (
+    download_img,
+    get_img,
+    get_local_file_path,
+    is_local_file_path,
+)
 
-# ANSI 转义序列正则，用于剥离终端彩色字符
-ANSI_REGEX = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+from .models import PendingInteraction, TurnResult, find_executable
+from .runtime import get_cli_runtime, make_channel_key
 
-# 正在运行的任务映射：key -> dict(process, provider, start_time, recent_lines, last_activity_time, etc.)
+logger = get_logger("cli_bridge.executor")
+
+# 兼容旧版引用的只读代理字典（外部若仅读取不报错）
 RUNNING_TASKS: Dict[str, Dict[str, Any]] = {}
+
+ANSI_REGEX = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
 
 def strip_ansi(text: str) -> str:
-    """去除终端 ANSI 颜色与控制序列"""
     if not text:
         return ""
-    return ANSI_REGEX.sub('', text)
+    return ANSI_REGEX.sub("", text)
 
 
-def is_noise_line(line: str) -> bool:
-    """过滤终端输出中的无用噪声行与配置打印"""
-    s = line.strip()
-    if not s:
-        return True
-    lower = s.lower()
-    if lower.startswith("reading additional input from stdin"):
-        return True
-    if lower.startswith("openai codex v"):
-        return True
-    if lower.startswith("tokens used") or lower.isdigit():
-        return True
-    if lower.startswith("sandbox:") or lower.startswith("reasoning effort:") or lower.startswith("reasoning summaries:"):
-        return True
-    if lower.startswith("workdir:") or lower.startswith("provider:") or lower.startswith("approval:"):
-        return True
-    if lower.startswith("session id:"):
-        return True
-    if lower in ("--------", "========", "--------------------------------"):
-        return True
-    if lower.startswith("warning: codex is ignoring"):
-        return True
-    if "is ignored." in lower and "config.toml" in lower:
-        return True
-    return False
+def extract_message_id(send_resp: Any) -> Optional[str]:
+    """从 bot.send 返回值中提取消息 ID（兼容 OneBot v11 dict / Milky / 对象形态）。"""
+    if not send_resp:
+        return None
+    if isinstance(send_resp, dict):
+        data = send_resp.get("data")
+        if isinstance(data, dict):
+            mid = data.get("message_id") or data.get("message_seq") or data.get("id")
+            if mid is not None:
+                return str(mid)
+        mid = send_resp.get("message_id") or send_resp.get("message_seq") or send_resp.get("id")
+        if mid is not None:
+            return str(mid)
+    else:
+        for attr in ("message_id", "message_seq", "id"):
+            val = getattr(send_resp, attr, None)
+            if val is not None:
+                return str(val)
+    return None
 
 
-def decode_bytes(b: bytes) -> str:
-    """解码字节数据，优先 utf-8，其次系统编码"""
-    if not b:
-        return ""
-    try:
-        return b.decode("utf-8")
-    except UnicodeDecodeError:
-        return b.decode("mbcs" if os.name == "nt" else "gbk", errors="replace")
+async def resolve_images(bot, event, raw_image: Optional[str] = None) -> List[str]:
+    """解析并下载消息附带或引用消息中的本地图片列表，返回绝对路径列表。"""
+    candidates: List[str] = []
+    if raw_image and str(raw_image).strip():
+        candidates.append(str(raw_image).strip())
+
+    # 从消息链中提取全部直接附带图片
+    chain = getattr(event, "message_chain", None) if event is not None else None
+    if chain:
+        for seg in chain:
+            cname = type(seg).__name__
+            if cname in ("Image", "Mface"):
+                u = getattr(seg, "url", None) or getattr(seg, "file", None)
+                if u and str(u).strip() and str(u).strip() not in candidates:
+                    candidates.append(str(u).strip())
+            elif isinstance(seg, dict) and seg.get("type") in ("image", "mface"):
+                data = seg.get("data") or {}
+                u = data.get("url") or data.get("file")
+                if u and str(u).strip() and str(u).strip() not in candidates:
+                    candidates.append(str(u).strip())
+
+    # 若仍未找到，调用 get_img(event, bot) 兜底（含引用消息里的图片）
+    if not candidates and event and bot:
+        try:
+            found = await get_img(event, bot)
+            if found and isinstance(found, str) and found.strip():
+                candidates.append(found.strip())
+        except Exception as exc:
+            logger.debug(f"CLI bridge: get_img 获取图片失败: {exc}")
+
+    resolved: List[str] = []
+    for target in candidates[:4]:
+        try:
+            if is_local_file_path(target):
+                norm = get_local_file_path(target)
+                if os.path.isfile(norm):
+                    abs_p = os.path.abspath(norm)
+                    if abs_p not in resolved:
+                        resolved.append(abs_p)
+                    continue
+        except Exception:
+            pass
+        try:
+            saved = await download_img(target)
+            if saved and os.path.isfile(saved):
+                abs_p = os.path.abspath(saved)
+                if abs_p not in resolved:
+                    resolved.append(abs_p)
+        except Exception as exc:
+            logger.warning(f"CLI bridge: 下载图片失败 ({target}): {exc}")
+
+    return resolved
 
 
 async def resolve_image(bot, event, raw_image: Optional[str] = None) -> Optional[str]:
-    """
-    解析并下载/转换图片为本地绝对路径。
-    优先检查显式传入的 raw_image（如函数调用传入的图片路径/URL），
-    若无显式图片则通过 get_img(event, bot) 从当前消息或引用消息中提取。
-    """
-    target = (raw_image or "").strip()
-    if not target and event and bot:
-        try:
-            found = await get_img(event, bot)
-            if found and isinstance(found, str):
-                target = found.strip()
-        except Exception as e:
-            if getattr(bot, "logger", None):
-                bot.logger.warning(f"CLI bridge: get_img 获取图片失败: {e}")
-
-    if not target:
-        return None
-
-    # 如果已经是本地文件
-    try:
-        if is_local_file_path(target):
-            norm_path = get_local_file_path(target)
-            if os.path.isfile(norm_path):
-                return os.path.abspath(norm_path)
-    except Exception:
-        pass
-
-    # 尝试下载图片（支持 http/https/base64 等）
-    try:
-        saved_path = await download_img(target)
-        if saved_path and os.path.isfile(saved_path):
-            return os.path.abspath(saved_path)
-    except Exception as e:
-        if hasattr(bot, "logger"):
-            bot.logger.warning(f"CLI bridge: 下载/保存图片失败 ({target}): {e}")
-
-    return None
+    imgs = await resolve_images(bot, event, raw_image=raw_image)
+    return imgs[0] if imgs else None
 
 
-def extract_session_id(text: str) -> Optional[str]:
-    """从文本中提取 Codex / Claude 的 session id (UUID)"""
-    if not text:
-        return None
-    # 优先匹配明确标注的 session id
-    explicit_match = re.search(r'session\s*id[:\s]+([0-9a-fA-F-]{32,36})', text, re.IGNORECASE)
-    if explicit_match:
-        return explicit_match.group(1).strip()
-    # 通用 UUID 匹配
-    uuid_match = re.findall(r'\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b', text)
-    if uuid_match:
-        return uuid_match[-1]
-    return None
+def format_interaction_card(inter: PendingInteraction) -> str:
+    """将待确认审批或 Agent 追问格式化为清晰直观的 QQ 交互卡片。"""
+    p_name = inter.provider.capitalize()
+    if inter.kind == "user_input":
+        lines = [
+            f"💬【{p_name} 需要你的确认与输入】",
+            inter.summary,
+            "",
+            "👉 请直接回复选项编号（如 `1`）或输入你的具体回答，我会自动转交给正在等待中的 Agent。",
+            f"（也可发送 `/{inter.provider} stop` 中止当前任务，或在 WebUI「CLI 工作台」中操作）",
+        ]
+        return "\n".join(lines)
 
-
-def clean_cli_output(text: str, max_length: int = 6000) -> str:
-    """清理 CLI 终端输出中的无用日志与冗余头部"""
-    text = strip_ansi(text).strip()
-    if not text:
-        return ""
-
-    lines = [line.rstrip() for line in text.splitlines()]
-    cleaned_lines = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            if cleaned_lines and cleaned_lines[-1] != "":
-                cleaned_lines.append("")
-            continue
-        if is_noise_line(stripped):
-            continue
-        cleaned_lines.append(line)
-
-    result = "\n".join(cleaned_lines).strip()
-    if len(result) > max_length:
-        result = result[:max_length] + f"\n\n... [输出较长，已截断前 {max_length} 字符]"
-    return result
-
-
-def is_session_expired_error(output: str) -> bool:
-    """判断是否为会话失效/不存在的错误"""
-    lower = output.lower()
-    keywords = [
-        "session not found",
-        "invalid session",
-        "could not find session",
-        "cannot find session",
-        "no session found",
-        "unknown session",
-        "session expired",
-        "no rollout found",
-        "thread/resume failed",
-        "no conversation found",
-        "does not match any session"
+    lines = [
+        f"🛡️【{p_name} 请求执行审批】",
+        f"• 类型：{inter.title}",
+        inter.summary,
+        "",
+        "👉 请直接回复：",
+        "  • `y` / `同意` ：允许本次执行",
+        "  • `always` / `总是` ：本会话后续同类操作自动允许",
+        "  • `n` / `拒绝` ：拒绝该操作（Agent 继续尝试其他方案）",
+        "  • `cancel` / `中止` ：拒绝并中止本轮任务",
     ]
-    return any(k in lower for k in keywords)
+    return "\n".join(lines)
 
 
-def find_executable(cmd_name: str) -> Optional[str]:
-    """在系统 PATH 中定位可执行文件，支持 Windows 下优先查找 .cmd / .exe"""
-    which_res = shutil.which(cmd_name)
-    if which_res:
-        return which_res
-    if os.name == "nt":
-        for ext in [".cmd", ".CMD", ".exe", ".EXE", ".bat", ".BAT"]:
-            candidate = shutil.which(cmd_name + ext)
-            if candidate:
-                return candidate
-    return None
-
-
-def terminate_running_task(session_key: str) -> bool:
-    """终止指定 key 正在运行的底层 CLI 进程及其所有子进程"""
-    task = RUNNING_TASKS.get(session_key)
-    if not task:
-        return False
-    proc = task.get("process")
-    task["terminated_by_user"] = True
-    if not proc or proc.poll() is not None:
-        RUNNING_TASKS.pop(session_key, None)
-        return False
-
-    try:
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False
-            )
+def format_turn_result(res: TurnResult, max_length: int = 6000) -> str:
+    """格式化一轮 CLI 执行结果，严格执行长度截断，并附带结构化执行元数据。"""
+    body = strip_ansi(res.final_text or "").strip()
+    if not body:
+        if res.status == "timeout":
+            body = f"⚠️【{res.provider.capitalize()} CLI 执行超时】\n{res.error}"
+        elif res.status == "interrupted":
+            body = f"⏹️【{res.provider.capitalize()} 任务已中断】\n{res.error or '已保留当前会话上下文，可继续追问或重试。'}"
+        elif not res.ok:
+            body = f"❌【{res.provider.capitalize()} 执行失败】\n{res.error or '未返回有效输出。'}"
         else:
-            proc.kill()
+            body = "CLI 执行完成，但未产生文本输出。"
+    elif not res.ok and res.error and res.error not in body:
+        body = f"{body}\n\n[状态: {res.status}] {res.error}"
+
+    # 元数据摘要脚标
+    meta_parts: List[str] = []
+    if res.duration_sec > 0:
+        if res.duration_sec >= 60:
+            m, s = divmod(int(res.duration_sec), 60)
+            meta_parts.append(f"耗时 {m}m{s}s")
+        else:
+            meta_parts.append(f"耗时 {res.duration_sec:.1f}s")
+    if res.commands_run:
+        meta_parts.append(f"命令 {len(res.commands_run)} 次")
+    if res.files_changed:
+        meta_parts.append(f"改动 {len(res.files_changed)} 个文件")
+    total_tok = (res.input_tokens or 0) + (res.output_tokens or 0)
+    if total_tok > 0:
+        tok_str = f"Token {total_tok:,}"
+        if res.cost_usd > 0:
+            tok_str += f" (${res.cost_usd:.4f})"
+        meta_parts.append(tok_str)
+    meta_parts.append(f"会话 {res.session_id[-6:]}")
+
+    footer = f"\n\n─── {' · '.join(meta_parts)} ───\n💡 直接引用本条消息即可续聊"
+
+    budget = max(400, int(max_length or 6000) - len(footer))
+    if len(body) > budget:
+        body = body[:budget].rstrip() + f"\n\n... [输出较长，已截断前 {budget} 字符，完整记录可在 WebUI「CLI 工作台」查看]"
+
+    return body + footer
+
+
+def _load_persona_system_prompt(config: Any) -> str:
+    """读取当前启用的人设提示词（兼容 txt 与 PNG 角色卡）。"""
+    try:
+        core_cfg = config.core_reply.config
+        p_cfg = core_cfg.get("persona") or {}
+        prompt = str(p_cfg.get("system_prompt") or "").strip()
+        if prompt:
+            return prompt[:3000]
+        chara_file = str(p_cfg.get("chara_file") or "").strip()
+        if chara_file:
+            chara_path = os.path.join("data", "system", "chara", chara_file)
+            if os.path.isfile(chara_path):
+                if chara_file.lower().endswith(".png"):
+                    try:
+                        from run.core_reply.service.prompt_builder import extract_chara_from_png
+                        extracted = extract_chara_from_png(chara_path)
+                        if extracted:
+                            return str(extracted).strip()[:3000]
+                    except Exception:
+                        pass
+                else:
+                    with open(chara_path, "r", encoding="utf-8", errors="ignore") as f:
+                        return f.read().strip()[:3000]
     except Exception:
         pass
-    finally:
-        RUNNING_TASKS.pop(session_key, None)
-    return True
+    return ""
 
 
-def is_task_running(session_key: str) -> bool:
-    """检查指定 key 是否有任务在运行"""
-    task = RUNNING_TASKS.get(session_key)
-    if not task:
-        return False
-    proc = task.get("process")
-    if proc and proc.poll() is None:
-        return True
-    RUNNING_TASKS.pop(session_key, None)
-    return False
+def _fallback_distill_brief(provider: str, user_prompt: str, res: TurnResult) -> str:
+    """无 LLM 或调用异常时的本地确定性压缩摘要兜底。"""
+    status_cn = {
+        "completed": "已完成",
+        "interrupted": "已中止",
+        "timeout": "执行超时",
+        "failed": "执行失败",
+    }.get(res.status, res.status)
+    parts = [f"{provider.capitalize()} 任务{status_cn}"]
+    if res.duration_sec > 0:
+        parts.append(f"耗时 {res.duration_sec:.1f}s")
+    if res.files_changed:
+        names = list(dict.fromkeys(os.path.basename(str(f.get("path", ""))) for f in res.files_changed if f.get("path")))
+        if names:
+            parts.append(f"改动文件：{', '.join(names[:5])}")
+    if res.commands_run:
+        parts.append(f"执行命令 {len(res.commands_run)} 次")
+    body = strip_ansi(res.final_text or res.error or "").strip()
+    snippet = re.sub(r"\s+", " ", body)[:160]
+    if snippet:
+        parts.append(f"结论：{snippet}")
+    return "；".join(parts)
 
 
-def _run_process_with_streaming(
-    cmd_args: List[str],
-    timeout: float,
-    session_key: str,
-    provider: str
-) -> Tuple[int, bytes, bytes]:
+async def distill_cli_result_with_trigger_llm(
+    config: Any,
+    provider: str,
+    user_prompt: str,
+    res: TurnResult,
+    user_id: Any = None,
+    group_id: Any = None,
+) -> str:
     """
-    在后台线程中启动子进程，并通过管道流式捕获 stdout / stderr，实时更新执行进展。
+    阶段 1：使用低成本 trigger_llm 将原始 CLI 执行结果（日志/命令/文件改动/正文）压缩为 80~200 字精简客观汇报。
+    原始终端输出绝不直接送入昂贵的主回复模型。
     """
-    proc = subprocess.Popen(
-        cmd_args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        cwd=os.getcwd()
+    raw_body = strip_ansi(res.final_text or "").strip()
+    raw_err = strip_ansi(res.error or "").strip()
+    if not raw_body and not raw_err:
+        return _fallback_distill_brief(provider, user_prompt, res)
+
+    files_desc = ", ".join(
+        list(dict.fromkeys(os.path.basename(str(f.get("path", ""))) for f in (res.files_changed or []) if f.get("path")))[:8]
+    ) or "无"
+    cmds_desc = "; ".join(
+        f"{str(c.get('command', ''))[:60]} (exit={c.get('exit_code')})"
+        for c in (res.commands_run or [])[:6]
+    ) or "无"
+
+    distill_input = (
+        f"【智能体】{provider.capitalize()} CLI\n"
+        f"【用户原需求】{(user_prompt or '')[:300]}\n"
+        f"【状态】{res.status}（耗时 {res.duration_sec:.1f}s）\n"
+        f"【改动文件】{files_desc}\n"
+        f"【执行命令】{cmds_desc}\n"
+        f"【错误信息】{raw_err[:500] if raw_err else '无'}\n"
+        f"【原始输出节选】\n{raw_body[:3500]}"
+    )
+    sys_prompt = (
+        "你是后台代码智能体的结果压缩汇报员。请将下方 CLI 执行结果提炼成 80~200 字以内的客观中文汇报摘要：\n"
+        "1. 说明任务是否成功、是否超时/报错；\n"
+        "2. 概括核心结论、修复/完成了什么、改了哪些关键文件；\n"
+        "3. 禁止照搬长代码块、禁止输出终端日志噪音、禁止扮演角色口吻。"
     )
 
-    stdout_chunks: List[bytes] = []
-    stderr_chunks: List[bytes] = []
-    recent_lines = collections.deque(maxlen=30)
-    task_info: Dict[str, Any] = {
-        "process": proc,
-        "provider": provider,
-        "start_time": time.time(),
-        "last_activity_time": time.time(),
-        "recent_lines": recent_lines,
-        "terminated_by_user": False,
-    }
-    if session_key:
-        RUNNING_TASKS[session_key] = task_info
-
-    def stream_reader(pipe, chunks_list, is_stderr):
-        try:
-            for raw_line in iter(pipe.readline, b""):
-                chunks_list.append(raw_line)
-                decoded = decode_bytes(raw_line).strip()
-                if decoded:
-                    clean = strip_ansi(decoded).strip()
-                    if clean and not is_noise_line(clean):
-                        recent_lines.append(clean)
-                        task_info["last_activity_time"] = time.time()
-        except Exception:
-            pass
-        finally:
-            try:
-                pipe.close()
-            except Exception:
-                pass
-
-    t_stdout = threading.Thread(target=stream_reader, args=(proc.stdout, stdout_chunks, False), daemon=True)
-    t_stderr = threading.Thread(target=stream_reader, args=(proc.stderr, stderr_chunks, True), daemon=True)
-    t_stdout.start()
-    t_stderr.start()
-
     try:
-        proc.wait(timeout=timeout)
-        t_stdout.join(timeout=3)
-        t_stderr.join(timeout=3)
-        return proc.returncode, b"".join(stdout_chunks), b"".join(stderr_chunks)
-    except subprocess.TimeoutExpired:
-        # 超时中止子进程树
+        core_cfg = config.core_reply.config
+        trig_cfg = core_cfg.get("trigger_llm") or {}
+        oa_cfg = (core_cfg.get("llm") or {}).get("openai") or {}
+
+        trig_model = str(trig_cfg.get("model") or "").strip()
+        trig_base = str(trig_cfg.get("base_url") or "").strip() or str(oa_cfg.get("base_url") or "").strip()
+        trig_key = str(trig_cfg.get("api_key") or "").strip()
+        if not trig_key:
+            oa_keys = oa_cfg.get("api_keys") or []
+            if isinstance(oa_keys, str):
+                trig_key = oa_keys.strip()
+            elif isinstance(oa_keys, list) and oa_keys:
+                trig_key = str(oa_keys[0] or "").strip()
+
+        if trig_model and trig_base and trig_key:
+            from run.core_reply.service.simple_chat import simplified_chat
+            summary = await asyncio.wait_for(
+                simplified_chat(
+                    base_url=trig_base,
+                    prompt=distill_input,
+                    model=trig_model,
+                    api_key=trig_key,
+                    system_prompt=sys_prompt,
+                    usage_scene="cli_distill",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
+                ),
+                timeout=25.0,
+            )
+            cleaned = (summary or "").strip()
+            if cleaned:
+                return cleaned[:400]
+
+        # 若 trigger_llm 未单独配置模型，平滑回退主 LLMClient 做无工具压缩
+        from run.core_reply.service.llm_client import LLMClient
+        llm = LLMClient(config, default_scene="cli_distill")
         try:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False
-                )
-            else:
-                proc.kill()
-        except Exception:
-            pass
-        t_stdout.join(timeout=2)
-        t_stderr.join(timeout=2)
-        raise
-    finally:
-        if session_key:
-            RUNNING_TASKS.pop(session_key, None)
+            summary = await asyncio.wait_for(
+                llm.chat(
+                    messages=[{"role": "user", "content": distill_input}],
+                    system_prompt=sys_prompt,
+                    tools=None,
+                    retries=1,
+                    usage_scene="cli_distill",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
+                ),
+                timeout=25.0,
+            )
+            cleaned = (summary or "").strip()
+            if cleaned:
+                return cleaned[:400]
+        finally:
+            await llm.aclose()
+    except Exception as exc:
+        logger.debug(f"CLI bridge: trigger_llm 摘要压缩降级: {exc}")
+
+    return _fallback_distill_brief(provider, user_prompt, res)
 
 
-async def _progress_reporter(
-    bot,
-    event,
+async def relay_cli_brief_via_main_model(
+    config: Any,
     provider: str,
-    session_key: str,
-    interval: float,
-    start_time: float
+    distilled_brief: str,
+    user_id: Any = None,
+    group_id: Any = None,
+) -> Optional[str]:
+    """
+    阶段 2：将 trigger_llm 产出的简短客观汇报（不含原始 CLI 长输出）交给主回复模型，
+    由主回复模型以当前人设口吻简洁转述给用户。
+    """
+    brief = (distilled_brief or "").strip()
+    if not brief:
+        return None
+    try:
+        from run.core_reply.service.llm_client import LLMClient
+
+        persona_prompt = _load_persona_system_prompt(config)
+        sys_prompt = (
+            (persona_prompt + "\n\n" if persona_prompt else "")
+            + "【后台任务汇报转述要求】\n"
+            "刚才你在后台委托代码终端执行的任务已经结束了，下面收到了内部精简汇报。\n"
+            "请完全保持你平时的角色语气和称呼，用 1~3 句自然简洁的话向对方转述这个结果或提醒后续事项。\n"
+            "不要提及“系统汇报”“trigger_llm”“内部指令”等字眼，也不要粘贴大段代码。"
+        )
+        llm = LLMClient(config, default_scene="cli_relay")
+        try:
+            reply = await asyncio.wait_for(
+                llm.chat(
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": f"[后台 {provider.capitalize()} 任务精简汇报]\n{brief}",
+                        }
+                    ],
+                    system_prompt=sys_prompt,
+                    tools=None,
+                    retries=1,
+                    usage_scene="cli_relay",
+                    usage_user_id=user_id,
+                    usage_group_id=group_id,
+                ),
+                timeout=30.0,
+            )
+            return (reply or "").strip() or None
+        finally:
+            await llm.aclose()
+    except Exception as exc:
+        logger.debug(f"CLI bridge: 主回复模型转述降级: {exc}")
+        return None
+
+
+def record_cli_summary_to_chat_context(
+    config: Any,
+    provider: str,
+    distilled_brief: str,
+    persona_reply: Optional[str],
+    user_id: Any = None,
+    group_id: Any = None,
 ) -> None:
     """
-    在后台周期性向用户汇报超长任务的当前执行状态与进展
+    仅将 trigger_llm 压缩后的汇报与主回复模型的转述写入 core_reply 聊天上下文，
+    原始 Codex/Claude 执行日志、代码片段与 Diff 绝不进入群聊/私聊上下文！
     """
-    if interval <= 0 or not bot or not event:
+    if user_id is None or not (distilled_brief or "").strip():
+        return
+    try:
+        uid = int(user_id)
+        gid = int(group_id) if group_id not in (None, "", "None", 0, "0") else None
+    except (TypeError, ValueError):
         return
 
     try:
-        while True:
-            await asyncio.sleep(interval)
-            # 检查任务是否仍在运行
-            task = RUNNING_TASKS.get(session_key)
-            if not task or not is_task_running(session_key):
-                break
+        from run.core_reply.service.reply_engine import ReplyEngine
+        engine = ReplyEngine._instance
+        if engine is None or not hasattr(engine, "context"):
+            return
 
-            elapsed = int(time.time() - start_time)
-            minutes = elapsed // 60
-            seconds = elapsed % 60
-            time_desc = f"{minutes} 分钟" if seconds == 0 else f"{minutes} 分 {seconds} 秒"
+        ctx_user_note = f"[后台 {provider.capitalize()} 任务完成汇报] {distilled_brief.strip()}"
+        ctx_bot_reply = (persona_reply or distilled_brief).strip()
+        engine.context.append_to_session(gid, uid, ctx_user_note, ctx_bot_reply)
 
-            recent = list(task.get("recent_lines", []))
-            sample_lines = [l for l in recent if len(l.strip()) > 3][-3:]
-
-            report_parts = [
-                f"⏳【{provider.capitalize()} CLI 任务执行中】",
-                f"• 已执行耗时：{time_desc}",
-            ]
-
-            if sample_lines:
-                snippet = "\n  > ".join(sample_lines)
-                if len(snippet) > 300:
-                    snippet = snippet[-300:]
-                report_parts.append(f"• 最新动态：\n  > {snippet}")
-            else:
-                report_parts.append("• 最新动态：模型正在深入分析需求或执行后台操作...")
-
-            report_parts.append(f"\n💡 任务仍在持续进行，请耐心等待；若需中止可发送 `/{provider} stop`。")
-            msg = "\n".join(report_parts)
-
+        if gid is not None:
+            bot_name = "Bot"
             try:
-                await bot.send(event, msg)
-            except Exception as e:
-                if hasattr(bot, "logger"):
-                    bot.logger.warning(f"CLI bridge: 进度汇报发送失败: {e}")
+                bot_name = str(config.common_config.basic_config.get("bot") or "Bot")
+            except Exception:
+                pass
+            engine.context.push_group_window(gid, bot_name, ctx_bot_reply)
+    except Exception as exc:
+        logger.debug(f"CLI bridge: 写入精简汇报到上下文忽略: {exc}")
 
-    except asyncio.CancelledError:
-        pass
+
+async def generate_clean_persona_summary(
+    config: Any,
+    result_text: str,
+    provider: str,
+    user_id: Any = None,
+    group_id: Any = None,
+) -> Optional[str]:
+    """兼容辅助：走 trigger_llm 蒸馏后再由主模型转述。"""
+    dummy_res = TurnResult(ok=True, session_id="", provider="claude" if provider == "claude" else "codex", final_text=result_text)
+    brief = await distill_cli_result_with_trigger_llm(config, provider, "", dummy_res, user_id=user_id, group_id=group_id)
+    return await relay_cli_brief_via_main_model(config, provider, brief, user_id=user_id, group_id=group_id)
+
+
+# ------------------------------------------------------------------
+# 兼容旧版导出接口
+# ------------------------------------------------------------------
+
+def terminate_running_task(session_key: str) -> bool:
+    rt = get_cli_runtime()
+    parts = str(session_key or "").split(":")
+    if len(parts) >= 3:
+        ch = make_channel_key(parts[0], None if parts[1] in ("", "None") else parts[1])
+        provider = parts[2].lower() if parts[2].lower() in ("codex", "claude") else "codex"
+        rec = rt.store.get_active_session(ch, provider)  # type: ignore[arg-type]
+        if rec:
+            ok, _ = rt.interrupt_session(rec.session_id)
+            return ok
+    ok, _ = rt.interrupt_session(session_key)
+    return ok
+
+
+def is_task_running(session_key: str) -> bool:
+    rt = get_cli_runtime()
+    parts = str(session_key or "").split(":")
+    if len(parts) >= 3:
+        ch = make_channel_key(parts[0], None if parts[1] in ("", "None") else parts[1])
+        provider = parts[2].lower() if parts[2].lower() in ("codex", "claude") else "codex"
+        rec = rt.store.get_active_session(ch, provider)  # type: ignore[arg-type]
+        return rt.is_running(rec.session_id) if rec else False
+    return rt.is_running(session_key)
 
 
 async def run_cli_command(
@@ -364,179 +486,52 @@ async def run_cli_command(
     auto_fallback: bool = True,
     bot: Any = None,
     event: Any = None,
-    report_interval: float = 180.0,
-    image_path: Optional[str] = None
+    report_interval: float = 90.0,
+    image_path: Optional[str] = None,
 ) -> str:
-    """执行底层 CLI 命令并返回经过清洗的结果文本，支持图文传入与长任务进度汇报"""
-    # 检查是否已有同名任务在跑
-    if session_key and is_task_running(session_key):
-        return f"当前已有一个 {provider.capitalize()} 任务正在为您运行中，请等待其完成或发送 `/{provider} stop` 终止当前任务。"
+    """兼容旧版调用签名的便捷封装，底层直接走 CLIBridgeRuntime。"""
+    rt = get_cli_runtime()
+    prov = "claude" if str(provider).lower() == "claude" else "codex"
+    uid = getattr(event, "user_id", None) if event is not None else None
+    gid = getattr(event, "group_id", None) if event is not None else None
+    ch_key = make_channel_key(uid, gid) if uid is not None else (session_key or f"compat:{prov}")
+    rec = rt.get_or_create_channel_session(
+        channel_key=ch_key,
+        provider=prov,  # type: ignore[arg-type]
+        owner_user_id=str(uid) if uid is not None else None,
+        group_id=str(gid) if gid is not None else None,
+        source="qq",
+        reset=reset_session,
+    )
+    imgs = [image_path] if image_path and os.path.isfile(image_path) else []
+    action, fut, notice = rt.submit_turn(
+        session_id=rec.session_id,
+        prompt=prompt,
+        image_paths=imgs,
+        timeout=timeout,
+    )
+    if action == "steered":
+        return notice
+    if action != "started" or fut is None:
+        return notice
+    res: TurnResult = await asyncio.wrap_future(fut)
+    return format_turn_result(res, max_length=max_output_length)
 
-    # 如果显式指定了重置会话
-    if reset_session and session_key:
-        clear_session(session_key)
 
-    raw_args = shlex.split(command_str, posix=os.name != "nt")
-    if not raw_args:
-        return "错误：CLI 命令配置为空。"
-
-    base_exe = raw_args[0]
-    executable = find_executable(base_exe)
-    if not executable:
-        return f"错误：未在系统环境变量 PATH 中找到可执行命令 `{base_exe}`，请检查是否已正确安装该 CLI 工具。"
-
-    # 解析 session id
-    saved_session_id = None if reset_session else (get_session_id(session_key) if session_key else None)
-    is_resume = bool(saved_session_id)
-
-    # 临时文件，用于 codex 捕获最终纯净回复
-    temp_last_msg_file = None
-    if provider == "codex":
-        fd, temp_last_msg_file = tempfile.mkstemp(prefix="codex_last_msg_", suffix=".txt")
-        os.close(fd)
-
-    reporter_task = None
-    start_time = time.time()
-
-    try:
-        # 构建执行参数列表
-        cmd_args = [executable]
-        extra_options = raw_args[1:]
-
-        if provider == "codex":
-            # 过滤掉可能遗留的不合法参数
-            extra_options = [opt for opt in extra_options if opt != "--yolo"]
-            filtered_opts = [opt for opt in extra_options if opt not in ("exec", "resume")]
-            if is_resume:
-                cmd_args.extend(["exec", "resume"])
-                cmd_args.extend(filtered_opts)
-                if temp_last_msg_file:
-                    cmd_args.extend(["-o", temp_last_msg_file])
-                if image_path and os.path.isfile(image_path):
-                    cmd_args.extend(["-i", os.path.abspath(image_path)])
-                cmd_args.append(saved_session_id)
-                cmd_args.append(prompt)
-            else:
-                cmd_args.append("exec")
-                cmd_args.extend(filtered_opts)
-                if temp_last_msg_file:
-                    cmd_args.extend(["-o", temp_last_msg_file])
-                if image_path and os.path.isfile(image_path):
-                    cmd_args.extend(["-i", os.path.abspath(image_path)])
-                cmd_args.append(prompt)
-
-        elif provider == "claude":
-            cmd_args.extend(extra_options)
-            if is_resume:
-                cmd_args.extend(["--resume", saved_session_id])
-            if image_path and os.path.isfile(image_path):
-                prompt = prompt + f"\n[附带图片本地路径: {os.path.abspath(image_path)}]"
-            cmd_args.append(prompt)
-
-        else:
-            cmd_args.extend(extra_options)
-            cmd_args.append(prompt)
-
-        # 启动后台进度汇报协程
-        if report_interval > 0 and bot and event and session_key:
-            reporter_task = asyncio.create_task(
-                _progress_reporter(
-                    bot=bot,
-                    event=event,
-                    provider=provider,
-                    session_key=session_key,
-                    interval=report_interval,
-                    start_time=start_time
-                )
-            )
-
-        try:
-            returncode, stdout_bytes, stderr_bytes = await asyncio.to_thread(
-                _run_process_with_streaming,
-                cmd_args,
-                timeout,
-                session_key,
-                provider
-            )
-        except subprocess.TimeoutExpired:
-            if session_key:
-                terminate_running_task(session_key)
-            timeout_min = int(timeout // 60)
-            timeout_msg = (
-                f"⚠️【{provider.capitalize()} CLI 执行超时】\n"
-                f"任务执行时间已超过预设的 {int(timeout)} 秒（约 {timeout_min} 分钟），已自动中止进程。\n"
-                f"• 可能原因：任务处理量极大、正在执行长耗时构建/测试、或网络拉取资源较慢。\n"
-                f"• 建议解决办法：\n"
-                f"  1. 可在 `run/cli_bridge/config.yaml` 中调大 `timeout` 配置项（如设为 1800 秒）。\n"
-                f"  2. 可将复杂需求拆解为更小的子任务分步执行。\n"
-                f"  3. 发送 `/{provider} new` 可开启新会话重新尝试。"
-            )
-            return timeout_msg
-
-        # 解码输出
-        stdout_text = decode_bytes(stdout_bytes)
-        stderr_text = decode_bytes(stderr_bytes)
-        combined_text = (stdout_text + "\n" + stderr_text).strip()
-
-        # 检查是否因为旧 session 失效导致 resume 失败
-        if is_resume and auto_fallback and returncode != 0 and is_session_expired_error(combined_text):
-            clear_session(session_key)
-            retry_res = await run_cli_command(
-                command_str=command_str,
-                prompt=prompt,
-                timeout=timeout,
-                provider=provider,
-                session_key=session_key,
-                reset_session=True,
-                max_output_length=max_output_length,
-                auto_fallback=False,
-                bot=bot,
-                event=event,
-                report_interval=report_interval,
-                image_path=image_path
-            )
-            return f"[提示：检测到旧会话已失效，已自动为您重置并开启新会话]\n\n" + retry_res
-
-        # 仅在命令执行成功时保存捕获的 session id
-        if returncode == 0:
-            captured_session_id = extract_session_id(stderr_text) or extract_session_id(stdout_text)
-            if captured_session_id and session_key:
-                save_session(session_key, captured_session_id, prompt)
-
-        # 优先读取 codex 的 last message 纯净输出文件
-        last_message_content = ""
-        if temp_last_msg_file and os.path.exists(temp_last_msg_file):
-            try:
-                with open(temp_last_msg_file, "r", encoding="utf-8") as f:
-                    last_message_content = f.read().strip()
-            except Exception:
-                pass
-
-        if last_message_content:
-            final_reply = last_message_content
-        else:
-            final_reply = clean_cli_output(combined_text or stdout_text, max_length=max_output_length)
-
-        if not final_reply:
-            if returncode == 0:
-                return "CLI 执行完成，但未产生任何控制台输出。"
-            else:
-                return f"CLI 执行异常退出 (退出码 {returncode})。\n{stderr_text[:500]}"
-
-        return final_reply
-
-    finally:
-        # 取消进度汇报协程
-        if reporter_task:
-            reporter_task.cancel()
-            try:
-                await reporter_task
-            except asyncio.CancelledError:
-                pass
-
-        # 清理临时文件
-        if temp_last_msg_file and os.path.exists(temp_last_msg_file):
-            try:
-                os.remove(temp_last_msg_file)
-            except OSError:
-                pass
+__all__ = [
+    "RUNNING_TASKS",
+    "strip_ansi",
+    "find_executable",
+    "extract_message_id",
+    "resolve_images",
+    "resolve_image",
+    "format_interaction_card",
+    "format_turn_result",
+    "distill_cli_result_with_trigger_llm",
+    "relay_cli_brief_via_main_model",
+    "record_cli_summary_to_chat_context",
+    "generate_clean_persona_summary",
+    "terminate_running_task",
+    "is_task_running",
+    "run_cli_command",
+]

@@ -1,0 +1,1137 @@
+# -*- coding: utf-8 -*-
+"""
+Codex CLI 后端适配层：
+优先使用官方常驻双向 JSON-RPC 2.0 协议 `codex app-server --stdio`：
+  - thread/start & thread/resume (excludeTurns=True)
+  - turn/start（支持 text + localImage）
+  - turn/steer（运行中途实时纠偏）
+  - turn/interrupt（优雅打断并保留会话历史）
+  - 双向 ServerRequest：命令审批、文件变更审批、权限审批、Agent 结构化追问 (requestUserInput)
+  - 实时事件流：思考摘要、回复流式分片、命令输出流、文件变更/Diff、精确 Token 统计
+若旧版 codex 不支持 app-server，自动降级至 `codex exec --json -`（通过 UTF-8 stdin 传参，避免 Windows 命令行截断与转义破坏）。
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import os
+import subprocess
+import threading
+import time
+import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from framework_common.utils.system_logger import get_logger
+
+from ..models import (
+    PermissionMode,
+    TurnResult,
+    canonical_cwd,
+    find_executable,
+    kill_process_tree,
+)
+
+logger = get_logger("cli_bridge.codex")
+
+EventCallback = Callable[[str, Dict[str, Any]], None]
+InteractionCallback = Callable[[str, str, Dict[str, Any]], Dict[str, Any]]
+SessionIdCallback = Callable[[str, str], None]
+
+
+class CodexAppServerError(RuntimeError):
+    """Codex app-server 协议通信或 RPC 错误。"""
+
+
+def _mode_to_codex_policy(mode: PermissionMode, full_auto_sandbox: str = "danger-full-access") -> Tuple[str, str]:
+    """将统一权限档位映射到 Codex app-server 的 (approvalPolicy, sandbox)。"""
+    if mode == "readonly":
+        return ("never", "read-only")
+    if mode == "ask":
+        return ("untrusted", "workspace-write")
+    sb = full_auto_sandbox if full_auto_sandbox in ("danger-full-access", "workspace-write") else "danger-full-access"
+    return ("never", sb)
+
+
+def _build_user_inputs(prompt: str, image_paths: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    inputs: List[Dict[str, Any]] = []
+    text = (prompt or "").strip()
+    if text:
+        inputs.append({"type": "text", "text": text})
+    for img in image_paths or []:
+        if img and os.path.isfile(img):
+            inputs.append({"type": "localImage", "path": os.path.abspath(img)})
+    if not inputs:
+        inputs.append({"type": "text", "text": "请继续。"})
+    return inputs
+
+
+def _is_thread_missing_error(err_msg: str) -> bool:
+    low = (err_msg or "").lower()
+    markers = (
+        "thread/resume",
+        "not found",
+        "no rollout",
+        "no conversation",
+        "unknown thread",
+        "invalid thread",
+        "does not exist",
+        "session not found",
+        "missing rollout",
+    )
+    return any(m in low for m in markers)
+
+
+class _TurnTracker:
+    """追踪单个正在执行的 Codex app-server Turn 的状态与聚合结果。"""
+
+    def __init__(
+        self,
+        session_id: str,
+        thread_id: str,
+        on_event: Optional[EventCallback],
+        on_interaction: Optional[InteractionCallback],
+    ):
+        self.session_id = session_id
+        self.thread_id = thread_id
+        self.turn_id: str = ""
+        self.on_event = on_event
+        self.on_interaction = on_interaction
+        self.done_event = threading.Event()
+        self.start_time = time.time()
+
+        self.status: str = "inProgress"
+        self.error: str = ""
+        self.model: str = ""
+        self.message_chunks: List[str] = []
+        self.final_agent_messages: List[str] = []
+        self.reasoning_chunks: List[str] = []
+        self.reasoning_summaries: List[str] = []
+        self.commands_by_id: Dict[str, Dict[str, Any]] = {}
+        self.command_order: List[str] = []
+        self.files_changed: List[Dict[str, Any]] = []
+        self.latest_diff: str = ""
+        self.input_tokens: int = 0
+        self.output_tokens: int = 0
+        self.cached_tokens: int = 0
+        self.reasoning_tokens: int = 0
+        self.last_activity: float = time.time()
+
+    def emit(self, kind: str, payload: Dict[str, Any]) -> None:
+        self.last_activity = time.time()
+        if self.on_event:
+            try:
+                self.on_event(kind, payload)
+            except Exception as exc:
+                logger.debug(f"[Codex] on_event({kind}) 回调异常: {exc}")
+
+
+class CodexBackend:
+    """
+    线程安全的 Codex 后端管理器。
+    维护单个常驻 `codex app-server --stdio` 守护进程，按 threadId 路由并发会话事件。
+    """
+
+    def __init__(self, executable: str = "codex", full_auto_sandbox: str = "danger-full-access"):
+        self._executable_name = executable
+        self._full_auto_sandbox = full_auto_sandbox
+        self._proc: Optional[subprocess.Popen] = None
+        self._proc_lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._rpc_lock = threading.Lock()
+        self._next_rpc_id = 0
+        self._pending_rpcs: Dict[int, concurrent.futures.Future] = {}
+        self._initialized = False
+        self._app_server_supported: Optional[bool] = None
+        self._codex_home: str = ""
+        self._user_agent: str = ""
+        self._stderr_tail: List[str] = []
+
+        # thread_id -> active _TurnTracker
+        self._active_turns_lock = threading.RLock()
+        self._active_turns: Dict[str, _TurnTracker] = {}
+        # thread_id -> active fallback subprocess (only when using exec --json fallback)
+        self._fallback_procs: Dict[str, subprocess.Popen] = {}
+        # Track active threads loaded in current app-server instance
+        self._loaded_threads: set[str] = set()
+        self._closed = False
+
+    def resolve_binary(self) -> Optional[str]:
+        return find_executable(self._executable_name)
+
+    def probe_info(self) -> Dict[str, Any]:
+        exe = self.resolve_binary()
+        if not exe:
+            return {"available": False, "executable": None, "version": "", "app_server_running": False}
+        version = ""
+        try:
+            p = subprocess.run(
+                [exe, "--version"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=8,
+            )
+            version = (p.stdout or p.stderr or "").strip().splitlines()[0] if (p.stdout or p.stderr) else ""
+        except Exception:
+            pass
+        running = bool(self._proc is not None and self._proc.poll() is None and self._initialized)
+        return {
+            "available": True,
+            "executable": exe,
+            "version": version,
+            "app_server_running": running,
+            "protocol": "app-server-jsonrpc" if self._app_server_supported is not False else "exec-json",
+        }
+
+    # ------------------------------------------------------------------
+    # App-Server 生命周期管理
+    # ------------------------------------------------------------------
+
+    def _ensure_app_server(self) -> bool:
+        """确保常驻 codex app-server --stdio 运行且已完成 initialize 握手。"""
+        with self._proc_lock:
+            if self._closed:
+                self._closed = False
+            if self._app_server_supported is False:
+                return False
+            if self._proc is not None and self._proc.poll() is None and self._initialized:
+                return True
+
+            self._teardown_proc_locked()
+            exe = self.resolve_binary()
+            if not exe:
+                raise CodexAppServerError(f"未在系统 PATH 中找到 `{self._executable_name}` 可执行命令")
+
+            kwargs: Dict[str, Any] = {
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "cwd": canonical_cwd(os.getcwd()),
+            }
+            if os.name != "nt":
+                kwargs["start_new_session"] = True
+
+            try:
+                proc = subprocess.Popen([exe, "app-server", "--stdio"], **kwargs)
+            except Exception as exc:
+                logger.warning(f"[Codex] 启动 app-server 失败，将降级到 exec --json: {exc}")
+                self._app_server_supported = False
+                return False
+
+            self._proc = proc
+            self._initialized = False
+            self._loaded_threads.clear()
+            self._stderr_tail.clear()
+
+            threading.Thread(target=self._stdout_loop, args=(proc,), name="codex-app-stdout", daemon=True).start()
+            threading.Thread(target=self._stderr_loop, args=(proc,), name="codex-app-stderr", daemon=True).start()
+
+            try:
+                init_res = self._rpc_call(
+                    "initialize",
+                    {
+                        "clientInfo": {"name": "eridanus-cli-bridge", "version": "2.0.0"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                    timeout=20.0,
+                )
+                self._user_agent = str((init_res or {}).get("userAgent") or "")
+                self._codex_home = str((init_res or {}).get("codexHome") or "")
+                self._rpc_notify("initialized", {})
+                self._initialized = True
+                self._app_server_supported = True
+                logger.info(f"[Codex] 常驻 app-server 就绪: {self._user_agent or 'codex app-server'}")
+                return True
+            except Exception as exc:
+                tail = "\n".join(self._stderr_tail[-6:])
+                logger.warning(f"[Codex] app-server 握手失败，将降级到 exec --json: {exc} | stderr={tail}")
+                self._teardown_proc_locked()
+                if "unrecognized subcommand" in tail.lower() or "unknown command" in tail.lower():
+                    self._app_server_supported = False
+                return False
+
+    def _teardown_proc_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        self._initialized = False
+        self._loaded_threads.clear()
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except Exception:
+                pass
+            kill_process_tree(proc)
+
+        # 失败所有挂起中的 RPC Future
+        with self._rpc_lock:
+            pending = list(self._pending_rpcs.values())
+            self._pending_rpcs.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(CodexAppServerError("Codex app-server 进程已退出"))
+
+        # 唤醒所有等待完成的 Turn
+        with self._active_turns_lock:
+            trackers = list(self._active_turns.values())
+            self._active_turns.clear()
+        for tr in trackers:
+            if not tr.done_event.is_set():
+                tr.status = "failed"
+                tr.error = tr.error or "Codex app-server 连接中断"
+                tr.done_event.set()
+
+    def close(self) -> None:
+        with self._proc_lock:
+            self._closed = True
+            self._teardown_proc_locked()
+        with self._active_turns_lock:
+            procs = list(self._fallback_procs.values())
+            self._fallback_procs.clear()
+        for p in procs:
+            kill_process_tree(p)
+
+    # ------------------------------------------------------------------
+    # JSON-RPC 2.0 底层传输
+    # ------------------------------------------------------------------
+
+    def _write_json(self, obj: Dict[str, Any]) -> None:
+        proc = self._proc
+        if proc is None or proc.poll() is not None or proc.stdin is None:
+            raise CodexAppServerError("Codex app-server 未运行")
+        line = json.dumps(obj, ensure_ascii=False) + "\n"
+        with self._write_lock:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+
+    def _rpc_call(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Any:
+        fut: concurrent.futures.Future = concurrent.futures.Future()
+        with self._rpc_lock:
+            self._next_rpc_id += 1
+            rid = self._next_rpc_id
+            self._pending_rpcs[rid] = fut
+        try:
+            self._write_json({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        except Exception as exc:
+            with self._rpc_lock:
+                self._pending_rpcs.pop(rid, None)
+            raise CodexAppServerError(f"发送 RPC `{method}` 失败: {exc}") from exc
+
+        try:
+            return fut.result(timeout=timeout)
+        except concurrent.futures.TimeoutError as exc:
+            with self._rpc_lock:
+                self._pending_rpcs.pop(rid, None)
+            raise CodexAppServerError(f"RPC `{method}` 超时 ({timeout}s)") from exc
+
+    def _rpc_notify(self, method: str, params: Dict[str, Any]) -> None:
+        self._write_json({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def _rpc_respond(self, request_id: Any, result: Optional[Dict[str, Any]] = None, error: Optional[Dict[str, Any]] = None) -> None:
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": request_id}
+        if error is not None:
+            payload["error"] = error
+        else:
+            payload["result"] = result if result is not None else {}
+        self._write_json(payload)
+
+    def _stderr_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stderr is None:
+                return
+            for line in proc.stderr:
+                s = line.rstrip()
+                if s:
+                    self._stderr_tail.append(s)
+                    if len(self._stderr_tail) > 80:
+                        self._stderr_tail = self._stderr_tail[-80:]
+        except Exception:
+            pass
+
+    def _stdout_loop(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout is None:
+                return
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                self._dispatch_message(msg)
+        except Exception as exc:
+            logger.debug(f"[Codex] stdout 读取循环退出: {exc}")
+        finally:
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._teardown_proc_locked()
+
+    def _dispatch_message(self, msg: Dict[str, Any]) -> None:
+        has_method = "method" in msg
+        has_id = "id" in msg and msg.get("id") is not None
+
+        # 1. Response to our ClientRequest
+        if not has_method and has_id:
+            rid = msg["id"]
+            with self._rpc_lock:
+                fut = self._pending_rpcs.pop(rid, None)
+            if fut and not fut.done():
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    err_text = err.get("message") if isinstance(err, dict) else str(err)
+                    fut.set_exception(CodexAppServerError(str(err_text or err)))
+                else:
+                    fut.set_result(msg.get("result"))
+            return
+
+        method = str(msg.get("method") or "")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+
+        # 2. ServerRequest (requires response from us!) -> run in worker thread so stdout loop never blocks!
+        if has_method and has_id:
+            threading.Thread(
+                target=self._handle_server_request,
+                args=(msg["id"], method, params),
+                daemon=True,
+                name=f"codex-sreq-{msg['id']}",
+            ).start()
+            return
+
+        # 3. ServerNotification
+        if has_method:
+            self._handle_notification(method, params)
+
+    def _get_tracker(self, thread_id: Optional[str]) -> Optional[_TurnTracker]:
+        if not thread_id:
+            return None
+        with self._active_turns_lock:
+            return self._active_turns.get(str(thread_id))
+
+    def _handle_server_request(self, rpc_id: Any, method: str, params: Dict[str, Any]) -> None:
+        thread_id = str(params.get("threadId") or "")
+        tracker = self._get_tracker(thread_id)
+        try:
+            if tracker and tracker.on_interaction:
+                resp = tracker.on_interaction(str(rpc_id), method, params)
+                self._rpc_respond(rpc_id, result=resp)
+                return
+
+            # 无交互回调时的安全默认响应
+            if method in ("item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval"):
+                self._rpc_respond(rpc_id, result={"decision": "decline"})
+            elif method == "item/permissions/requestApproval":
+                self._rpc_respond(rpc_id, result={"permissions": {}, "scope": "turn"})
+            elif method == "item/tool/requestUserInput":
+                self._rpc_respond(rpc_id, result={"answers": {}})
+            else:
+                self._rpc_respond(rpc_id, error={"code": -32601, "message": f"Unsupported server request: {method}"})
+        except Exception as exc:
+            logger.warning(f"[Codex] 处理 ServerRequest `{method}` 失败: {exc}")
+            try:
+                if method in ("item/commandExecution/requestApproval", "execCommandApproval", "item/fileChange/requestApproval", "applyPatchApproval"):
+                    self._rpc_respond(rpc_id, result={"decision": "cancel"})
+                elif method == "item/tool/requestUserInput":
+                    self._rpc_respond(rpc_id, result={"answers": {}})
+                else:
+                    self._rpc_respond(rpc_id, error={"code": -32000, "message": str(exc)})
+            except Exception:
+                pass
+
+    def _handle_notification(self, method: str, params: Dict[str, Any]) -> None:
+        thread_id = str(params.get("threadId") or "")
+        if not thread_id and isinstance(params.get("thread"), dict):
+            thread_id = str(params["thread"].get("id") or "")
+        tracker = self._get_tracker(thread_id)
+        if not tracker:
+            return
+
+        if method == "turn/started":
+            turn = params.get("turn") or {}
+            tid = str(turn.get("id") or "")
+            if tid:
+                tracker.turn_id = tid
+            tracker.emit("turn_started", {"thread_id": thread_id, "turn_id": tracker.turn_id})
+            return
+
+        if method == "thread/status/changed":
+            st = params.get("status") or {}
+            tracker.emit("status", {"status": st})
+            return
+
+        if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+            delta = str(params.get("delta") or "")
+            if delta:
+                tracker.reasoning_chunks.append(delta)
+                tracker.emit("reasoning_delta", {"delta": delta, "item_id": params.get("itemId", "")})
+            return
+
+        if method == "item/agentMessage/delta":
+            delta = str(params.get("delta") or "")
+            if delta:
+                tracker.message_chunks.append(delta)
+                tracker.emit("message_delta", {"delta": delta, "item_id": params.get("itemId", "")})
+            return
+
+        if method == "item/commandExecution/outputDelta":
+            delta = str(params.get("delta") or "")
+            item_id = str(params.get("itemId") or "")
+            if delta:
+                entry = tracker.commands_by_id.setdefault(item_id, {"id": item_id, "command": "", "output": "", "status": "running", "exit_code": None})
+                entry["output"] = (entry.get("output", "") + delta)[-8000:]
+                tracker.emit("command_output", {"item_id": item_id, "delta": delta})
+            return
+
+        if method in ("item/fileChange/outputDelta", "item/fileChange/patchUpdated"):
+            tracker.emit("file_change", {
+                "item_id": str(params.get("itemId") or ""),
+                "delta": str(params.get("delta") or params.get("patch") or ""),
+            })
+            return
+
+        if method == "turn/diff/updated":
+            diff_text = str(params.get("diff") or "")
+            if diff_text:
+                tracker.latest_diff = diff_text
+                tracker.emit("diff_updated", {"diff": diff_text[:30000]})
+            return
+
+        if method == "turn/plan/updated":
+            tracker.emit("plan_updated", {
+                "explanation": params.get("explanation") or "",
+                "plan": params.get("plan") or [],
+            })
+            return
+
+        if method == "item/started":
+            item = params.get("item") or {}
+            itype = str(item.get("type") or "")
+            iid = str(item.get("id") or "")
+            if itype == "commandExecution":
+                cmd = str(item.get("command") or "")
+                cwd = str(item.get("cwd") or "")
+                entry = {"id": iid, "command": cmd, "cwd": cwd, "output": "", "status": "running", "exit_code": None}
+                tracker.commands_by_id[iid] = entry
+                if iid and iid not in tracker.command_order:
+                    tracker.command_order.append(iid)
+                tracker.emit("command_start", {"item_id": iid, "command": cmd, "cwd": cwd})
+            elif itype == "fileChange":
+                changes = item.get("changes") or []
+                tracker.emit("file_change", {"item_id": iid, "status": "started", "changes": changes})
+            return
+
+        if method == "item/completed":
+            item = params.get("item") or {}
+            itype = str(item.get("type") or "")
+            iid = str(item.get("id") or "")
+            if itype == "reasoning":
+                summary = item.get("summary") or []
+                text = "\n".join(str(x) for x in summary if x).strip()
+                if text:
+                    tracker.reasoning_summaries.append(text)
+                    tracker.emit("reasoning_done", {"item_id": iid, "text": text})
+            elif itype == "agentMessage":
+                text = str(item.get("text") or "").strip()
+                if text:
+                    tracker.final_agent_messages.append(text)
+                    tracker.emit("message_done", {"item_id": iid, "text": text})
+            elif itype == "commandExecution":
+                cmd = str(item.get("command") or "")
+                agg = str(item.get("aggregatedOutput") or "")
+                exit_code = item.get("exitCode")
+                status = str(item.get("status") or "completed")
+                entry = tracker.commands_by_id.setdefault(iid, {"id": iid, "command": cmd, "output": "", "status": status, "exit_code": exit_code})
+                if cmd:
+                    entry["command"] = cmd
+                if agg:
+                    entry["output"] = agg[-8000:]
+                entry["exit_code"] = exit_code
+                entry["status"] = status
+                if iid and iid not in tracker.command_order:
+                    tracker.command_order.append(iid)
+                tracker.emit("command_done", {
+                    "item_id": iid,
+                    "command": entry["command"],
+                    "exit_code": exit_code,
+                    "status": status,
+                    "output_tail": entry["output"][-1200:],
+                })
+            elif itype == "fileChange":
+                changes = item.get("changes") or []
+                for ch in changes:
+                    if isinstance(ch, dict):
+                        tracker.files_changed.append({
+                            "path": str(ch.get("path") or ""),
+                            "kind": ch.get("kind") or "update",
+                            "diff": str(ch.get("diff") or "")[:6000],
+                        })
+                tracker.emit("file_change", {"item_id": iid, "status": str(item.get("status") or "completed"), "changes": changes})
+            return
+
+        if method == "thread/tokenUsage/updated":
+            tu = params.get("tokenUsage") or {}
+            last = tu.get("last") or tu.get("total") or {}
+            in_tok = int(last.get("inputTokens") or 0)
+            out_tok = int(last.get("outputTokens") or 0)
+            cached = int(last.get("cachedInputTokens") or 0)
+            reasoning_tok = int(last.get("reasoningOutputTokens") or 0)
+            if in_tok or out_tok:
+                tracker.input_tokens = in_tok
+                tracker.output_tokens = out_tok
+                tracker.cached_tokens = cached
+                tracker.reasoning_tokens = reasoning_tok
+                tracker.emit("token_usage", {
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "cached_tokens": cached,
+                    "reasoning_tokens": reasoning_tok,
+                    "total_tokens": in_tok + out_tok,
+                    "model_context_window": tu.get("modelContextWindow"),
+                })
+            return
+
+        if method == "error":
+            err = params.get("error") or {}
+            err_msg = err.get("message") if isinstance(err, dict) else str(err or params)
+            will_retry = bool(params.get("willRetry", False))
+            if will_retry:
+                tracker.emit("retry_warning", {"message": err_msg})
+            else:
+                tracker.error = err_msg
+                tracker.emit("error", {"message": err_msg})
+            return
+
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            tid = str(turn.get("id") or "")
+            if tracker.turn_id and tid and tid != tracker.turn_id:
+                return
+            tracker.status = str(turn.get("status") or "completed")
+            err = turn.get("error")
+            if err:
+                tracker.error = err.get("message") if isinstance(err, dict) else str(err)
+            # 兜底提取 turn.items 中的最终 agentMessage
+            if not tracker.final_agent_messages:
+                for it in turn.get("items") or []:
+                    if isinstance(it, dict) and it.get("type") == "agentMessage" and it.get("text"):
+                        tracker.final_agent_messages.append(str(it["text"]).strip())
+            tracker.done_event.set()
+            return
+
+    # ------------------------------------------------------------------
+    # 对外高层接口：模型列表、执行轮次、运行中纠偏、优雅中断
+    # ------------------------------------------------------------------
+
+    def list_models(self) -> List[Dict[str, Any]]:
+        if not self._ensure_app_server():
+            return []
+        try:
+            res = self._rpc_call("model/list", {}, timeout=12.0)
+            items = (res or {}).get("data") or (res or {}).get("models") or []
+            out = []
+            for m in items:
+                if isinstance(m, dict):
+                    out.append({
+                        "id": str(m.get("id") or m.get("model") or m.get("slug") or ""),
+                        "display_name": str(m.get("displayName") or m.get("id") or m.get("model") or ""),
+                        "is_default": bool(m.get("isDefault", False)),
+                    })
+            return [x for x in out if x["id"]]
+        except Exception as exc:
+            logger.debug(f"[Codex] model/list 失败: {exc}")
+            return []
+
+    def steer_turn(
+        self,
+        thread_id: str,
+        prompt: str,
+        image_paths: Optional[List[str]] = None,
+    ) -> Tuple[bool, str]:
+        """对正在运行中的 Codex Turn 实时注入纠偏指令（turn/steer）。"""
+        tracker = self._get_tracker(thread_id)
+        if not tracker or tracker.done_event.is_set():
+            return False, "当前会话没有正在运行中的 Codex 任务"
+        if not tracker.turn_id:
+            # 等待最多 3 秒拿到 turn_id
+            t0 = time.time()
+            while not tracker.turn_id and time.time() - t0 < 3.0 and not tracker.done_event.is_set():
+                time.sleep(0.05)
+        if not tracker.turn_id:
+            return False, "当前任务尚未初始化完成，请稍后再试"
+
+        try:
+            self._rpc_call(
+                "turn/steer",
+                {
+                    "threadId": thread_id,
+                    "expectedTurnId": tracker.turn_id,
+                    "input": _build_user_inputs(prompt, image_paths),
+                },
+                timeout=15.0,
+            )
+            tracker.emit("steered", {"prompt": prompt, "turn_id": tracker.turn_id})
+            return True, "已将补充指令实时注入当前执行中的 Codex 任务"
+        except Exception as exc:
+            return False, f"中途纠偏失败: {exc}"
+
+    def interrupt_turn(self, thread_id: str) -> Tuple[bool, str]:
+        """优雅中断当前运行中的 Codex Turn（保留线程记忆，不硬杀整个守护进程）。"""
+        with self._active_turns_lock:
+            tracker = self._active_turns.get(thread_id)
+            fb_proc = self._fallback_procs.get(thread_id)
+
+        if fb_proc is not None:
+            kill_process_tree(fb_proc)
+            return True, "已终止 Codex 执行进程"
+
+        if not tracker or tracker.done_event.is_set():
+            return False, "当前没有正在运行中的 Codex 任务"
+
+        if tracker.turn_id and self._proc is not None and self._proc.poll() is None:
+            try:
+                self._rpc_call(
+                    "turn/interrupt",
+                    {"threadId": thread_id, "turnId": tracker.turn_id},
+                    timeout=10.0,
+                )
+                return True, "已发送优雅中断信号，正在保存当前会话状态..."
+            except Exception as exc:
+                logger.warning(f"[Codex] turn/interrupt 失败: {exc}")
+
+        tracker.status = "interrupted"
+        tracker.error = "用户主动中断"
+        tracker.done_event.set()
+        return True, "已标记中断当前 Codex 任务"
+
+    def run_turn(
+        self,
+        session_id: str,
+        prompt: str,
+        cwd: str,
+        mode: PermissionMode = "full-auto",
+        model: str = "",
+        remote_thread_id: str = "",
+        image_paths: Optional[List[str]] = None,
+        developer_instructions: str = "",
+        timeout: float = 900.0,
+        auto_fallback_on_resume_error: bool = True,
+        on_event: Optional[EventCallback] = None,
+        on_interaction: Optional[InteractionCallback] = None,
+        on_session_id: Optional[SessionIdCallback] = None,
+    ) -> TurnResult:
+        """执行一轮完整的 Codex 对话（优先 app-server，失败自动降级 exec --json）。"""
+        norm_cwd = canonical_cwd(cwd)
+        if not os.path.isdir(norm_cwd):
+            norm_cwd = canonical_cwd(os.getcwd())
+
+        if self._ensure_app_server():
+            return self._run_turn_app_server(
+                session_id=session_id,
+                prompt=prompt,
+                cwd=norm_cwd,
+                mode=mode,
+                model=model,
+                remote_thread_id=remote_thread_id,
+                image_paths=image_paths,
+                developer_instructions=developer_instructions,
+                timeout=timeout,
+                auto_fallback_on_resume_error=auto_fallback_on_resume_error,
+                on_event=on_event,
+                on_interaction=on_interaction,
+                on_session_id=on_session_id,
+            )
+
+        return self._run_turn_exec_json_fallback(
+            session_id=session_id,
+            prompt=prompt,
+            cwd=norm_cwd,
+            mode=mode,
+            model=model,
+            remote_thread_id=remote_thread_id,
+            image_paths=image_paths,
+            timeout=timeout,
+            auto_fallback_on_resume_error=auto_fallback_on_resume_error,
+            on_event=on_event,
+            on_session_id=on_session_id,
+        )
+
+    def _run_turn_app_server(
+        self,
+        session_id: str,
+        prompt: str,
+        cwd: str,
+        mode: PermissionMode,
+        model: str,
+        remote_thread_id: str,
+        image_paths: Optional[List[str]],
+        developer_instructions: str,
+        timeout: float,
+        auto_fallback_on_resume_error: bool,
+        on_event: Optional[EventCallback],
+        on_interaction: Optional[InteractionCallback],
+        on_session_id: Optional[SessionIdCallback],
+    ) -> TurnResult:
+        t0 = time.time()
+        approval_policy, sandbox_mode = _mode_to_codex_policy(mode, self._full_auto_sandbox)
+        thread_id = (remote_thread_id or "").strip()
+        active_model = model or ""
+        resumed_notice = ""
+
+        # 1. Start or Resume Thread
+        if thread_id:
+            try:
+                resume_params: Dict[str, Any] = {
+                    "threadId": thread_id,
+                    "cwd": cwd,
+                    "approvalPolicy": approval_policy,
+                    "sandbox": sandbox_mode,
+                    "excludeTurns": True,
+                }
+                if model:
+                    resume_params["model"] = model
+                res = self._rpc_call("thread/resume", resume_params, timeout=25.0)
+                active_model = str((res or {}).get("model") or active_model)
+                self._loaded_threads.add(thread_id)
+            except Exception as exc:
+                if auto_fallback_on_resume_error and _is_thread_missing_error(str(exc)):
+                    logger.info(f"[Codex] 旧会话 {thread_id} 恢复失败，自动新建会话: {exc}")
+                    thread_id = ""
+                    resumed_notice = "[提示：旧 Codex 会话已过期，已自动开启全新会话]\n\n"
+                else:
+                    return TurnResult(
+                        ok=False,
+                        session_id=session_id,
+                        provider="codex",
+                        remote_session_id=thread_id,
+                        status="failed",
+                        error=f"恢复 Codex 会话失败: {exc}",
+                        duration_sec=time.time() - t0,
+                    )
+
+        if not thread_id:
+            start_params: Dict[str, Any] = {
+                "cwd": cwd,
+                "approvalPolicy": approval_policy,
+                "sandbox": sandbox_mode,
+            }
+            if model:
+                start_params["model"] = model
+            if developer_instructions:
+                start_params["developerInstructions"] = developer_instructions
+            try:
+                res = self._rpc_call("thread/start", start_params, timeout=25.0)
+                thread_obj = (res or {}).get("thread") or {}
+                thread_id = str(thread_obj.get("id") or "")
+                active_model = str((res or {}).get("model") or thread_obj.get("model") or active_model)
+                if not thread_id:
+                    raise CodexAppServerError("thread/start 未返回有效 thread.id")
+                self._loaded_threads.add(thread_id)
+            except Exception as exc:
+                return TurnResult(
+                    ok=False,
+                    session_id=session_id,
+                    provider="codex",
+                    status="failed",
+                    error=f"创建 Codex 会话失败: {exc}",
+                    duration_sec=time.time() - t0,
+                )
+
+        # 立即持久化 thread_id，即使后续轮次被中断或超时也不会丢失会话上下文！
+        if on_session_id:
+            try:
+                on_session_id(thread_id, active_model)
+            except Exception:
+                pass
+
+        tracker = _TurnTracker(
+            session_id=session_id,
+            thread_id=thread_id,
+            on_event=on_event,
+            on_interaction=on_interaction,
+        )
+        tracker.model = active_model
+        with self._active_turns_lock:
+            self._active_turns[thread_id] = tracker
+
+        try:
+            turn_params: Dict[str, Any] = {
+                "threadId": thread_id,
+                "input": _build_user_inputs(prompt, image_paths),
+                "cwd": cwd,
+                "approvalPolicy": approval_policy,
+            }
+            if model:
+                turn_params["model"] = model
+
+            turn_resp = self._rpc_call("turn/start", turn_params, timeout=25.0)
+            turn_obj = (turn_resp or {}).get("turn") or {}
+            if turn_obj.get("id"):
+                tracker.turn_id = str(turn_obj["id"])
+
+            finished = tracker.done_event.wait(timeout=max(5.0, float(timeout)))
+            if not finished:
+                # 优雅超时中断
+                self.interrupt_turn(thread_id)
+                tracker.done_event.wait(timeout=6.0)
+                return TurnResult(
+                    ok=False,
+                    session_id=session_id,
+                    provider="codex",
+                    remote_session_id=thread_id,
+                    turn_id=tracker.turn_id,
+                    status="timeout",
+                    final_text="".join(tracker.message_chunks).strip(),
+                    reasoning_summary="\n".join(tracker.reasoning_summaries),
+                    commands_run=[tracker.commands_by_id[k] for k in tracker.command_order if k in tracker.commands_by_id],
+                    files_changed=tracker.files_changed,
+                    latest_diff=tracker.latest_diff,
+                    model=tracker.model,
+                    input_tokens=tracker.input_tokens,
+                    output_tokens=tracker.output_tokens,
+                    cached_tokens=tracker.cached_tokens,
+                    reasoning_tokens=tracker.reasoning_tokens,
+                    duration_sec=time.time() - t0,
+                    error=f"执行超时（超过 {int(timeout)} 秒），已发送中断信号并保留当前会话进度。",
+                )
+
+            final_text = "\n\n".join(tracker.final_agent_messages).strip() or "".join(tracker.message_chunks).strip()
+            if resumed_notice and final_text:
+                final_text = resumed_notice + final_text
+            ok = tracker.status == "completed" and not tracker.error
+            return TurnResult(
+                ok=ok,
+                session_id=session_id,
+                provider="codex",
+                remote_session_id=thread_id,
+                turn_id=tracker.turn_id,
+                status=tracker.status,
+                final_text=final_text,
+                reasoning_summary="\n".join(tracker.reasoning_summaries) or "".join(tracker.reasoning_chunks),
+                commands_run=[tracker.commands_by_id[k] for k in tracker.command_order if k in tracker.commands_by_id],
+                files_changed=tracker.files_changed,
+                latest_diff=tracker.latest_diff,
+                model=tracker.model,
+                input_tokens=tracker.input_tokens,
+                output_tokens=tracker.output_tokens,
+                cached_tokens=tracker.cached_tokens,
+                reasoning_tokens=tracker.reasoning_tokens,
+                duration_sec=time.time() - t0,
+                error=tracker.error,
+            )
+        except Exception as exc:
+            return TurnResult(
+                ok=False,
+                session_id=session_id,
+                provider="codex",
+                remote_session_id=thread_id,
+                turn_id=tracker.turn_id,
+                status="failed",
+                error=f"Codex 执行异常: {exc}",
+                duration_sec=time.time() - t0,
+            )
+        finally:
+            with self._active_turns_lock:
+                if self._active_turns.get(thread_id) is tracker:
+                    self._active_turns.pop(thread_id, None)
+
+    # ------------------------------------------------------------------
+    # 降级通道：`codex exec --json -`（stdin 传参，零 cmd.exe 长度/转义破坏）
+    # ------------------------------------------------------------------
+
+    def _run_turn_exec_json_fallback(
+        self,
+        session_id: str,
+        prompt: str,
+        cwd: str,
+        mode: PermissionMode,
+        model: str,
+        remote_thread_id: str,
+        image_paths: Optional[List[str]],
+        timeout: float,
+        auto_fallback_on_resume_error: bool,
+        on_event: Optional[EventCallback],
+        on_session_id: Optional[SessionIdCallback],
+    ) -> TurnResult:
+        t0 = time.time()
+        exe = self.resolve_binary()
+        if not exe:
+            return TurnResult(
+                ok=False,
+                session_id=session_id,
+                provider="codex",
+                status="failed",
+                error=f"未找到可执行文件 `{self._executable_name}`",
+            )
+
+        is_resume = bool(remote_thread_id)
+        cmd = [exe, "exec"]
+        if is_resume:
+            cmd.append("resume")
+        cmd.extend(["--json", "--skip-git-repo-check"])
+        if mode == "full-auto":
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        elif mode == "readonly" and not is_resume:
+            cmd.extend(["-s", "read-only"])
+        elif not is_resume:
+            cmd.extend(["-s", "workspace-write"])
+        if not is_resume:
+            cmd.extend(["-C", cwd])
+        if model:
+            cmd.extend(["-m", model])
+        for img in image_paths or []:
+            if img and os.path.isfile(img):
+                cmd.extend(["-i", os.path.abspath(img)])
+        if is_resume:
+            cmd.append(remote_thread_id)
+        cmd.append("-")  # 从 stdin 读取 prompt，彻底规避 Windows 命令行限制
+
+        proc_key = remote_thread_id or f"fb-{uuid.uuid4().hex[:8]}"
+        kwargs: Dict[str, Any] = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "cwd": cwd,
+        }
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **kwargs)
+        with self._active_turns_lock:
+            self._fallback_procs[proc_key] = proc
+
+        captured_tid = remote_thread_id
+        agent_messages: List[str] = []
+        reasoning_parts: List[str] = []
+        stderr_lines: List[str] = []
+        in_tok = out_tok = cached_tok = reasoning_tok = 0
+
+        def _read_err():
+            if proc.stderr:
+                for ln in proc.stderr:
+                    stderr_lines.append(ln.rstrip())
+
+        t_err = threading.Thread(target=_read_err, daemon=True)
+        t_err.start()
+
+        try:
+            if proc.stdin:
+                proc.stdin.write(prompt or "")
+                proc.stdin.close()
+
+            deadline = time.time() + max(5.0, float(timeout))
+            if proc.stdout:
+                for raw_line in proc.stdout:
+                    if time.time() > deadline:
+                        kill_process_tree(proc)
+                        return TurnResult(
+                            ok=False,
+                            session_id=session_id,
+                            provider="codex",
+                            remote_session_id=captured_tid,
+                            status="timeout",
+                            error=f"执行超时（超过 {int(timeout)} 秒）",
+                            duration_sec=time.time() - t0,
+                        )
+                    s = raw_line.strip()
+                    if not s:
+                        continue
+                    try:
+                        ev = json.loads(s)
+                    except ValueError:
+                        continue
+                    etype = str(ev.get("type") or "")
+                    if etype == "thread.started":
+                        tid = str(ev.get("thread_id") or "")
+                        if tid:
+                            captured_tid = tid
+                            if on_session_id:
+                                on_session_id(tid, model)
+                    elif etype == "item.completed":
+                        item = ev.get("item") or {}
+                        it = str(item.get("type") or "")
+                        if it == "agent_message" and item.get("text"):
+                            txt = str(item["text"]).strip()
+                            agent_messages.append(txt)
+                            if on_event:
+                                on_event("message_done", {"text": txt})
+                        elif it == "reasoning" and item.get("text"):
+                            rt = str(item["text"]).strip()
+                            reasoning_parts.append(rt)
+                            if on_event:
+                                on_event("reasoning_done", {"text": rt})
+                    elif etype == "turn.completed":
+                        usage = ev.get("usage") or {}
+                        in_tok = int(usage.get("input_tokens") or 0)
+                        out_tok = int(usage.get("output_tokens") or 0)
+                        cached_tok = int(usage.get("cached_input_tokens") or 0)
+                        reasoning_tok = int(usage.get("reasoning_output_tokens") or 0)
+                        if on_event and (in_tok or out_tok):
+                            on_event("token_usage", {
+                                "input_tokens": in_tok,
+                                "output_tokens": out_tok,
+                                "cached_tokens": cached_tok,
+                                "reasoning_tokens": reasoning_tok,
+                                "total_tokens": in_tok + out_tok,
+                            })
+
+            rc = proc.wait(timeout=max(1.0, deadline - time.time()))
+            t_err.join(timeout=2.0)
+            err_joined = "\n".join(stderr_lines).strip()
+            if is_resume and rc != 0 and auto_fallback_on_resume_error and _is_thread_missing_error(err_joined):
+                return self._run_turn_exec_json_fallback(
+                    session_id=session_id,
+                    prompt=prompt,
+                    cwd=cwd,
+                    mode=mode,
+                    model=model,
+                    remote_thread_id="",
+                    image_paths=image_paths,
+                    timeout=timeout,
+                    auto_fallback_on_resume_error=False,
+                    on_event=on_event,
+                    on_session_id=on_session_id,
+                )
+
+            final_text = "\n\n".join(agent_messages).strip()
+            return TurnResult(
+                ok=(rc == 0),
+                session_id=session_id,
+                provider="codex",
+                remote_session_id=captured_tid,
+                status="completed" if rc == 0 else "failed",
+                final_text=final_text,
+                reasoning_summary="\n".join(reasoning_parts),
+                model=model,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
+                cached_tokens=cached_tok,
+                reasoning_tokens=reasoning_tok,
+                duration_sec=time.time() - t0,
+                error="" if rc == 0 else (err_joined[:800] or f"Codex 异常退出 (code={rc})"),
+            )
+        except Exception as exc:
+            kill_process_tree(proc)
+            return TurnResult(
+                ok=False,
+                session_id=session_id,
+                provider="codex",
+                remote_session_id=captured_tid,
+                status="failed",
+                error=f"Codex exec 降级执行失败: {exc}",
+                duration_sec=time.time() - t0,
+            )
+        finally:
+            with self._active_turns_lock:
+                self._fallback_procs.pop(proc_key, None)

@@ -663,9 +663,19 @@ def main(bot: ExtendBot, config: YAMLManager):
 
         return False
 
+    def _cli_bridge_claimed(event) -> bool:
+        """检查该消息是否已被 CLI Bridge（/codex、/claude、待审批回复、引用续聊、连续对话态）接管。"""
+        try:
+            from run.cli_bridge.runtime import get_cli_runtime
+            return bool(get_cli_runtime().should_claim_event(event))
+        except Exception:
+            return False
+
     @bot.on(GroupMessageEvent)
     async def handle_group(event: GroupMessageEvent):
         text = event.pure_text or ""
+        if _cli_bridge_claimed(event):
+            return
         message_context_text = await resolve_message_text(
             event, bot, config.common_config.basic_config["bot"])
 
@@ -815,6 +825,8 @@ def main(bot: ExtendBot, config: YAMLManager):
     @bot.on(PrivateMessageEvent)
     async def handle_private(event: PrivateMessageEvent):
         text = event.pure_text or ""
+        if _cli_bridge_claimed(event):
+            return
         follow_up_service.reset_user(event.user_id)
 
         if await handle_clear_command(event, is_group=False):

@@ -3,6 +3,7 @@ import asyncio
 import base64
 import functools
 import hashlib
+import hmac
 import importlib
 import ipaddress
 import json
@@ -10,6 +11,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -19,7 +21,6 @@ from io import StringIO
 
 from cryptography.fernet import Fernet
 from flask import Flask, request, jsonify, make_response, send_file, send_from_directory
-from flask_cors import CORS
 from ruamel.yaml import YAML, comments
 from ruamel.yaml.scalarint import ScalarInt
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, SingleQuotedScalarString
@@ -58,8 +59,119 @@ log = logging.getLogger('werkzeug')
 log.setLevel(logging.ERROR)  # 只显示 ERROR 级别及以上的日志（隐藏 INFO 和 DEBUG）
 logger = get_logger(blocked_loggers=["DEBUG", "INFO_MSG"])
 
-CORS(app, supports_credentials=True)  # 启用跨域支持
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # 普通运行环境
 sock = Sock(app)  # 初始化Flask sock
+
+_basic_cfg_cache = {"path": "", "mtime": 0.0, "data": {}}
+_login_rate_lock = threading.Lock()
+_login_failures: dict = {}
+_LOGIN_WINDOW_SECONDS = 300
+_LOGIN_MAX_ATTEMPTS = 10
+
+
+def _read_basic_config_dict() -> dict:
+    """读取 run/common_config/basic_config.yaml（带 mtime 缓存，支持热更新）。"""
+    try:
+        cfg_path = os.path.join(os.path.dirname(BASE_DIR), "run", "common_config", "basic_config.yaml")
+        if not os.path.exists(cfg_path):
+            cfg_path = os.path.join(BASE_DIR, "run", "common_config", "basic_config.yaml")
+        if not os.path.isfile(cfg_path):
+            return {}
+        mtime = os.path.getmtime(cfg_path)
+        if _basic_cfg_cache["path"] == cfg_path and _basic_cfg_cache["mtime"] == mtime:
+            return _basic_cfg_cache["data"]
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            loaded = YAML(typ="safe").load(f) or {}
+        if isinstance(loaded, dict):
+            _basic_cfg_cache.update({"path": cfg_path, "mtime": mtime, "data": loaded})
+            return loaded
+    except Exception as e:
+        logger.warning(f"[Config] 读取 basic_config.yaml 异常: {e}")
+    return {}
+
+
+def _get_configured_master_id() -> int:
+    """从配置读取主人 QQ 号（禁止硬编码个人 QQ）。"""
+    try:
+        cfg_obj = app.config.get("WEBUI_CONFIG")
+        if cfg_obj is not None and hasattr(cfg_obj, "common_config") and hasattr(cfg_obj.common_config, "basic_config"):
+            raw = (cfg_obj.common_config.basic_config or {}).get("master", {}).get("id")
+            if raw is not None and str(raw).strip():
+                return int(str(raw).strip())
+    except Exception:
+        pass
+    try:
+        raw = (_read_basic_config_dict().get("master") or {}).get("id")
+        if raw is not None and str(raw).strip():
+            return int(str(raw).strip())
+    except Exception:
+        pass
+    return 0
+
+
+def _get_configured_cors_origins() -> set:
+    origins = set()
+    try:
+        raw = (_read_basic_config_dict().get("webui") or {}).get("cors_origins") or []
+        if isinstance(raw, list):
+            for item in raw:
+                s = str(item or "").strip().rstrip("/")
+                if s and s != "*" and (s.startswith("http://") or s.startswith("https://")):
+                    origins.add(s)
+    except Exception:
+        pass
+    return origins
+
+
+def _is_direct_loopback_request() -> bool:
+    """判定是否为未经代理转发的本机回环直连请求。"""
+    client_ip = (request.remote_addr or "").strip()
+    try:
+        is_local = ipaddress.ip_address(client_ip).is_loopback
+    except ValueError:
+        is_local = client_ip == "localhost"
+    if not is_local:
+        return False
+    if request.headers.get("X-Forwarded-For") or request.headers.get("Forwarded"):
+        return False
+    return True
+
+
+def _is_allowed_origin(origin: str) -> bool:
+    """严格校验浏览器 Origin，杜绝任意第三方网站携带 Cookie 跨站接管。"""
+    o = str(origin or "").strip().rstrip("/")
+    if not o or o in {"null", "*"}:
+        return False
+    parsed = urllib.parse.urlsplit(o)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1"}:
+        return True
+    allowed_hosts = set()
+    if request.host:
+        allowed_hosts.add(request.host.lower())
+    xfh = str(request.headers.get("X-Forwarded-Host") or "").split(",")[0].strip().lower()
+    if xfh:
+        allowed_hosts.add(xfh)
+    if parsed.netloc.lower() in allowed_hosts:
+        return True
+    if o in _get_configured_cors_origins():
+        return True
+    return False
+
+
+def _get_login_client_ip() -> str:
+    remote = (request.remote_addr or "unknown").strip()
+    try:
+        addr = ipaddress.ip_address(remote)
+        if addr.is_loopback or addr.is_private:
+            xff = str(request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if xff:
+                return xff
+    except ValueError:
+        pass
+    return remote
 
 try:
     from tool import get_git_path
@@ -446,19 +558,48 @@ def _disable_cache(response):
 
 
 @app.before_request
-def guard_high_privilege_with_default_creds():
-    """若仍使用默认密码 eridanus，后端直接锁定 WebQQ 高权限接口，防止暴露公网被直接调用。"""
-    if request.path.startswith("/api/webqq/") and _is_default_credentials():
+def guard_cors_and_high_privilege():
+    """处理受控 CORS 预检、跨站写请求防护，并在默认密码下锁定 WebQQ / CLI 高权限接口。"""
+    origin = (request.headers.get("Origin") or "").strip()
+    if request.method == "OPTIONS":
+        if not origin or _is_allowed_origin(origin):
+            return make_response("", 204)
+        if request.path.startswith("/live2dchat/") and (origin == "file://" or origin.startswith("file://")):
+            return make_response("", 204)
+        return make_response("", 403)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS") and request.path.startswith("/api/"):
+        sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch_site == "cross-site" and (not origin or not _is_allowed_origin(origin)):
+            return jsonify({"error": "Cross-site request blocked"}), 403
+
+    """若仍使用默认密码 eridanus，后端直接锁定 WebQQ / CLI 工作台高权限接口，防止暴露公网被直接调用。"""
+    if (request.path.startswith("/api/webqq/") or request.path.startswith("/api/cli/")) and _is_default_credentials():
         return jsonify({
-            "error": "检测到当前仍在使用默认 WebUI 密码，出于安全保护已暂停 WebQQ 接口，请先修改账户密码",
+            "error": "检测到当前仍在使用默认 WebUI 密码，出于安全保护已暂停 WebQQ / CLI 高权限接口，请先修改账户密码",
             "code": "DEFAULT_CREDENTIALS_BLOCKED",
         }), 428
 
 
 @app.after_request
 def set_cache_headers(response):
-    """为静态资源与仓库字体设置长期缓存，同时排除动态 API 和入口页面。"""
+    """应用受控 CORS 响应头、防 MIME 嗅探头，以及静态资源/动态 API 缓存策略。"""
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        if _is_allowed_origin(origin):
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Auth-Token, X-Live2D-Token"
+            response.headers.add("Vary", "Origin")
+        elif request.path.startswith("/live2dchat/") and (origin == "file://" or origin.startswith("file://")):
+            response.headers["Access-Control-Allow-Origin"] = "*"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization, X-Auth-Token, X-Live2D-Token"
+
     path = request.path
+    if path.startswith("/api/"):
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
     if path.startswith("/api/fonts/"):
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         response.headers.pop("Pragma", None)
@@ -667,19 +808,51 @@ def pull_eridanus():
     return jsonify({"message": "success"})
 
 
+_SAFE_GIT_URL_RE = re.compile(
+    r"^https://[A-Za-z0-9._-]+(?::\d+)?(?:/[A-Za-z0-9._~/%+-]+)+(?:\.git)?$"
+)
+
+
+def _is_valid_clone_source(source_url: str) -> bool:
+    s = str(source_url or "").strip()
+    if not s or s.startswith("-") or any(ch.isspace() for ch in s):
+        return False
+    if s in REPO_SOURCES:
+        return True
+    if ".." in s or any(ch in s for ch in (";", "|", "&", "`", "$", "<", ">", "'", '"', "\\", "\n", "\r", "\x00")):
+        return False
+    return bool(_SAFE_GIT_URL_RE.match(s))
+
+
 @app.route("/api/clone", methods=["POST"])
 @auth
 def clone_source():
-    data = request.get_json()
-    source_url = data.get("source")
+    data = request.get_json(silent=True) or {}
+    source_url = str(data.get("source") or "").strip()
 
     if not source_url:
-        return jsonify({"error": "Missing source URL"})
+        return jsonify({"error": "Missing source URL"}), 400
+    if not _is_valid_clone_source(source_url):
+        return jsonify({"error": "非法或不受信任的仓库地址"}), 400
     if os.path.exists("Eridanus"):
-        return jsonify({"error": "Eridanus already exists。请删除现有Eridanus后再尝试克隆"})
+        return jsonify({"error": "Eridanus already exists。请删除现有Eridanus后再尝试克隆"}), 400
 
     logger.server(f"开始克隆: {source_url}")
-    os.system(f"{git_path} clone --depth 1 {source_url}")
+    try:
+        proc = subprocess.run(
+            [git_path, "clone", "--depth", "1", "--", source_url],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "git clone failed").strip()[:400]
+            return jsonify({"error": f"克隆失败: {err_msg}"}), 500
+    except subprocess.TimeoutExpired:
+        return jsonify({"error": "克隆超时，请检查网络连接或更换镜像源"}), 504
+    except Exception as e:
+        return jsonify({"error": f"克隆执行异常: {e}"}), 500
 
     return jsonify({"message": f"开始部署 {source_url}"})
 
@@ -689,25 +862,62 @@ def clone_source():
 def login():
     global auth_info
     global auth_duration
-    data = request.get_json()
-    # 不能给用户看
-    # logger.server(data)
-    if data["account"] == user_info["account"] and data["password"] == user_info["password"]:
-        logger.server(f"WebUI登录 - {request.remote_addr}")
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid payload"}), 400
+
+    client_ip = _get_login_client_ip()
+    now = time.time()
+    with _login_rate_lock:
+        recent = [t for t in _login_failures.get(client_ip, []) if now - t < _LOGIN_WINDOW_SECONDS]
+        if recent:
+            _login_failures[client_ip] = recent
+        else:
+            _login_failures.pop(client_ip, None)
+        if len(recent) >= _LOGIN_MAX_ATTEMPTS:
+            retry_after = max(1, int(_LOGIN_WINDOW_SECONDS - (now - recent[0])))
+            logger.warning(f"WebUI登录触发频控封禁 - {client_ip} (剩余 {retry_after}s)")
+            resp = make_response(jsonify({"error": f"登录失败次数过多，请 {retry_after} 秒后再试"}), 429)
+            resp.headers["Retry-After"] = str(retry_after)
+            return resp
+
+    recv_account = str(data.get("account") or "")
+    recv_password = str(data.get("password") or "")
+    acc_ok = hmac.compare_digest(recv_account.encode("utf-8"), str(user_info.get("account") or "").encode("utf-8"))
+    pwd_ok = hmac.compare_digest(recv_password.encode("utf-8"), str(user_info.get("password") or "").encode("utf-8"))
+
+    if acc_ok and pwd_ok:
+        with _login_rate_lock:
+            _login_failures.pop(client_ip, None)
+        logger.server(f"WebUI登录 - {client_ip}")
         auth_token = Fernet.generate_key().decode()  # 生成token
         auth_expires = int(time.time() + auth_duration)  # 生成过期时间
         auth_info[auth_token] = auth_expires  # 加入字典
         _save_auth_sessions()
+        is_secure = (
+            request.is_secure
+            or str(request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() == "https"
+        )
         resp = make_response(jsonify({
             "message": "登录成功",
             "auth_token": auth_token,
             "must_change_password": _is_default_credentials(),
         }))
-        resp.set_cookie("auth_token", auth_token)
-        resp.set_cookie("auth_expires", str(auth_expires))
+        resp.set_cookie("auth_token", auth_token, httponly=True, samesite="Lax", secure=is_secure, path="/")
+        resp.set_cookie("auth_expires", str(auth_expires), samesite="Lax", secure=is_secure, path="/")
         return resp
     else:
-        logger.error(f"WebUI登录失败 - {request.remote_addr}")
+        with _login_rate_lock:
+            _login_failures.setdefault(client_ip, []).append(now)
+            if len(_login_failures) > 2048:
+                cutoff = now - _LOGIN_WINDOW_SECONDS
+                for k in list(_login_failures.keys()):
+                    kept = [t for t in _login_failures[k] if t >= cutoff]
+                    if kept:
+                        _login_failures[k] = kept
+                    else:
+                        _login_failures.pop(k, None)
+        logger.error(f"WebUI登录失败 - {client_ip}")
         return jsonify({"error": "Failed"})
 
 
@@ -721,10 +931,13 @@ def logout():
             del auth_info[recv_token]
             _save_auth_sessions()
             resp = make_response(jsonify({"message": "退出登录成功"}))
-            resp.delete_cookie("auth_token")
-            resp.delete_cookie("auth_expires")
+            resp.delete_cookie("auth_token", path="/", samesite="Lax")
+            resp.delete_cookie("auth_expires", path="/", samesite="Lax")
             return resp
-        return jsonify({"error": "登录信息无效"})
+        resp = make_response(jsonify({"error": "登录信息无效"}))
+        resp.delete_cookie("auth_token", path="/", samesite="Lax")
+        resp.delete_cookie("auth_expires", path="/", samesite="Lax")
+        return resp
     except Exception:
         return jsonify({"error": "登录信息无效"})
 
@@ -834,29 +1047,38 @@ def mod_user():
 def diagnosis():
     """日志"""
     try:
+        logs_dir = os.path.realpath(os.path.join(BASE_DIR, "..", "log"))
         if request.method == "GET":
-            # 返回 ../log 目录下的文件列表
-            logs_dir = os.path.join(BASE_DIR, "..", "log")
+            if not os.path.isdir(logs_dir):
+                return jsonify({"files": []})
             files = [f for f in os.listdir(logs_dir) if os.path.isfile(os.path.join(logs_dir, f))]
             return jsonify({"files": files})
         elif request.method == "POST":
-            # 获取json字段中{"file":"filename.log"}的文件名称，并返回文件
-            data = request.get_json()
-            filename = data.get("file")
-            logs_dir = os.path.join(BASE_DIR, "..", "log")
-            file_path = os.path.join(logs_dir, filename)
-            # 确保文件在 log 目录下，防止路径遍历攻击
-            if not os.path.abspath(file_path).startswith(os.path.abspath(logs_dir)):
-                return jsonify({"error": "Invalid file path"})
-            if not os.path.exists(file_path):
-                return jsonify({"error": "File not found"})
-            # 检查文件大小，如果大于特定值返回错误
+            data = request.get_json(silent=True) or {}
+            filename = str(data.get("file") or "").strip()
+            if (
+                not filename
+                or "\x00" in filename
+                or "/" in filename
+                or "\\" in filename
+                or ".." in filename
+                or os.path.basename(filename) != filename
+            ):
+                return jsonify({"error": "Invalid file path"}), 400
+            file_path = os.path.realpath(os.path.join(logs_dir, filename))
+            try:
+                if os.path.commonpath([file_path, logs_dir]) != logs_dir or file_path == logs_dir:
+                    return jsonify({"error": "Invalid file path"}), 400
+            except ValueError:
+                return jsonify({"error": "Invalid file path"}), 400
+            if not os.path.isfile(file_path):
+                return jsonify({"error": "File not found"}), 404
             file_size = os.path.getsize(file_path)
             if file_size > 30 * 1024 * 1024:  # 30MB
-                return jsonify({"error": f"日志文件过大: {file_size / 1024 / 1024:.2f} MB"})
+                return jsonify({"error": f"日志文件过大: {file_size / 1024 / 1024:.2f} MB"}), 413
             return send_file(file_path)
     except Exception as e:
-        return jsonify({"error": str(e)})
+        return jsonify({"error": str(e)}), 500
 
 
 
@@ -917,60 +1139,104 @@ def basic_info():
     except Exception as e:
         return jsonify({"error": f"获取基本信息失败: {e}"})
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))  # 普通运行环境
-
 UPLOAD_FOLDER = os.path.join(BASE_DIR, "chat_files")
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)  # 确保目录存在
-ALLOWED_EXTENSIONS = {'gif', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'tif', 'tiff' , 'heif', 'ico' , 'heic' , 'svg' , 'avif' , 'jfif', 'zip'}
+ALLOWED_EXTENSIONS = {
+    'gif', 'png', 'jpg', 'jpeg', 'bmp', 'webp', 'tif', 'tiff', 'heif', 'ico',
+    'heic', 'avif', 'jfif', 'zip', 'mp3', 'wav', 'ogg', 'm4a', 'mp4', 'webm',
+    'pdf', 'txt', 'md',
+}
+ALLOWED_MEDIA_EXTENSIONS = {
+    '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.ico', '.avif', '.jfif',
+}
+ALLOWED_CHAT_MEDIA_SERVE_EXTS = ALLOWED_MEDIA_EXTENSIONS | {
+    '.tif', '.tiff', '.heif', '.heic', '.mp3', '.wav', '.ogg', '.m4a', '.mp4', '.webm', '.silk', '.amr',
+}
+_CHAT_FILE_ALLOWED_EXTS = ALLOWED_CHAT_MEDIA_SERVE_EXTS | {
+    '.flac', '.aac', '.opus', '.mov', '.mkv', '.avi', '.txt', '.md', '.pdf', '.zip', '.7z', '.tar', '.gz', '.image',
+}
+_CHAT_FILE_INLINE_EXTS = ALLOWED_CHAT_MEDIA_SERVE_EXTS | {'.flac', '.aac', '.opus', '.mov', '.mkv', '.avi'}
+_CHAT_FILE_BLOCKED_EXTS = {
+    '.yaml', '.yml', '.json', '.db', '.sqlite', '.sqlite3', '.db-wal', '.db-shm',
+    '.py', '.pyc', '.sh', '.bash', '.bat', '.cmd', '.ps1', '.exe', '.dll', '.so',
+    '.env', '.ini', '.cfg', '.conf', '.toml', '.key', '.pem', '.crt', '.p12', '.pfx',
+    '.html', '.htm', '.js', '.mjs', '.svg',
+}
+_MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+_MAX_ANDROID_IMAGE_BYTES = 20 * 1024 * 1024
+
+
+def _sanitize_upload_filename(raw_name: str) -> str:
+    """剥离路径分隔符并清洗非法字符，防止目录穿越与隐藏文件写入。"""
+    s = str(raw_name or "").replace("\x00", "").strip()
+    if not s:
+        return ""
+    base = re.split(r"[/\\]", s)[-1].strip()
+    base = os.path.basename(base)
+    if not base or base in {".", ".."} or base.startswith("."):
+        return ""
+    safe = re.sub(r"[^\w\-. \u4e00-\u9fff]+", "_", base).strip(" .")
+    if not safe or safe in {".", ".."}:
+        return ""
+    return safe[:180]
+
+
 def allowed_file(filename):
     return '.' in filename and \
         filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
 
+
 def gen_file_name(filename):
     """
-    如果文件存在，加后缀重命名。
+    如果文件存在，加后缀重命名（强制仅保留安全文件名，禁止目录穿越）。
     """
+    safe = _sanitize_upload_filename(filename) or "file"
+    base_name, extension = os.path.splitext(safe)
+    candidate = safe
     i = 1
-    # print(filename)
-    while os.path.exists(os.path.join(UPLOAD_FOLDER, filename)):
-        name, extension = os.path.splitext(filename)
-        name = str(name).rstrip(f"_{i-1}")
-        filename = '%s_%s%s' % (name, str(i), extension)
+    while os.path.exists(os.path.join(UPLOAD_FOLDER, candidate)):
+        candidate = f"{base_name}_{i}{extension}"
         i += 1
-    # print(filename)
-    return filename
+    return candidate
+
 
 #上传文件
 @app.route("/api/chat/uploadFile", methods=["POST"])
 @auth
 def upload_file():
     try:
-        files = request.files['file']
-        if files:
-            filename = gen_file_name(files.filename)
-            mime_type = files.content_type
+        files = request.files.get('file')
+        if not files or not files.filename:
+            return jsonify({"error": "未提供有效文件"}), 400
 
-            # if not allowed_file(files.filename):
-            #     return jsonify({"files": [{"error": "不支持的文件格式"}]})
-            # else:
-                # save file to disk
-            uploaded_file_path = os.path.join(UPLOAD_FOLDER, filename)
-            files.save(uploaded_file_path)
+        safe_orig = _sanitize_upload_filename(files.filename)
+        if not safe_orig or not allowed_file(safe_orig):
+            return jsonify({"error": "不支持的文件格式", "files": [{"error": "不支持的文件格式"}]}), 400
 
-                # size = os.path.getsize(uploaded_file_path)
+        if request.content_length and request.content_length > _MAX_UPLOAD_BYTES:
+            return jsonify({"error": "文件体积超出限制（最大 50MB）"}), 413
 
-            return jsonify({"files": [{
-                        "name": filename,
-                        "type": mime_type,
-                        # "size": size,
-                        "path": "file://"+uploaded_file_path}]})
+        filename = gen_file_name(safe_orig)
+        mime_type = files.content_type
+        upload_root = os.path.realpath(UPLOAD_FOLDER)
+        uploaded_file_path = os.path.realpath(os.path.join(upload_root, filename))
+        if os.path.commonpath([uploaded_file_path, upload_root]) != upload_root:
+            return jsonify({"error": "非法文件路径"}), 400
+
+        files.save(uploaded_file_path)
+
+        return jsonify({"files": [{
+                    "name": filename,
+                    "type": mime_type,
+                    "path": "file://" + uploaded_file_path}]})
     except Exception as e:
-        return jsonify({"error": str(e)})
+        return jsonify({"error": str(e)}), 500
+
 
 def _resolve_chat_file_path(raw_path: str) -> str:
-    """规范化 WebUI/Live2D 聊天文件路径，并限制仅允许访问仓库目录、上传目录或系统临时目录内的文件。"""
+    """规范化 WebUI/Live2D 聊天文件路径，仅允许访问上传/媒体缓存/临时目录内的安全文件，严禁读取源码、配置与数据库。"""
     p = str(raw_path or "").strip()
-    if not p:
+    if not p or "\x00" in p:
         return ""
     if p.startswith("file://"):
         parsed = urllib.parse.urlsplit(p)
@@ -982,16 +1248,29 @@ def _resolve_chat_file_path(raw_path: str) -> str:
             p = raw_unquoted
             if os.name == "nt" and len(p) >= 3 and p[0] == "/" and p[2] == ":":
                 p = p[1:]
-    repo_root = os.path.abspath(os.path.join(BASE_DIR, ".."))
-    cand = os.path.abspath(p if os.path.isabs(p) else os.path.join(repo_root, p))
+    repo_root = os.path.realpath(os.path.join(BASE_DIR, ".."))
+    cand = os.path.realpath(p if os.path.isabs(p) else os.path.join(repo_root, p))
+
+    ext = os.path.splitext(cand)[1].lower()
+    if ext in _CHAT_FILE_BLOCKED_EXTS or ext not in _CHAT_FILE_ALLOWED_EXTS:
+        return ""
+
     allowed_roots = [
-        os.path.abspath(UPLOAD_FOLDER),
-        repo_root,
-        os.path.abspath(tempfile.gettempdir()),
+        os.path.realpath(UPLOAD_FOLDER),
+        os.path.realpath(os.path.join(repo_root, "chat_files")),
+        os.path.realpath(os.path.join(repo_root, "temp")),
+        os.path.realpath(os.path.join(repo_root, "data", "pictures")),
+        os.path.realpath(os.path.join(repo_root, "data", "voice")),
+        os.path.realpath(os.path.join(repo_root, "data", "video")),
+        os.path.realpath(os.path.join(repo_root, "data", "audio")),
+        os.path.realpath(os.path.join(repo_root, "data", "media")),
+        os.path.realpath(os.path.join(repo_root, "data", "cache")),
+        os.path.realpath(os.path.join(repo_root, "data", "temp")),
+        os.path.realpath(tempfile.gettempdir()),
     ]
     for root in allowed_roots:
         try:
-            if os.path.commonpath([cand, root]) == root:
+            if os.path.commonpath([cand, root]) == root and cand != root:
                 return cand
         except ValueError:
             continue
@@ -1006,55 +1285,117 @@ def get_file():
         origin_file_path = request.args.get("path", "")
         file_name = request.args.get("name", "")
         as_att = request.args.get("download", "") in {"1", "true", "yes"}
+        upload_abs = os.path.realpath(UPLOAD_FOLDER)
+
+        def _send_safe_file(fpath: str, dl_name: str):
+            ext = os.path.splitext(fpath)[1].lower()
+            if ext in _CHAT_FILE_BLOCKED_EXTS or ext not in _CHAT_FILE_ALLOWED_EXTS:
+                return jsonify({"error": "File type not allowed"}), 403
+            force_att = as_att or (ext not in _CHAT_FILE_INLINE_EXTS)
+            return send_file(fpath, as_attachment=force_att, download_name=os.path.basename(dl_name) or os.path.basename(fpath))
+
         if origin_file_path:
-            # 1. 先查已归档映射（兼容历史 file:// 键与规范化路径）
+            # 1. 先查已归档映射（兼容历史 file:// 键与规范化路径，同时校验路径与扩展名安全边界）
             stored_name = asyncio.run(get_file_storage(origin_file_path))
             if stored_name:
-                stored_path = os.path.join(UPLOAD_FOLDER, stored_name)
-                if os.path.isfile(stored_path):
-                    return send_file(stored_path, as_attachment=as_att, download_name=file_name or stored_name)
+                safe_stored = os.path.basename(str(stored_name))
+                stored_path = os.path.realpath(os.path.join(upload_abs, safe_stored))
+                try:
+                    in_upload = os.path.commonpath([stored_path, upload_abs]) == upload_abs and stored_path != upload_abs
+                except ValueError:
+                    in_upload = False
+                if in_upload and os.path.isfile(stored_path):
+                    return _send_safe_file(stored_path, file_name or safe_stored)
 
             # 2. 解析并校验路径安全边界，归档到 UPLOAD_FOLDER（保留原缓存文件以防并发/重复下载失败）
             resolved_path = _resolve_chat_file_path(origin_file_path)
             if not resolved_path or not os.path.isfile(resolved_path):
                 return jsonify({"error": "File not found or access denied"}), 404
 
-            upload_abs = os.path.abspath(UPLOAD_FOLDER)
-            if os.path.commonpath([resolved_path, upload_abs]) == upload_abs:
-                saved_name = os.path.basename(resolved_path)
-                return send_file(resolved_path, as_attachment=as_att, download_name=file_name or saved_name)
+            try:
+                if os.path.commonpath([resolved_path, upload_abs]) == upload_abs:
+                    saved_name = os.path.basename(resolved_path)
+                    return _send_safe_file(resolved_path, file_name or saved_name)
+            except ValueError:
+                pass
 
-            base_name = os.path.basename(file_name or resolved_path) or "download"
+            base_name = _sanitize_upload_filename(file_name or os.path.basename(resolved_path)) or "download.bin"
+            # 确保落盘后缀与源文件一致，防止伪造危险扩展名
+            src_ext = os.path.splitext(resolved_path)[1].lower()
+            if os.path.splitext(base_name)[1].lower() != src_ext:
+                base_name = os.path.splitext(base_name)[0] + src_ext
             saved_name = gen_file_name(base_name)
-            dest_path = os.path.join(UPLOAD_FOLDER, saved_name)
+            dest_path = os.path.realpath(os.path.join(upload_abs, saved_name))
+            if os.path.commonpath([dest_path, upload_abs]) != upload_abs:
+                return jsonify({"error": "Access denied"}), 403
             shutil.copy2(resolved_path, dest_path)
             asyncio.run(update_file_storage(origin_file_path, saved_name))
-            return send_file(dest_path, as_attachment=as_att, download_name=file_name or base_name)
+            return _send_safe_file(dest_path, file_name or base_name)
 
         if file_name:
-            safe_name = os.path.basename(file_name)
-            direct_path = os.path.join(UPLOAD_FOLDER, safe_name)
-            if os.path.isfile(direct_path):
-                return send_file(direct_path, as_attachment=as_att, download_name=safe_name)
+            safe_name = _sanitize_upload_filename(file_name)
+            if not safe_name:
+                return jsonify({"error": "Invalid file name"}), 400
+            direct_path = os.path.realpath(os.path.join(upload_abs, safe_name))
+            try:
+                in_upload = os.path.commonpath([direct_path, upload_abs]) == upload_abs and direct_path != upload_abs
+            except ValueError:
+                in_upload = False
+            if in_upload and os.path.isfile(direct_path):
+                return _send_safe_file(direct_path, safe_name)
+            return jsonify({"error": "File not found"}), 404
         return jsonify({"error": "Missing file path or name"}), 400
     except Exception as e:
         return jsonify({"error": str(e)}), 500
+
+_MUSIC_CARD_ALLOWED_FIELDS = {
+    "type", "id", "name", "n", "msg", "br", "num",
+    "url", "audio", "title", "content", "image", "singer",
+}
+
 
 # 获取音乐卡片，如果能解决前端请求不发options就不用这个。
 @app.route("/api/chat/music", methods=["POST"])
 @auth
 def get_music():
     try:
+        raw = request.get_json(silent=True)
+        if not isinstance(raw, dict):
+            return jsonify({"error": "无效的请求体，需要 JSON 对象"}), 400
+
+        payload = {}
+        for k, v in raw.items():
+            if k not in _MUSIC_CARD_ALLOWED_FIELDS:
+                continue
+            if v is None:
+                continue
+            if isinstance(v, (bool, int, float)):
+                payload[k] = v
+            elif isinstance(v, str):
+                if len(v) > 512:
+                    return jsonify({"error": f"字段 {k} 过长"}), 400
+                payload[k] = v
+            else:
+                return jsonify({"error": f"字段 {k} 类型无效"}), 400
+
+        if not payload:
+            return jsonify({"error": "缺少有效的音乐查询参数"}), 400
+
         response = httpx.post(
-            "https://ss.xingzhige.com/music_card/card", #赞美源神
-            json = request.json
+            "https://ss.xingzhige.com/music_card/card",  # 赞美源神
+            json=payload,
+            timeout=15.0,
         )
-        # 解析返回的JSON数据
+        response.raise_for_status()
         result = response.json()
-        music_data = result['meta']['music']
+        if not isinstance(result, dict) or not isinstance(result.get("meta"), dict) or "music" not in result["meta"]:
+            return jsonify({"error": "上游音乐接口返回格式异常"}), 502
+        music_data = result["meta"]["music"]
         return jsonify(music_data)
+    except httpx.TimeoutException:
+        return jsonify({"error": "音乐卡片上游请求超时"}), 504
     except Exception as e:
-        return jsonify({"error": f"请求时出错: {str(e)}"})
+        return jsonify({"error": f"请求时出错: {str(e)}"}), 502
 
 # 获取聊天历史记录
 @app.route("/api/chat/get_history", methods=["GET"])
@@ -1191,45 +1532,95 @@ def export_yaml():
 @app.route("/api/tools/import_yaml", methods=["POST"])
 @auth
 def import_yaml():
+    extract_path = os.path.realpath(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    target_root = os.path.realpath(os.path.join(extract_path, "old_yamls"))
+    extracted_dir = False
     try:
-        # 获取传入的文件名
-        data = request.get_json()
-        zip_filename = data.get("file")
-        
-        if not zip_filename:
-            return jsonify({"error": "文件名不能为空"})
-        
-        # 检查文件是否存在
-        zip_filepath = os.path.join(UPLOAD_FOLDER, zip_filename)
-        if not os.path.exists(zip_filepath):
-            return jsonify({"error": "文件不存在"})
-        
-        # 解压文件到上一级目录
-        extract_path = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        data = request.get_json(silent=True) or {}
+        raw_zip_name = str(data.get("file") or "").strip()
+
+        if (
+            not raw_zip_name
+            or "\x00" in raw_zip_name
+            or "/" in raw_zip_name
+            or "\\" in raw_zip_name
+            or ".." in raw_zip_name
+            or os.path.basename(raw_zip_name) != raw_zip_name
+            or not raw_zip_name.lower().endswith(".zip")
+        ):
+            return jsonify({"error": "非法压缩包文件名"}), 400
+
+        upload_root = os.path.realpath(UPLOAD_FOLDER)
+        zip_filepath = os.path.realpath(os.path.join(upload_root, raw_zip_name))
+        if os.path.commonpath([zip_filepath, upload_root]) != upload_root or not os.path.isfile(zip_filepath):
+            return jsonify({"error": "文件不存在或路径非法"}), 404
+
         with zipfile.ZipFile(zip_filepath, 'r') as zip_ref:
-            # 获取压缩包内所有文件和文件夹的路径
-            namelist = zip_ref.namelist()
-            logger.server(f"压缩包内文件和文件夹路径: {namelist}")
-            # 检查根目录是否只有一个文件夹，且仅为 old_yamls
-            root_items = {item.split('/')[0] for item in namelist if item.split('/')[0]}
-            if len(root_items) == 1 and 'old_yamls' in root_items:
-                zip_ref.extractall(extract_path)
-            else:
-                raise ValueError("压缩包目录有误")
-        
+            infos = zip_ref.infolist()
+            if not infos or len(infos) > 1000:
+                raise ValueError("压缩包条目数量异常")
+
+            total_uncompressed = 0
+            validated_members = []
+            for info in infos:
+                # 拒绝符号链接
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    raise ValueError(f"压缩包包含不安全的符号链接: {info.filename}")
+
+                member_norm = info.filename.replace("\\", "/")
+                if member_norm.startswith("/") or os.path.isabs(info.filename):
+                    raise ValueError(f"压缩包包含非法绝对路径: {info.filename}")
+
+                parts = [p for p in member_norm.split("/") if p]
+                if not parts or parts[0] != "old_yamls" or any(p in {".", ".."} or ":" in p for p in parts):
+                    raise ValueError(f"压缩包路径越界或目录结构有误: {info.filename}")
+
+                dest = os.path.realpath(os.path.join(extract_path, *parts))
+                if os.path.commonpath([dest, target_root]) != target_root:
+                    raise ValueError(f"压缩包包含 Zip Slip 路径穿越: {info.filename}")
+
+                if not info.is_dir():
+                    fname = parts[-1].lower()
+                    if not (fname.endswith((".yaml", ".yml")) or fname == "function_control.json"):
+                        raise ValueError(f"压缩包包含不允许的文件类型: {info.filename}")
+                    total_uncompressed += max(0, int(info.file_size or 0))
+                    if total_uncompressed > 50 * 1024 * 1024:
+                        raise ValueError("压缩包解压体积超出限制（最大 50MB）")
+
+                validated_members.append((info, dest))
+
+            # 全部校验通过后，逐个流式写入，严禁使用 extractall
+            if os.path.exists(target_root):
+                shutil.rmtree(target_root)
+            os.makedirs(target_root, exist_ok=True)
+            extracted_dir = True
+
+            for info, dest in validated_members:
+                if info.is_dir():
+                    os.makedirs(dest, exist_ok=True)
+                else:
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    with zip_ref.open(info, "r") as src, open(dest, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+
         # 导入tool.py中的import_yaml函数
         sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from tool import import_yaml as import_yaml_func
-        
+
         # 调用导入函数
         import_yaml_func()
-        
-        # 删除解压后的文件夹
-        shutil.rmtree("old_yamls")
-        
+
         return jsonify({"message": "导入成功"})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     except Exception as e:
-        return jsonify({"error": str(e)})
+        return jsonify({"error": str(e)}), 500
+    finally:
+        if extracted_dir and os.path.isdir(target_root):
+            try:
+                shutil.rmtree(target_root)
+            except Exception:
+                pass
 
 # 首页入口交给 React 前端处理
 @app.route("/", methods=["GET"])
@@ -1309,41 +1700,16 @@ def cache_local_image_for_remote(img_path_or_url):
     if clean_str.startswith("http://") or clean_str.startswith("https://") or clean_str.startswith("base64://"):
         return clean_str
 
-    s = clean_str
-    if s.startswith("file:///"):
-        s = s[8:]
-    elif s.startswith("file://"):
-        s = s[7:]
-
-    try:
-        s = urllib.parse.unquote(s)
-    except Exception:
-        pass
-
-    if len(s) >= 3 and s[0] == '/' and s[2] == ':':
-        s = s[1:]
-    elif len(s) >= 2 and s[0] == '\\' and s[2] == ':':
-        s = s[1:]
-
-    local_path = os.path.normpath(s)
-    candidate_paths = [local_path]
-    if not os.path.isabs(local_path):
-        candidate_paths.append(os.path.normpath(os.path.join(os.path.dirname(BASE_DIR), local_path)))
-        candidate_paths.append(os.path.normpath(os.path.join(BASE_DIR, local_path)))
-
-    resolved_path = None
-    for cp in candidate_paths:
-        if os.path.isfile(cp):
-            resolved_path = cp
-            break
-
-    if resolved_path:
+    resolved_path = _resolve_chat_file_path(clean_str)
+    if resolved_path and os.path.isfile(resolved_path):
         try:
-            ext = os.path.splitext(resolved_path)[1]
-            if not ext:
-                ext = ".jpg"
+            ext = os.path.splitext(resolved_path)[1].lower()
+            if ext not in ALLOWED_MEDIA_EXTENSIONS:
+                return clean_str
             with open(resolved_path, "rb") as rf:
-                file_bytes = rf.read()
+                file_bytes = rf.read(_MAX_ANDROID_IMAGE_BYTES + 1)
+            if len(file_bytes) > _MAX_ANDROID_IMAGE_BYTES:
+                return clean_str
             fmd5 = hashlib.md5(file_bytes).hexdigest()[:16]
             dest_name = f"cached_{fmd5}{ext}"
             dest_path = os.path.join(UPLOAD_FOLDER, dest_name)
@@ -1352,7 +1718,7 @@ def cache_local_image_for_remote(img_path_or_url):
                     wf.write(file_bytes)
             return f"/api/chat/media/{dest_name}"
         except Exception as e:
-            logger.warning(f"[cache_local_image] ???????? {resolved_path}: {e}")
+            logger.warning(f"[cache_local_image] 缓存本地图片失败 {resolved_path}: {e}")
             return clean_str
     return clean_str
 
@@ -1410,75 +1776,90 @@ def extract_onebot_images(message):
 def get_webui_auth_token():
     """读取 basic_config.yaml 中的 webui.auth_token 鉴权密钥"""
     try:
-        cfg_path = os.path.join(os.path.dirname(BASE_DIR), "run", "common_config", "basic_config.yaml")
-        if not os.path.exists(cfg_path):
-            cfg_path = os.path.join(BASE_DIR, "run", "common_config", "basic_config.yaml")
-        if os.path.exists(cfg_path):
-            with open(cfg_path, 'r', encoding='utf-8') as f:
-                yaml_loader = YAML(typ='safe')
-                cfg = yaml_loader.load(f)
-                if isinstance(cfg, dict):
-                    webui_cfg = cfg.get("webui", {})
-                    if isinstance(webui_cfg, dict):
-                        return str(webui_cfg.get("auth_token", "")).strip()
+        webui_cfg = _read_basic_config_dict().get("webui") or {}
+        if isinstance(webui_cfg, dict):
+            return str(webui_cfg.get("auth_token", "")).strip()
     except Exception as e:
         logger.warning(f"[Auth] 读取 WebUI auth_token 异常: {e}")
     return ""
 
+
 def verify_external_request_auth():
     """
-    检查外部请求鉴权：
-    1. 若未设置 auth_token，则放行
-    2. 若客户端来自本机(127.0.0.1, ::1)，放行
-    3. 若外部访问，支持从 Header (X-Auth-Token/Authorization), Query (auth_token/token), 
-       或者 JSON Body (auth_token) 中读取 token 并比对。
+    严格检查外部请求鉴权（供 /api/android/* 与 /api/chat/media/* 使用）：
+    1. 若携带有效且匹配的 basic_config.yaml webui.auth_token（常量时间比对），放行
+    2. 若携带未过期的 WebUI 登录会话 auth_token（Header / Query / Cookie / JSON），放行
+    3. 若未携带任何 Token，仅放行无反代转发且非跨站来源的本机回环直连请求；
+       当 auth_token 为空时，绝不放行来自公网/外部 IP 的无鉴权访问！
     """
     configured_token = get_webui_auth_token()
-    if not configured_token:
-        return True, ""
 
-    client_ip = request.remote_addr or ""
-    # 如果没有走反代直接来自本机
-    is_local = (client_ip in ['127.0.0.1', '::1', 'localhost'] or client_ip.startswith('127.'))
-    # 注意：如果经过了反向代理 (例如 frp/nginx/caddy)，用户可能从外网访问
-    # 因此如果有 X-Forwarded-For 且不全是 127.0.0.1，或者外部域名访问，必须严密校验 token
-    forwarded_for = request.headers.get("X-Forwarded-For", "").strip()
-    if forwarded_for and not all(ip.strip() in ['127.0.0.1', '::1', 'localhost'] for ip in forwarded_for.split(',')):
-        is_local = False
-
-    # 获取请求传入的 token
+    auth_hdr = str(request.headers.get("Authorization") or "").strip()
+    bearer_tok = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
     recv_token = (
-        request.headers.get("X-Auth-Token", "") or
-        request.headers.get("Authorization", "").replace("Bearer ", "") or
-        request.args.get("auth_token", "") or
-        request.args.get("token", "")
-    ).strip()
+        str(request.headers.get("X-Auth-Token") or "").strip()
+        or bearer_tok
+        or str(request.args.get("auth_token") or "").strip()
+        or str(request.args.get("token") or "").strip()
+        or str(request.cookies.get("auth_token") or "").strip()
+    )
+    if recv_token in {"null", "undefined"}:
+        recv_token = ""
 
     if not recv_token and request.is_json:
         data = request.get_json(silent=True) or {}
-        recv_token = str(data.get("auth_token", "")).strip()
+        if isinstance(data, dict):
+            recv_token = str(data.get("auth_token", "")).strip()
 
-    # 检查是否匹配配置的 token
-    if recv_token == configured_token:
+    if configured_token and recv_token and hmac.compare_digest(recv_token.encode("utf-8"), configured_token.encode("utf-8")):
         return True, ""
 
-    # 检查是否是 WebUI 登录会话中的合法 token
-    if recv_token in auth_info and auth_info[recv_token] > int(time.time()):
+    if recv_token and auth_info.get(recv_token, 0) > int(time.time()):
         return True, ""
 
-    # 如果完全是本地且没有携带外部代理来源，允许本地开发环境访问
-    if is_local and not forwarded_for and not recv_token:
-        return True, ""
+    if recv_token:
+        return False, "鉴权失败：访问 Token 无效或已过期 (Invalid Auth Token)"
 
+    if _is_direct_loopback_request():
+        origin = (request.headers.get("Origin") or "").strip()
+        if not origin or _is_allowed_origin(origin):
+            return True, ""
+
+    if not configured_token:
+        return False, "鉴权失败：外部访问必须先在 basic_config.yaml 配置 webui.auth_token 或携带已登录的 WebUI 会话 Token"
     return False, "鉴权失败：缺少有效或匹配的访问 Token (Invalid Auth Token)"
+
 
 @app.route("/api/chat/media/<path:filename>", methods=["GET"])
 def get_chat_media_file(filename):
-    """直接访问 chat_files 中的图片文件，供 Android App 跨设备加载"""
+    """受鉴权保护地访问 chat_files 中的安全媒体文件，供 Android App / WebUI 跨设备加载"""
+    auth_ok, auth_msg = verify_external_request_auth()
+    if not auth_ok:
+        return jsonify({"error": auth_msg}), 401
     try:
-        return send_from_directory(UPLOAD_FOLDER, filename)
+        raw_name = str(filename or "").strip()
+        if (
+            not raw_name
+            or "\x00" in raw_name
+            or "/" in raw_name
+            or "\\" in raw_name
+            or ".." in raw_name
+            or os.path.basename(raw_name) != raw_name
+        ):
+            return jsonify({"error": "Invalid filename"}), 400
+
+        ext = os.path.splitext(raw_name)[1].lower()
+        if ext in _CHAT_FILE_BLOCKED_EXTS or ext not in ALLOWED_CHAT_MEDIA_SERVE_EXTS:
+            return jsonify({"error": "Unsupported media type"}), 403
+
+        upload_root = os.path.realpath(UPLOAD_FOLDER)
+        cand = os.path.realpath(os.path.join(upload_root, raw_name))
+        if os.path.commonpath([cand, upload_root]) != upload_root or not os.path.isfile(cand):
+            return jsonify({"error": "File not found"}), 404
+        return send_from_directory(upload_root, raw_name)
     except Exception as e:
         return jsonify({"error": f"File not found: {e}"}), 404
+
 
 @app.route("/api/android/status", methods=["GET"])
 def android_status():
@@ -1493,7 +1874,7 @@ def android_status():
     return jsonify({
         "status": "ok",
         "bot_connected": len(clients) > 0,
-        "default_qq_id": 1840094972,
+        "default_qq_id": _get_configured_master_id(),
         "active_clients": len(clients)
     })
 
@@ -1573,7 +1954,7 @@ def android_history():
 
 @app.route("/api/android/upload", methods=["POST"])
 def android_upload_image():
-    """供 Android App 上传图片并保存到 chat_files，返回公开访问 URL"""
+    """供 Android App 上传安全图片并保存到 chat_files，返回访问 URL"""
     auth_ok, auth_msg = verify_external_request_auth()
     if not auth_ok:
         return jsonify({
@@ -1585,11 +1966,23 @@ def android_upload_image():
         file = request.files.get("file")
         if not file:
             return jsonify({"status": "error", "message": "No file uploaded"}), 400
-        ext = os.path.splitext(file.filename)[1] or ".jpg"
-        content = file.read()
+        safe_base = os.path.basename(str(file.filename or "upload.jpg"))
+        ext = os.path.splitext(safe_base)[1].lower() or ".jpg"
+        if ext not in ALLOWED_MEDIA_EXTENSIONS:
+            return jsonify({"status": "error", "message": f"不支持的图片格式: {ext}"}), 400
+
+        content = file.stream.read(_MAX_ANDROID_IMAGE_BYTES + 1)
+        if not content:
+            return jsonify({"status": "error", "message": "Empty file"}), 400
+        if len(content) > _MAX_ANDROID_IMAGE_BYTES:
+            return jsonify({"status": "error", "message": "图片体积超出限制（最大 20MB）"}), 413
+
         fmd5 = hashlib.md5(content).hexdigest()[:16]
         dest_name = f"cached_{fmd5}{ext}"
-        dest_path = os.path.join(UPLOAD_FOLDER, dest_name)
+        upload_root = os.path.realpath(UPLOAD_FOLDER)
+        dest_path = os.path.realpath(os.path.join(upload_root, dest_name))
+        if os.path.commonpath([dest_path, upload_root]) != upload_root:
+            return jsonify({"status": "error", "message": "Invalid destination"}), 400
         if not os.path.exists(dest_path):
             with open(dest_path, "wb") as wf:
                 wf.write(content)
@@ -1601,9 +1994,10 @@ def android_upload_image():
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
+
 @app.route("/api/android/ask", methods=["POST"])
 def android_ask():
-    """Android App 发送/提问接口，与 QQ 上下文记忆打通"""
+    """Android App 发送/提问接口，与 QQ 上下文记忆打通（严格绑定配置的 Master 身份，防止伪造 user_id）"""
     auth_ok, auth_msg = verify_external_request_auth()
     if not auth_ok:
         return jsonify({
@@ -1612,18 +2006,22 @@ def android_ask():
         }), 401
 
     data = request.get_json(silent=True) or {}
-    text = data.get("text", "").strip()
+    if not isinstance(data, dict):
+        return jsonify({"status": "error", "message": "Invalid JSON body"}), 400
+    text = str(data.get("text") or "").strip()
     image_base64 = data.get("image_base64")
-    user_id = data.get("user_id") or 1840094972
-    nickname = data.get("nickname") or "主人"
+    master_id = _get_configured_master_id()
+    if master_id <= 0:
+        return jsonify({"status": "error", "message": "服务端尚未在 basic_config.yaml 中配置有效的 master.id"}), 400
+    # 始终绑定为服务端配置的 master.id，杜绝通过请求体伪造他人 QQ 身份或越权触发指令
+    user_id = master_id
+    nickname = str(data.get("nickname") or "主人").strip()[:40] or "主人"
     if nickname in ["Android助理", "Android"]:
         nickname = "主人"
-    timeout = float(data.get("timeout") or 60.0)
-
     try:
-        user_id = int(user_id)
+        timeout = max(5.0, min(float(data.get("timeout") or 60.0), 180.0))
     except Exception:
-        user_id = 1840094972
+        timeout = 60.0
 
     msg_segments = []
     at_bot = data.get("at_bot", True)
@@ -1635,10 +2033,14 @@ def android_ask():
 
     if image_base64:
         try:
-            clean_b64 = image_base64
+            clean_b64 = str(image_base64)
             if "base64," in clean_b64:
-                clean_b64 = clean_b64.split("base64,")[1]
-            img_bytes = base64.b64decode(clean_b64)
+                clean_b64 = clean_b64.split("base64,", 1)[1]
+            if len(clean_b64) > int(_MAX_ANDROID_IMAGE_BYTES * 1.4):
+                return jsonify({"status": "error", "message": "图片 Base64 体积超出限制"}), 413
+            img_bytes = base64.b64decode(clean_b64, validate=True)
+            if len(img_bytes) > _MAX_ANDROID_IMAGE_BYTES:
+                return jsonify({"status": "error", "message": "图片体积超出限制（最大 20MB）"}), 413
             img_md5 = hashlib.md5(img_bytes).hexdigest()[:16]
             dest_name = f"cached_{img_md5}.jpg"
             dest_path = os.path.join(UPLOAD_FOLDER, dest_name)

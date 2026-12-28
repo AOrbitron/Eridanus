@@ -1237,12 +1237,23 @@ def register_webui_v2_routes(
     # ==========================================
     # A. Dynamic Protocol Telemetry (Zero Hardcoding!)
     # ==========================================
+    _proto_cache_lock = threading.Lock()
+    _proto_cache: Dict[str, Any] = {
+        "snapshot": None,
+        "snapshot_at": 0.0,
+        "meta": None,
+        "meta_at": 0.0,
+    }
+    _PROTO_STATUS_TTL = 60.0
+    _PROTO_META_TTL = 300.0
+
     @app.route("/api/protocol/info", methods=["GET"])
     @auth_decorator
     def api_protocol_info():
         bot1 = app.config.get("PRIMARY_BOT")
         bot2 = app.config.get("WEBUI_BOT")
         config = app.config.get("WEBUI_CONFIG")
+        force_refresh = request.args.get("refresh") in ("1", "true", "yes")
 
         # 读取配置文件中声明的协议类型与端点（绝不返回 access_token）
         cfg_proto = "onebot_v11"
@@ -1273,102 +1284,196 @@ def register_webui_v2_routes(
             if (bot1 is not None and hasattr(bot1, "get_transport_status"))
             else {}
         )
+        is_milky = _is_milky_bot(bot1)
+        ws_live = bool(
+            bot_transports.get("ws_connected")
+            or (bot1 is not None and getattr(bot1, "websocket", None) is not None)
+            or (bot1 is not None and getattr(bot1, "ws", None) is not None)
+        )
+        webhook_live = bool(bot_transports.get("webhook_listening") or (bot1 is not None and getattr(bot1, "_webhook_bound_port", None)))
+        transport_mode = "WS 长连接" if ws_live else ("Webhook" if webhook_live else "HTTP API")
+        secondary_ok = bool(bot2 and getattr(bot2, "receive_task", None) and not bot2.receive_task.done())
+
+        if bot1 is None:
+            return jsonify({
+                "protocol_type": cfg_proto,
+                "protocol_label": "Milky" if cfg_proto == "milky" else "OneBot v11",
+                "impl_name": "",
+                "impl_version": "",
+                "qq_protocol_version": "",
+                "endpoint": bot_endpoint or cfg_endpoint,
+                "transports": bot_transports,
+                "transport_mode": "未挂载",
+                "ws_connected": False,
+                "connected": False,
+                "online": False,
+                "rtt_ms": None,
+                "uin": "",
+                "nickname": "",
+                "group_count": 0,
+                "friend_count": 0,
+                "secondary_connected": secondary_ok,
+                "hub_clients": 0,
+                "cached": False,
+                "error": "主 Bot 实例尚未挂载",
+            })
+
+        now_mono = time.monotonic()
+        with _proto_cache_lock:
+            cached_snap = _proto_cache["snapshot"]
+            snap_age = now_mono - float(_proto_cache["snapshot_at"] or 0.0)
+            cached_meta = _proto_cache["meta"]
+            meta_age = now_mono - float(_proto_cache["meta_at"] or 0.0)
+
+        # 命中 60s 后端缓存：仅刷新内存中的长连接标志，不向协议端发任何额外网络请求！
+        if not force_refresh and cached_snap is not None and snap_age < _PROTO_STATUS_TTL:
+            out = dict(cached_snap)
+            out["transports"] = bot_transports
+            out["ws_connected"] = ws_live
+            out["transport_mode"] = transport_mode
+            out["secondary_connected"] = secondary_ok
+            out["cached"] = True
+            return jsonify(out)
+
+        need_meta = force_refresh or cached_meta is None or meta_age >= _PROTO_META_TTL
+        meta_base = dict(cached_meta or {})
 
         result: Dict[str, Any] = {
-            "protocol_type": "milky" if _is_milky_bot(bot1) else cfg_proto,
-            "protocol_label": "Milky" if (_is_milky_bot(bot1) or cfg_proto == "milky") else "OneBot v11",
-            "impl_name": "",
-            "impl_version": "",
-            "qq_protocol_version": "",
+            "protocol_type": "milky" if is_milky else cfg_proto,
+            "protocol_label": "Milky" if (is_milky or cfg_proto == "milky") else "OneBot v11",
+            "impl_name": meta_base.get("impl_name", ""),
+            "impl_version": meta_base.get("impl_version", ""),
+            "qq_protocol_version": meta_base.get("qq_protocol_version", ""),
             "endpoint": bot_endpoint or cfg_endpoint,
             "transports": bot_transports,
-            "connected": False,
-            "online": False,
+            "transport_mode": transport_mode,
+            "ws_connected": ws_live,
+            "connected": ws_live,
+            "online": ws_live,
             "rtt_ms": None,
-            "uin": str(getattr(bot1, "id", "") or ""),
-            "nickname": "",
-            "group_count": 0,
-            "friend_count": 0,
-            "secondary_connected": bool(bot2 and getattr(bot2, "receive_task", None) and not bot2.receive_task.done()),
+            "uin": str(meta_base.get("uin") or getattr(bot1, "id", "") or ""),
+            "nickname": meta_base.get("nickname", ""),
+            "group_count": int(meta_base.get("group_count") or 0),
+            "friend_count": int(meta_base.get("friend_count") or 0),
+            "secondary_connected": secondary_ok,
             "hub_clients": 0,
+            "cached": False,
             "error": "",
         }
 
-        if bot1 is None:
-            result["error"] = "主 Bot 实例尚未挂载"
-            return jsonify(result)
-
         async def _probe():
-            t0 = time.perf_counter()
-            is_milky = _is_milky_bot(bot1)
-            if hasattr(bot1, "get_login_info"):
-                login_res = await bot1.get_login_info()
-            else:
-                login_res = await bot1._call_api("get_login_info", {})
-            rtt = round((time.perf_counter() - t0) * 1000, 1)
+            # 仅测量最轻量的本地元数据接口单次往返，复用 bot1 已有连接，绝不把拉群/拉好友算进延迟！
+            ping_ok = False
+            rtt = None
+            impl_name = meta_base.get("impl_name", "")
+            impl_version = meta_base.get("impl_version", "")
+            qq_ver = meta_base.get("qq_protocol_version", "")
+            uin = str(meta_base.get("uin") or getattr(bot1, "id", "") or "")
+            nickname = meta_base.get("nickname", "")
+            groups_count = int(meta_base.get("group_count") or 0)
+            friends_count = int(meta_base.get("friend_count") or 0)
 
-            impl_name = ""
-            impl_version = ""
-            qq_ver = ""
             if is_milky:
-                try:
-                    imp = await bot1._call_api("get_impl_info")
-                    if isinstance(imp, dict) and imp.get("status") == "ok" and isinstance(imp.get("data"), dict):
-                        d = imp["data"]
-                        impl_name = str(d.get("impl_name") or d.get("name") or "")
-                        impl_version = str(d.get("impl_version") or d.get("version") or "")
-                        qq_ver = str(d.get("qq_protocol_version") or d.get("milky_version") or "")
-                except Exception:
-                    pass
+                t0 = time.perf_counter()
+                imp = await bot1._call_api("get_impl_info")
+                rtt = round((time.perf_counter() - t0) * 1000, 1)
+                if isinstance(imp, dict) and imp.get("status") == "ok":
+                    ping_ok = True
+                    d = imp.get("data") if isinstance(imp.get("data"), dict) else {}
+                    impl_name = str(d.get("impl_name") or d.get("name") or impl_name)
+                    impl_version = str(d.get("impl_version") or d.get("version") or impl_version)
+                    qq_ver = str(d.get("qq_protocol_version") or d.get("milky_version") or qq_ver)
+                if need_meta:
+                    try:
+                        login_res = await bot1.get_login_info()
+                        if isinstance(login_res, dict) and login_res.get("status") == "ok":
+                            ping_ok = True
+                            ld = login_res.get("data") if isinstance(login_res.get("data"), dict) else {}
+                            uin = str(ld.get("user_id") or ld.get("uin") or uin)
+                            nickname = str(ld.get("nickname") or nickname)
+                    except Exception:
+                        pass
             else:
+                t0 = time.perf_counter()
                 try:
-                    ver = await bot1._call_api("get_version_info", {})
-                    if isinstance(ver, dict) and ver.get("status") == "ok" and isinstance(ver.get("data"), dict):
-                        d = ver["data"]
-                        impl_name = str(d.get("app_name") or "")
-                        impl_version = str(d.get("app_version") or "")
-                        qq_ver = str(d.get("protocol_version") or "")
+                    st_res = await bot1._call_api("get_status", {})
+                except Exception:
+                    st_res = await (bot1.get_login_info() if hasattr(bot1, "get_login_info") else bot1._call_api("get_login_info", {}))
+                rtt = round((time.perf_counter() - t0) * 1000, 1)
+                if isinstance(st_res, dict) and st_res.get("status") == "ok":
+                    ping_ok = True
+                if need_meta:
+                    try:
+                        login_res = await (bot1.get_login_info() if hasattr(bot1, "get_login_info") else bot1._call_api("get_login_info", {}))
+                        if isinstance(login_res, dict) and login_res.get("status") == "ok":
+                            ping_ok = True
+                            ld = login_res.get("data") if isinstance(login_res.get("data"), dict) else {}
+                            uin = str(ld.get("user_id") or ld.get("uin") or uin)
+                            nickname = str(ld.get("nickname") or nickname)
+                    except Exception:
+                        pass
+                    try:
+                        ver = await bot1._call_api("get_version_info", {})
+                        if isinstance(ver, dict) and ver.get("status") == "ok" and isinstance(ver.get("data"), dict):
+                            d = ver["data"]
+                            impl_name = str(d.get("app_name") or impl_name)
+                            impl_version = str(d.get("app_version") or impl_version)
+                            qq_ver = str(d.get("protocol_version") or qq_ver)
+                    except Exception:
+                        pass
+
+            # 群数量与好友数量每 5 分钟或手动刷新时拉取一次，避免高频轮询压垮协议端
+            if need_meta and (ping_ok or ws_live):
+                try:
+                    gl = await bot1.get_group_list()
+                    if isinstance(gl, dict) and isinstance(gl.get("data"), list):
+                        groups_count = len(gl["data"])
+                except Exception:
+                    pass
+                try:
+                    fl = await bot1.get_friend_list()
+                    if isinstance(fl, dict) and isinstance(fl.get("data"), list):
+                        friends_count = len(fl["data"])
                 except Exception:
                     pass
 
-            groups_count = 0
-            friends_count = 0
-            try:
-                gl = await bot1.get_group_list()
-                if isinstance(gl, dict) and isinstance(gl.get("data"), list):
-                    groups_count = len(gl["data"])
-            except Exception:
-                pass
-            try:
-                fl = await bot1.get_friend_list()
-                if isinstance(fl, dict) and isinstance(fl.get("data"), list):
-                    friends_count = len(fl["data"])
-            except Exception:
-                pass
-
-            return login_res, rtt, impl_name, impl_version, qq_ver, groups_count, friends_count
+            return ping_ok, rtt, impl_name, impl_version, qq_ver, uin, nickname, groups_count, friends_count
 
         try:
-            login_res, rtt, impl_name, impl_ver, qq_ver, g_cnt, f_cnt = _run_on_bot_loop(app, _probe(), timeout=8.0)
-            ok = isinstance(login_res, dict) and login_res.get("status") == "ok"
-            ldata = login_res.get("data") if isinstance(login_res, dict) and isinstance(login_res.get("data"), dict) else {}
+            ping_ok, rtt, impl_name, impl_ver, qq_ver, uin, nickname, g_cnt, f_cnt = _run_on_bot_loop(app, _probe(), timeout=8.0)
+            ok = bool(ping_ok or ws_live)
             result.update(
                 {
                     "connected": ok,
                     "online": ok,
-                    "rtt_ms": rtt if ok else None,
-                    "impl_name": impl_name or ("Milky 协议端" if _is_milky_bot(bot1) else "OneBot v11 协议端"),
+                    "rtt_ms": rtt if ping_ok else None,
+                    "impl_name": impl_name or ("Milky 协议端" if is_milky else "OneBot v11 协议端"),
                     "impl_version": impl_ver,
                     "qq_protocol_version": qq_ver,
-                    "uin": str(ldata.get("user_id") or ldata.get("uin") or result["uin"]),
-                    "nickname": str(ldata.get("nickname") or ""),
+                    "uin": uin,
+                    "nickname": nickname,
                     "group_count": g_cnt,
                     "friend_count": f_cnt,
                 }
             )
+            with _proto_cache_lock:
+                _proto_cache["snapshot"] = dict(result)
+                _proto_cache["snapshot_at"] = time.monotonic()
+                if need_meta and ok:
+                    _proto_cache["meta"] = {
+                        "impl_name": result["impl_name"],
+                        "impl_version": impl_ver,
+                        "qq_protocol_version": qq_ver,
+                        "uin": uin,
+                        "nickname": nickname,
+                        "group_count": g_cnt,
+                        "friend_count": f_cnt,
+                    }
+                    _proto_cache["meta_at"] = time.monotonic()
         except Exception as e:
             result["error"] = str(e)
-            result["impl_name"] = "未连接"
+            if not ws_live:
+                result["impl_name"] = "未连接"
 
         return jsonify(result)
 
@@ -2375,7 +2480,9 @@ def register_webui_v2_routes(
             try:
                 conn = sqlite3.connect(f"file:{DYNAMIC_SCHEDULES_DB}?mode=ro", uri=True, timeout=3.0)
                 conn.row_factory = sqlite3.Row
-                for r in conn.execute("SELECT * FROM dynamic_tasks ORDER BY next_run_timestamp ASC").fetchall():
+                for r in conn.execute(
+                    "SELECT * FROM dynamic_tasks ORDER BY CASE WHEN status='active' THEN 0 ELSE 1 END, next_run_timestamp ASC"
+                ).fetchall():
                     n_ts = float(r["next_run_timestamp"] or 0.0)
                     next_str = datetime.datetime.fromtimestamp(n_ts).strftime("%Y-%m-%d %H:%M:%S") if n_ts > 0 else "—"
                     dynamic_tasks.append(
@@ -2403,7 +2510,17 @@ def register_webui_v2_routes(
             except Exception:
                 pass
 
-        return jsonify({"static_tasks": static_tasks, "dynamic_tasks": dynamic_tasks})
+        counts = {
+            "total": len(dynamic_tasks),
+            "active": sum(1 for t in dynamic_tasks if t.get("status") == "active"),
+            "paused": sum(1 for t in dynamic_tasks if t.get("status") != "active"),
+            "recurring": sum(1 for t in dynamic_tasks if t.get("recur_type") and t.get("recur_type") != "once"),
+            "once": sum(1 for t in dynamic_tasks if (t.get("recur_type") or "once") == "once"),
+            "paused_once": sum(1 for t in dynamic_tasks if t.get("status") != "active" and (t.get("recur_type") or "once") == "once"),
+            "group": sum(1 for t in dynamic_tasks if t.get("target_type") == "group"),
+            "private": sum(1 for t in dynamic_tasks if t.get("target_type") != "group"),
+        }
+        return jsonify({"static_tasks": static_tasks, "dynamic_tasks": dynamic_tasks, "counts": counts})
 
     @app.route("/api/schedules/static/update", methods=["POST"])
     @auth_decorator
@@ -2502,6 +2619,47 @@ def register_webui_v2_routes(
         conn.commit()
         conn.close()
         return jsonify({"message": "动态任务已删除"})
+
+    @app.route("/api/schedules/dynamic/batch_toggle", methods=["POST"])
+    @auth_decorator
+    def api_schedules_dynamic_batch_toggle():
+        body = request.get_json(silent=True) or {}
+        task_ids = [str(x).strip() for x in (body.get("task_ids") or []) if str(x).strip()]
+        status = "active" if body.get("active") else "paused"
+        if not task_ids or not os.path.isfile(DYNAMIC_SCHEDULES_DB):
+            return jsonify({"error": "未提供有效任务 ID"}), 400
+        conn = sqlite3.connect(DYNAMIC_SCHEDULES_DB, timeout=5.0)
+        placeholders = ",".join("?" for _ in task_ids)
+        cur = conn.execute(f"UPDATE dynamic_tasks SET status=? WHERE task_id IN ({placeholders})", [status] + task_ids)
+        affected = cur.rowcount
+        conn.commit()
+        conn.close()
+        return jsonify({"message": f"已将 {affected} 项任务切换为 {'运行中' if status == 'active' else '已暂停'}", "affected": affected})
+
+    @app.route("/api/schedules/dynamic/batch_delete", methods=["POST"])
+    @auth_decorator
+    def api_schedules_dynamic_batch_delete():
+        body = request.get_json(silent=True) or {}
+        preset = str(body.get("preset") or "").strip()
+        task_ids = [str(x).strip() for x in (body.get("task_ids") or []) if str(x).strip()]
+        if not os.path.isfile(DYNAMIC_SCHEDULES_DB):
+            return jsonify({"error": "数据库不存在"}), 404
+        conn = sqlite3.connect(DYNAMIC_SCHEDULES_DB, timeout=5.0)
+        try:
+            if preset == "paused_once":
+                cur = conn.execute("DELETE FROM dynamic_tasks WHERE status != 'active' AND (recur_type = 'once' OR recur_type IS NULL OR recur_type = '')")
+            elif preset == "all_paused":
+                cur = conn.execute("DELETE FROM dynamic_tasks WHERE status != 'active'")
+            elif task_ids:
+                placeholders = ",".join("?" for _ in task_ids)
+                cur = conn.execute(f"DELETE FROM dynamic_tasks WHERE task_id IN ({placeholders})", task_ids)
+            else:
+                return jsonify({"error": "请指定 task_ids 或清理预设"}), 400
+            deleted = cur.rowcount
+            conn.commit()
+            return jsonify({"message": f"已批量清理 {deleted} 项动态定时任务", "deleted": deleted})
+        finally:
+            conn.close()
 
     # ==========================================
     # I. WebQQ (Real QQ Groups / Friends + Cache + Cloud Pull + SSE)
@@ -3951,5 +4109,247 @@ def register_webui_v2_routes(
             return jsonify({"message": "该条 RAG 记忆事实已移除"})
         except Exception as e:
             return jsonify({"error": f"移除失败: {e}"}), 500
+
+    # ==========================================================================
+    # 13. Interactive CLI Workbench API (Codex app-server / Claude stream-json)
+    # ==========================================================================
+
+    def _get_cli_rt():
+        from run.cli_bridge.runtime import get_cli_runtime
+        return get_cli_runtime()
+
+    @app.route("/api/cli/status", methods=["GET"])
+    @auth_decorator
+    def api_cli_status():
+        try:
+            rt = _get_cli_rt()
+            return jsonify(rt.probe_backends())
+        except Exception as e:
+            return jsonify({"error": f"获取 CLI 状态失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions", methods=["GET"])
+    @auth_decorator
+    def api_cli_sessions_list():
+        provider = (request.args.get("provider") or "").strip().lower() or None
+        limit = int(request.args.get("limit", 80) or 80)
+        try:
+            rt = _get_cli_rt()
+            sessions = rt.list_sessions_summary(provider=provider, limit=limit)
+            pending = [p.to_public_dict() for p in rt.get_pending_interactions()]
+            return jsonify({"sessions": sessions, "pending_interactions": pending})
+        except Exception as e:
+            return jsonify({"error": f"读取 CLI 会话失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions", methods=["POST"])
+    @auth_decorator
+    def api_cli_sessions_create():
+        body = request.get_json(silent=True) or {}
+        provider = str(body.get("provider") or "codex").strip().lower()
+        if provider not in ("codex", "claude"):
+            return jsonify({"error": "provider 仅支持 codex 或 claude"}), 400
+        cwd = str(body.get("cwd") or "").strip() or None
+        if cwd and not os.path.isdir(os.path.expanduser(cwd)):
+            return jsonify({"error": f"工作目录不存在: {cwd}"}), 400
+        mode = str(body.get("mode") or "").strip() or None
+        model = str(body.get("model") or "").strip()
+        title = str(body.get("title") or "").strip()
+        try:
+            rt = _get_cli_rt()
+            rec = rt.create_session(
+                provider=provider,  # type: ignore[arg-type]
+                cwd=cwd,
+                mode=mode,
+                model=model,
+                title=title,
+                source="webui",
+            )
+            return jsonify({"session": rec.to_dict()})
+        except Exception as e:
+            return jsonify({"error": f"创建 CLI 会话失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions/<session_id>", methods=["PATCH"])
+    @auth_decorator
+    def api_cli_sessions_update(session_id: str):
+        body = request.get_json(silent=True) or {}
+        try:
+            rt = _get_cli_rt()
+            updated, msg = rt.update_session_settings(
+                session_id=session_id,
+                cwd=body.get("cwd") if "cwd" in body else None,
+                mode=body.get("mode") if "mode" in body else None,
+                model=body.get("model") if "model" in body else None,
+                title=body.get("title") if "title" in body else None,
+            )
+            if not updated:
+                return jsonify({"error": msg}), 400
+            return jsonify({"session": updated.to_dict(), "message": msg})
+        except Exception as e:
+            return jsonify({"error": f"更新会话配置失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions/<session_id>", methods=["DELETE"])
+    @auth_decorator
+    def api_cli_sessions_delete(session_id: str):
+        try:
+            rt = _get_cli_rt()
+            if rt.is_running(session_id):
+                rt.interrupt_session(session_id)
+            deleted = rt.store.delete_session(session_id)
+            if not deleted:
+                return jsonify({"error": "会话不存在"}), 404
+            return jsonify({"message": "会话已删除", "session_id": session_id})
+        except Exception as e:
+            return jsonify({"error": f"删除会话失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions/<session_id>/detail", methods=["GET"])
+    @auth_decorator
+    def api_cli_session_detail(session_id: str):
+        try:
+            rt = _get_cli_rt()
+            detail = rt.get_session_detail(session_id)
+            if not detail:
+                return jsonify({"error": "会话不存在"}), 404
+            return jsonify(detail)
+        except Exception as e:
+            return jsonify({"error": f"获取会话详情失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions/<session_id>/send", methods=["POST"])
+    @auth_decorator
+    def api_cli_session_send(session_id: str):
+        image_paths: List[str] = []
+        if request.content_type and "multipart/form-data" in request.content_type:
+            prompt = str(request.form.get("prompt") or "").strip()
+            upload_dir = os.path.join(DATA_DIR, "pictures", "cache", "cli_uploads")
+            os.makedirs(upload_dir, exist_ok=True)
+            for f in request.files.getlist("images"):
+                if not f or not f.filename:
+                    continue
+                ext = os.path.splitext(f.filename)[1].lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+                    continue
+                target = os.path.join(upload_dir, f"{uuid.uuid4().hex}{ext}")
+                f.save(target)
+                image_paths.append(os.path.abspath(target))
+        else:
+            body = request.get_json(silent=True) or {}
+            prompt = str(body.get("prompt") or "").strip()
+            raw_imgs = body.get("image_paths") or []
+            if isinstance(raw_imgs, list):
+                for p in raw_imgs:
+                    if isinstance(p, str) and os.path.isfile(p):
+                        image_paths.append(os.path.abspath(p))
+
+        if not prompt and not image_paths:
+            return jsonify({"error": "请输入指令内容或附带图片"}), 400
+        try:
+            rt = _get_cli_rt()
+            action, _, notice = rt.submit_turn(
+                session_id=session_id,
+                prompt=prompt,
+                image_paths=image_paths,
+                allow_steer_if_running=True,
+            )
+            if action == "error":
+                return jsonify({"error": notice}), 400
+            return jsonify({
+                "action": action,
+                "message": notice,
+                "session_id": session_id,
+            }), 202
+        except Exception as e:
+            return jsonify({"error": f"发送 CLI 指令失败: {e}"}), 500
+
+    @app.route("/api/cli/sessions/<session_id>/interrupt", methods=["POST"])
+    @auth_decorator
+    def api_cli_session_interrupt(session_id: str):
+        try:
+            rt = _get_cli_rt()
+            ok, msg = rt.interrupt_session(session_id)
+            return jsonify({"ok": ok, "message": msg})
+        except Exception as e:
+            return jsonify({"error": f"中止任务失败: {e}"}), 500
+
+    @app.route("/api/cli/interactions/<request_id>/respond", methods=["POST"])
+    @auth_decorator
+    def api_cli_interaction_respond(request_id: str):
+        body = request.get_json(silent=True) or {}
+        try:
+            rt = _get_cli_rt()
+            ok, msg = rt.resolve_interaction(
+                request_id=request_id,
+                decision=body.get("decision"),
+                answers=body.get("answers"),
+                free_text=body.get("free_text"),
+                resolved_by="webui",
+            )
+            if not ok:
+                return jsonify({"error": msg}), 400
+            return jsonify({"ok": True, "message": msg})
+        except Exception as e:
+            return jsonify({"error": f"提交交互结果失败: {e}"}), 500
+
+    @app.route("/api/cli/stream", methods=["GET"])
+    @auth_decorator
+    def api_cli_stream():
+        session_id = (request.args.get("session_id") or "").strip() or None
+        rt = _get_cli_rt()
+
+        def _gen():
+            q = rt.subscribe(session_id=session_id)
+            try:
+                yield f"event: ready\ndata: {json.dumps({'session_id': session_id, 'ts': time.time()}, ensure_ascii=False)}\n\n"
+                while True:
+                    try:
+                        ev = q.get(timeout=15.0)
+                        yield f"event: cli\ndata: {json.dumps(ev.to_dict(), ensure_ascii=False)}\n\n"
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+            except GeneratorExit:
+                pass
+            finally:
+                rt.unsubscribe(q, session_id=session_id)
+
+        return Response(
+            stream_with_context(_gen()),
+            mimetype="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.route("/api/cli/fs/browse", methods=["GET"])
+    @auth_decorator
+    def api_cli_fs_browse():
+        raw_path = (request.args.get("path") or "").strip()
+        try:
+            if not raw_path:
+                raw_path = _get_cli_rt().get_default_cwd()
+            if raw_path == "__drives__" and os.name == "nt":
+                drives = []
+                for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+                    dp = f"{letter}:\\"
+                    if os.path.isdir(dp):
+                        drives.append({"name": dp, "path": dp})
+                return jsonify({"current": "", "parent": "", "dirs": drives})
+
+            target = os.path.abspath(os.path.expanduser(raw_path))
+            if not os.path.isdir(target):
+                return jsonify({"error": f"目录不存在: {target}"}), 400
+
+            dirs = []
+            try:
+                with os.scandir(target) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir() and not entry.name.startswith("."):
+                                dirs.append({"name": entry.name, "path": entry.path})
+                        except OSError:
+                            continue
+            except PermissionError:
+                return jsonify({"error": "无权限读取该目录"}), 403
+            dirs.sort(key=lambda x: x["name"].lower())
+            parent = os.path.dirname(target)
+            if parent == target:
+                parent = "__drives__" if os.name == "nt" else ""
+            return jsonify({"current": target, "parent": parent, "dirs": dirs[:200]})
+        except Exception as e:
+            return jsonify({"error": f"浏览目录失败: {e}"}), 500
 
     return _attach_bot_hooks

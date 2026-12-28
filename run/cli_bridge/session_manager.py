@@ -1,98 +1,65 @@
 ﻿# -*- coding: utf-8 -*-
-import json
-import os
-import time
+"""兼容层：保留旧版 session_manager 导入签名，底层统一委托给 SQLite CLISessionStore。"""
+
+from __future__ import annotations
+
 from typing import Optional, Dict, Any
 
-
-SESSION_FILE = os.path.join("data", "cli_bridge_sessions.json")
-
-
-def _load_all_sessions() -> Dict[str, Any]:
-    try:
-        if not os.path.exists(SESSION_FILE):
-            return {}
-        with open(SESSION_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, dict):
-                return data
-            return {}
-    except (OSError, ValueError):
-        return {}
+from .session_store import get_session_store
 
 
-def _save_all_sessions(data: Dict[str, Any]) -> None:
-    try:
-        os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
-        with open(SESSION_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
+def _split_legacy_key(key: str):
+    parts = str(key or "").split(":")
+    if len(parts) >= 3:
+        uid, gid, provider = parts[0], parts[1], parts[2].lower()
+        ch = f"{uid}:{'private' if gid in ('', 'None', 'null') else gid}"
+        return ch, provider if provider in ("codex", "claude") else "codex"
+    return str(key or ""), "codex"
 
 
 def get_session_id(key: str) -> Optional[str]:
-    """获取指定 key 的 session_id，兼容旧版的直接字符串存储与新版的字典存储"""
-    if not key:
-        return None
-    sessions = _load_all_sessions()
-    item = sessions.get(key)
-    if isinstance(item, str):
-        return item
-    elif isinstance(item, dict):
-        return item.get("session_id")
-    return None
+    ch, provider = _split_legacy_key(key)
+    rec = get_session_store().get_active_session(ch, provider)
+    return rec.remote_session_id if (rec and rec.remote_session_id) else None
 
 
 def get_session_info(key: str) -> Optional[Dict[str, Any]]:
-    """获取指定 key 的完整 session 信息"""
-    if not key:
+    ch, provider = _split_legacy_key(key)
+    rec = get_session_store().get_active_session(ch, provider)
+    if not rec:
         return None
-    sessions = _load_all_sessions()
-    item = sessions.get(key)
-    if isinstance(item, str):
-        return {"session_id": item, "updated_at": None}
-    elif isinstance(item, dict):
-        return item
-    return None
+    return {
+        "session_id": rec.remote_session_id or rec.session_id,
+        "local_session_id": rec.session_id,
+        "cwd": rec.cwd,
+        "mode": rec.mode,
+        "model": rec.model,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+        "last_prompt": rec.last_prompt,
+    }
 
 
 def save_session(key: str, session_id: str, prompt: str = "") -> None:
-    """保存或更新 session"""
-    if not key or not session_id:
-        return
-    sessions = _load_all_sessions()
-    now = time.time()
-    existing = sessions.get(key)
-    created_at = existing.get("created_at", now) if isinstance(existing, dict) else now
-
-    sessions[key] = {
-        "session_id": session_id,
-        "created_at": created_at,
-        "updated_at": now,
-        "last_prompt": prompt[:100] if prompt else ""
-    }
-    _save_all_sessions(sessions)
+    ch, provider = _split_legacy_key(key)
+    store = get_session_store()
+    rec = store.get_active_session(ch, provider)
+    if rec is None:
+        rec = store.create_session(provider=provider, channel_key=ch, source="qq")
+    store.update_session(rec.session_id, remote_session_id=session_id, last_prompt=(prompt or "")[:200])
 
 
 def clear_session(key: str) -> bool:
-    """清除指定 key 的 session"""
-    if not key:
-        return False
-    sessions = _load_all_sessions()
-    if key in sessions:
-        del sessions[key]
-        _save_all_sessions(sessions)
-        return True
-    return False
+    ch, provider = _split_legacy_key(key)
+    return get_session_store().clear_channel_active(ch, provider)
 
 
 def clear_all_sessions_for_user(user_id: int) -> int:
-    """清除指定用户所有的 session"""
-    sessions = _load_all_sessions()
+    store = get_session_store()
     prefix = f"{user_id}:"
-    keys_to_remove = [k for k in sessions if k.startswith(prefix)]
-    for k in keys_to_remove:
-        del sessions[k]
-    if keys_to_remove:
-        _save_all_sessions(sessions)
-    return len(keys_to_remove)
+    count = 0
+    for rec in store.list_sessions(limit=200):
+        if rec.channel_key.startswith(prefix):
+            if store.delete_session(rec.session_id):
+                count += 1
+    return count

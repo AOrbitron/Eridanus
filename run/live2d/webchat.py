@@ -323,6 +323,60 @@ def _synthesize_with_sovits(text: str, tts_ep: dict) -> bytes:
         return resp.content
 
 
+_ALLOWED_WPK_EXTS = {".wpk", ".lpk", ".zip"}
+
+
+def _safe_is_within(child_path: str, parent_dir: str) -> bool:
+    """使用 realpath + commonpath 严格判定子路径位于父目录内部，防范前缀绕过与符号链接逃逸。"""
+    try:
+        child_real = os.path.realpath(child_path)
+        parent_real = os.path.realpath(parent_dir)
+        return os.path.commonpath([child_real, parent_real]) == parent_real and child_real != parent_real
+    except ValueError:
+        return False
+
+
+def _is_safe_model_target(target: str) -> bool:
+    """限制模型切换路径仅指向 builtin models 目录或仓库 data 目录。"""
+    s = str(target or "").strip()
+    if not s or "\x00" in s:
+        return False
+    parts = [p for p in s.replace("\\", "/").split("/") if p]
+    if any(p == ".." for p in parts):
+        return False
+    if os.path.isabs(s) or "/" in s or "\\" in s:
+        cand = s if os.path.isabs(s) else os.path.join(PROJECT_ROOT, s)
+    else:
+        cand = os.path.join(MODELS_DIR, s)
+    allowed_roots = [
+        os.path.realpath(MODELS_DIR),
+        os.path.realpath(os.path.join(PROJECT_ROOT, "data")),
+    ]
+    return any(_safe_is_within(cand, r) or os.path.realpath(cand) == r for r in allowed_roots)
+
+
+def _is_allowed_wpk_source_path(raw_path: str) -> Optional[str]:
+    """限制 JSON path 导入仅允许白名单目录内的 .wpk/.lpk/.zip 文件。"""
+    s = str(raw_path or "").strip()
+    if not s or "\x00" in s:
+        return None
+    cand = os.path.realpath(s)
+    if Path(cand).suffix.lower() not in _ALLOWED_WPK_EXTS:
+        return None
+    allowed_roots = [
+        os.path.realpath(MODELS_DIR),
+        os.path.realpath(os.path.join(PROJECT_ROOT, "data")),
+        os.path.realpath(os.path.join(PROJECT_ROOT, "temp")),
+        os.path.realpath(os.path.join(PROJECT_ROOT, "web", "chat_files")),
+        os.path.realpath(tempfile.gettempdir()),
+    ]
+    if not any(_safe_is_within(cand, r) for r in allowed_roots):
+        return None
+    if not os.path.isfile(cand):
+        return None
+    return cand
+
+
 def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
     """在 WebUI Flask app 上注册 /live2dchat/* 后端接口（供内置桌宠与远程独立客户端使用）。"""
     global _WEBUI_AUTH_INFO
@@ -344,6 +398,13 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
     @app.route("/live2dchat/model/<path:filename>", methods=["GET"])
     @_require_auth(allow_loopback=True)
     def live2dchat_model_file(filename):
+        raw_name = str(filename or "").strip()
+        if not raw_name or "\x00" in raw_name or raw_name.startswith(("/", "\\")):
+            abort(400)
+        norm_parts = [p for p in raw_name.replace("\\", "/").split("/") if p]
+        if any(p in {".", ".."} or ":" in p for p in norm_parts):
+            abort(400)
+
         st = get_state()
         model_dir = st.get("model_dir")
         if not model_dir or not os.path.isdir(model_dir):
@@ -352,16 +413,23 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         if not model_dir or not os.path.isdir(model_dir):
             abort(404)
         # 优先从 model_dir 找；若 model3.json 在子目录（如 hiyori_pro_en/runtime），回退到入口所在目录
-        cand = os.path.abspath(os.path.join(model_dir, filename))
-        base_abs = os.path.abspath(model_dir)
-        if cand.startswith(base_abs) and os.path.isfile(cand):
-            return send_from_directory(base_abs, filename)
+        base_abs = os.path.realpath(model_dir)
+        cand = os.path.join(base_abs, *norm_parts)
+        if _safe_is_within(cand, base_abs) and os.path.isfile(cand):
+            return send_from_directory(base_abs, "/".join(norm_parts))
 
         from run.live2d.service.process_manager import find_model_entry_in
         orig = find_model_entry_in(base_abs)
         if orig:
-            entry_dir = os.path.dirname(orig)
-            return send_from_directory(entry_dir, filename)
+            entry_dir = os.path.realpath(os.path.dirname(orig))
+            try:
+                entry_in_base = os.path.commonpath([entry_dir, base_abs]) == base_abs
+            except ValueError:
+                entry_in_base = False
+            if entry_in_base:
+                cand_entry = os.path.join(entry_dir, *norm_parts)
+                if _safe_is_within(cand_entry, entry_dir) and os.path.isfile(cand_entry):
+                    return send_from_directory(entry_dir, "/".join(norm_parts))
         abort(404)
 
     @app.route("/live2dchat/models", methods=["GET"])
@@ -384,6 +452,8 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         target = str(body.get("target") or "").strip()
         if not target:
             return jsonify({"error": "缺少 target 参数"}), 400
+        if not _is_safe_model_target(target):
+            return jsonify({"error": "非法的模型目录路径"}), 400
         model_url = find_model_entry(target)
         if not model_url:
             return jsonify({"error": f"未找到模型：{target}"}), 404
@@ -424,15 +494,21 @@ def register_live2d_webchat(app, auth_info: Optional[dict] = None) -> None:
         try:
             if "file" in request.files:
                 up = request.files["file"]
-                suffix = Path(up.filename or "package.wpk").suffix or ".wpk"
+                safe_name = os.path.basename(str(up.filename or "package.wpk"))
+                suffix = Path(safe_name).suffix.lower() or ".wpk"
+                if suffix not in _ALLOWED_WPK_EXTS:
+                    return jsonify({"error": f"不支持的模型包格式：{suffix}（仅支持 .wpk/.lpk/.zip）"}), 400
                 tmp_file = os.path.join(tempfile.gettempdir(), f"l2d_import_{uuid.uuid4().hex}{suffix}")
                 up.save(tmp_file)
                 src_path = tmp_file
             else:
                 body = request.get_json(silent=True) or {}
-                src_path = str(body.get("path") or "").strip()
-            if not src_path:
-                return jsonify({"error": "请提供 .wpk/.lpk 文件或路径"}), 400
+                raw_path = str(body.get("path") or "").strip()
+                if not raw_path:
+                    return jsonify({"error": "请提供 .wpk/.lpk 文件或路径"}), 400
+                src_path = _is_allowed_wpk_source_path(raw_path)
+                if not src_path:
+                    return jsonify({"error": "模型包路径不被允许或格式无效（仅支持允许目录内的 .wpk/.lpk/.zip 文件）"}), 403
             report = import_wpk_or_lpk(src_path, MODELS_DIR)
             return jsonify({
                 "ok": True,
