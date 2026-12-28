@@ -4152,6 +4152,13 @@ def register_webui_v2_routes(
             return jsonify({"error": f"工作目录不存在: {cwd}"}), 400
         mode = str(body.get("mode") or "").strip() or None
         model = str(body.get("model") or "").strip()
+        reasoning_effort = body.get("reasoning_effort") if "reasoning_effort" in body else None
+        if reasoning_effort is not None:
+            from run.cli_bridge.models import parse_effort_input
+            eff_val, eff_ok, eff_err = parse_effort_input(str(reasoning_effort), provider=provider)
+            if not eff_ok:
+                return jsonify({"error": eff_err}), 400
+            reasoning_effort = eff_val
         title = str(body.get("title") or "").strip()
         try:
             rt = _get_cli_rt()
@@ -4160,6 +4167,7 @@ def register_webui_v2_routes(
                 cwd=cwd,
                 mode=mode,
                 model=model,
+                reasoning_effort=reasoning_effort,
                 title=title,
                 source="webui",
             )
@@ -4178,6 +4186,7 @@ def register_webui_v2_routes(
                 cwd=body.get("cwd") if "cwd" in body else None,
                 mode=body.get("mode") if "mode" in body else None,
                 model=body.get("model") if "model" in body else None,
+                reasoning_effort=body.get("reasoning_effort") if "reasoning_effort" in body else None,
                 title=body.get("title") if "title" in body else None,
             )
             if not updated:

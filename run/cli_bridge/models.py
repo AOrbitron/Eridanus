@@ -16,6 +16,93 @@ PermissionMode = Literal["full-auto", "ask", "readonly"]
 
 VALID_PROVIDERS = ("codex", "claude")
 VALID_MODES = ("full-auto", "ask", "readonly")
+CODEX_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
+CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+ALL_EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+EFFORT_ALIASES: Dict[str, str] = {
+    "": "",
+    "default": "",
+    "auto": "",
+    "reset": "",
+    "默认": "",
+    "跟随默认": "",
+    "none": "none",
+    "off": "none",
+    "0": "none",
+    "关闭": "none",
+    "不思考": "none",
+    "无": "none",
+    "minimal": "minimal",
+    "min": "minimal",
+    "极低": "minimal",
+    "最简": "minimal",
+    "low": "low",
+    "l": "low",
+    "低": "low",
+    "浅": "low",
+    "medium": "medium",
+    "med": "medium",
+    "m": "medium",
+    "中": "medium",
+    "中等": "medium",
+    "适中": "medium",
+    "high": "high",
+    "h": "high",
+    "高": "high",
+    "深": "high",
+    "xhigh": "xhigh",
+    "extra-high": "xhigh",
+    "extra_high": "xhigh",
+    "extrahigh": "xhigh",
+    "xh": "xhigh",
+    "超高": "xhigh",
+    "极高": "xhigh",
+    "max": "max",
+    "maximum": "max",
+    "最大": "max",
+    "极限": "max",
+}
+
+
+def allowed_efforts_for_provider(provider: Optional[str] = None) -> tuple:
+    prov = (provider or "").strip().lower()
+    if prov == "claude":
+        return CLAUDE_EFFORT_LEVELS
+    if prov == "codex":
+        return CODEX_EFFORT_LEVELS
+    return ALL_EFFORT_LEVELS
+
+
+def parse_effort_input(raw: Optional[str], provider: Optional[str] = None) -> tuple:
+    """
+    校验并规范化思考深度输入。
+    返回 (normalized_value, is_valid, error_message)。
+    空字符串 "" 表示恢复/跟随底层 CLI 默认配置。
+    """
+    if raw is None:
+        return "", True, ""
+    key = str(raw).strip().lower()
+    if key not in EFFORT_ALIASES:
+        allowed = " / ".join(allowed_efforts_for_provider(provider))
+        return "", False, f"不支持的思考深度 `{raw}`，可选值：{allowed}（或 default 恢复默认）"
+    val = EFFORT_ALIASES[key]
+    if not val:
+        return "", True, ""
+    allowed_set = allowed_efforts_for_provider(provider)
+    if val not in allowed_set:
+        # Codex 不支持 max 时自动提示可用档位；Claude 不支持 none/minimal 同理
+        allowed_txt = " / ".join(allowed_set)
+        prov_label = (provider or "当前引擎").capitalize()
+        return "", False, f"{prov_label} 不支持思考深度 `{val}`，可选值：{allowed_txt}（或 default 恢复默认）"
+    return val, True, ""
+
+
+def normalize_effort(raw: Optional[str], provider: Optional[str] = None, default: str = "") -> str:
+    if raw is None:
+        return default
+    val, ok, _ = parse_effort_input(raw, provider=provider)
+    return val if ok else default
 
 MODE_ALIASES: Dict[str, PermissionMode] = {
     "auto": "full-auto",
@@ -116,6 +203,7 @@ class SessionRecord:
     cwd: str
     mode: PermissionMode = "full-auto"
     model: str = ""
+    reasoning_effort: str = ""
     remote_session_id: str = ""
     channel_key: str = ""
     source: str = "webui"  # "qq" | "webui" | "fc"

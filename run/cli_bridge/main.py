@@ -39,7 +39,15 @@ from .executor import (
     resolve_images,
     split_qq_chunks,
 )
-from .models import PendingInteraction, SessionRecord, TurnResult, canonical_cwd, normalize_mode
+from .models import (
+    PendingInteraction,
+    SessionRecord,
+    TurnResult,
+    allowed_efforts_for_provider,
+    canonical_cwd,
+    normalize_mode,
+    parse_effort_input,
+)
 from .runtime import (
     CLI_PREFIXES,
     EXIT_ATTACH_WORDS,
@@ -78,6 +86,7 @@ def _get_help_text(provider: Optional[str] = None) -> str:
         f"• {p_cmd} mode <auto|ask|readonly> ：切换权限档位（全自动 / 双向审批 / 只读）\n"
         f"• {p_cmd} cd <目录> ：切换工作目录（支持项目外任意路径）\n"
         f"• {p_cmd} model [模型名] ：查看或切换模型\n"
+        f"• {p_cmd} effort [档位] ：查看或切换思考深度（{' / '.join(allowed_efforts_for_provider(provider))} / default）\n"
         f"• {p_cmd} sessions / switch <序号或ID> ：查看与切换历史会话\n"
         f"• {p_cmd} new [目录] ：新建独立会话（保留旧会话历史）\n"
         f"• {p_cmd} status / diff / stop ：查看实时进度、代码改动或优雅中止\n"
@@ -433,12 +442,13 @@ async def _dispatch_qq_turn(
         return
 
     mode_badge = {"full-auto": "全自动", "ask": "双向审批", "readonly": "只读"}.get(session.mode, session.mode)
+    effort_badge = f" · 深度 {session.reasoning_effort}" if session.reasoning_effort else ""
     img_note = f"（含 {len(image_paths)} 张图）" if image_paths else ""
     cwd_short = os.path.basename(session.cwd) or session.cwd
     await _send_and_link(
         bot,
         event,
-        f"🚀 已启动 {session.provider.capitalize()} [{mode_badge} · {cwd_short}]{img_note}，执行中可继续发消息中途纠偏…",
+        f"🚀 已启动 {session.provider.capitalize()} [{mode_badge}{effort_badge} · {cwd_short}]{img_note}，执行中可继续发消息中途纠偏…",
         session.session_id,
         channel_key,
     )
@@ -484,6 +494,7 @@ async def run_cli_tool(
     reset_session: bool = False,
     cwd: Optional[str] = None,
     mode: Optional[str] = None,
+    reasoning_effort: Optional[str] = None,
     image_path: Optional[str] = None,
     **kwargs,
 ) -> str:
@@ -510,6 +521,11 @@ async def run_cli_tool(
     if cwd and not os.path.isdir(os.path.expanduser(cwd)):
         return f"指定的工作目录不存在：{cwd}"
 
+    if reasoning_effort is not None and str(reasoning_effort).strip():
+        _, eff_ok, eff_err = parse_effort_input(reasoning_effort, provider=prov)
+        if not eff_ok:
+            return eff_err
+
     session = rt.get_or_create_channel_session(
         channel_key=channel_key,
         provider=prov,  # type: ignore[arg-type]
@@ -519,6 +535,7 @@ async def run_cli_tool(
         reset=bool(reset_session),
         cwd=cwd,
         mode=mode,
+        reasoning_effort=reasoning_effort,
     )
 
     imgs = await resolve_images(bot, event, raw_image=image_path)
@@ -920,7 +937,7 @@ def main(bot, config):
                     f"• 会话 ID：{session.session_id}（远端：{session.remote_session_id[:12] or '未建连'}）",
                     f"• 运行状态：{st_label}" + (f"（已运行 {_format_duration(snap['elapsed_sec'])}）" if snap else ""),
                     f"• 连续模式：{'已开启（发 /exit 退出）' if attached_sid == session.session_id else '未开启'}",
-                    f"• 权限档位：{session.mode} | 模型：{session.model or '默认'}",
+                    f"• 权限档位：{session.mode} | 模型：{session.model or '默认'} | 思考深度：{session.reasoning_effort or '默认'}",
                     f"• 工作目录：{session.cwd}",
                     f"• 累计轮次：{session.turn_count} 轮 | Token：{session.total_input_tokens + session.total_output_tokens:,}",
                 ]
@@ -1036,6 +1053,56 @@ def main(bot, config):
                     bot,
                     event,
                     f"🧠 已切换模型为：`{target_model or '跟随 CLI 默认配置'}`",
+                    session.session_id,
+                    channel_key,
+                )
+                return
+
+            # effort [level] / thinking / reasoning
+            effort_prefixes = ("effort", "thinking", "reasoning", "思考", "深度")
+            matched_effort_cmd = next((ep for ep in effort_prefixes if sub_low == ep or sub_low.startswith(ep + " ")), None)
+            if matched_effort_cmd:
+                arg = sub_text[len(matched_effort_cmd):].strip()
+                session = rt.get_or_create_channel_session(
+                    channel_key=channel_key,
+                    provider=provider,  # type: ignore[arg-type]
+                    owner_user_id=str(event.user_id),
+                    group_id=str(group_id) if group_id is not None else None,
+                    source="qq",
+                )
+                allowed_txt = " / ".join(allowed_efforts_for_provider(provider))
+                if not arg:
+                    extra = ""
+                    if provider == "codex":
+                        ms = await asyncio.to_thread(rt.codex.list_models)
+                        if ms:
+                            cur_m = next((m for m in ms if session.model and m["id"] == session.model), None) or next((m for m in ms if m.get("is_default")), None)
+                            if cur_m and cur_m.get("supported_reasoning_efforts"):
+                                m_effs = [str(e.get("effort") or "") for e in cur_m["supported_reasoning_efforts"] if e.get("effort")]
+                                if m_effs:
+                                    def_e = cur_m.get("default_reasoning_effort") or "默认"
+                                    extra = f"\n当前模型（{cur_m['id']}）声明档位：{' / '.join(m_effs)}（模型默认：{def_e}）"
+                    await _send_and_link(
+                        bot,
+                        event,
+                        (
+                            f"当前思考深度：`{session.reasoning_effort or '跟随 CLI 默认配置'}`{extra}\n"
+                            f"可选档位：{allowed_txt}（支持中文如 低/中/高/超高，发 `default` 恢复默认）\n"
+                            f"用法：`{matched_prefix} effort <档位>`"
+                        ),
+                        session.session_id,
+                        channel_key,
+                    )
+                    return
+                norm_eff, ok, err_msg = parse_effort_input(arg, provider=provider)
+                if not ok:
+                    await _send_and_link(bot, event, f"⚠️ {err_msg}", session.session_id, channel_key)
+                    return
+                rt.update_session_settings(session.session_id, reasoning_effort=norm_eff)
+                await _send_and_link(
+                    bot,
+                    event,
+                    f"🎯 已切换思考深度为：`{norm_eff or '跟随 CLI 默认配置'}`（下一轮生效）",
                     session.session_id,
                     channel_key,
                 )

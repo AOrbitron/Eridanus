@@ -30,14 +30,18 @@ from framework_common.database_util.token_usage import record_token_usage
 from .backends.codex_backend import CodexBackend
 from .backends.claude_backend import ClaudeBackend
 from .models import (
+    CLAUDE_EFFORT_LEVELS,
     CLIEvent,
+    CODEX_EFFORT_LEVELS,
     PendingInteraction,
     PermissionMode,
     ProviderType,
     SessionRecord,
     TurnResult,
     canonical_cwd,
+    normalize_effort,
     normalize_mode,
+    parse_effort_input,
 )
 from .session_store import CLISessionStore, REPO_ROOT, get_session_store
 
@@ -277,6 +281,10 @@ class CLIBridgeRuntime:
         cfg = self._get_cfg()
         return normalize_mode(cfg.get("default_mode", "full-auto"), "full-auto")
 
+    def get_default_reasoning_effort(self, provider: Optional[str] = None) -> str:
+        cfg = self._get_cfg()
+        return normalize_effort(cfg.get("default_reasoning_effort", ""), provider=provider, default="")
+
     def get_default_cwd(self) -> str:
         cfg = self._get_cfg()
         raw = str(cfg.get("default_cwd") or "").strip()
@@ -486,6 +494,7 @@ class CLIBridgeRuntime:
         cwd: Optional[str] = None,
         mode: Optional[str] = None,
         model: str = "",
+        reasoning_effort: Optional[str] = None,
     ) -> SessionRecord:
         if not reset:
             existing = self.store.get_active_session(channel_key, provider)
@@ -497,15 +506,25 @@ class CLIBridgeRuntime:
                     patch["mode"] = normalize_mode(mode, existing.mode)
                 if model:
                     patch["model"] = model
+                if reasoning_effort is not None:
+                    eff_val, eff_ok, _ = parse_effort_input(reasoning_effort, provider=provider)
+                    if eff_ok:
+                        patch["reasoning_effort"] = eff_val
                 if patch:
                     existing = self.store.update_session(existing.session_id, **patch) or existing
                 return existing
 
+        init_effort = (
+            normalize_effort(reasoning_effort, provider=provider, default="")
+            if reasoning_effort is not None
+            else self.get_default_reasoning_effort(provider)
+        )
         rec = self.store.create_session(
             provider=provider,
             cwd=cwd or self.get_default_cwd(),
             mode=normalize_mode(mode, self.get_default_mode()),
             model=model or "",
+            reasoning_effort=init_effort,
             channel_key=channel_key,
             source=source,
             owner_user_id=owner_user_id,
@@ -521,17 +540,24 @@ class CLIBridgeRuntime:
         cwd: Optional[str] = None,
         mode: Optional[str] = None,
         model: str = "",
+        reasoning_effort: Optional[str] = None,
         title: str = "",
         channel_key: str = "",
         source: str = "webui",
         owner_user_id: Optional[str] = None,
         group_id: Optional[str] = None,
     ) -> SessionRecord:
+        init_effort = (
+            normalize_effort(reasoning_effort, provider=provider, default="")
+            if reasoning_effort is not None
+            else self.get_default_reasoning_effort(provider)
+        )
         rec = self.store.create_session(
             provider=provider,
             cwd=cwd or self.get_default_cwd(),
             mode=normalize_mode(mode, self.get_default_mode()),
             model=model or "",
+            reasoning_effort=init_effort,
             title=title or "",
             channel_key=channel_key,
             source=source,
@@ -548,6 +574,7 @@ class CLIBridgeRuntime:
         cwd: Optional[str] = None,
         mode: Optional[str] = None,
         model: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
         title: Optional[str] = None,
     ) -> Tuple[Optional[SessionRecord], str]:
         rec = self.store.get_session(session_id)
@@ -563,6 +590,11 @@ class CLIBridgeRuntime:
             patch["mode"] = normalize_mode(mode, rec.mode)
         if model is not None:
             patch["model"] = str(model).strip()
+        if reasoning_effort is not None:
+            eff_val, eff_ok, eff_err = parse_effort_input(reasoning_effort, provider=rec.provider)
+            if not eff_ok:
+                return None, eff_err
+            patch["reasoning_effort"] = eff_val
         if title is not None and str(title).strip():
             patch["title"] = str(title).strip()[:80]
         updated = self.store.update_session(session_id, **patch) or rec
@@ -626,10 +658,11 @@ class CLIBridgeRuntime:
             active_count = sum(1 for r in self._active_runs.values() if r.future and not r.future.done())
             pending_count = sum(1 for inter, _, _ in self._interactions.values() if not inter.resolved)
         return {
-            "codex": {**codex_info, "models": codex_models},
-            "claude": claude_info,
+            "codex": {**codex_info, "models": codex_models, "effort_levels": list(CODEX_EFFORT_LEVELS)},
+            "claude": {**claude_info, "effort_levels": list(CLAUDE_EFFORT_LEVELS)},
             "default_cwd": self.get_default_cwd(),
             "default_mode": self.get_default_mode(),
+            "default_reasoning_effort": self.get_default_reasoning_effort(),
             "active_runs": active_count,
             "pending_interactions": pending_count,
         }
@@ -946,6 +979,7 @@ class CLIBridgeRuntime:
                             cwd=rec.cwd,
                             mode=rec.mode,
                             model=rec.model,
+                            reasoning_effort=rec.reasoning_effort,
                             remote_thread_id=rec.remote_session_id,
                             image_paths=current_imgs,
                             developer_instructions=current_dev_inst,
@@ -962,6 +996,7 @@ class CLIBridgeRuntime:
                             cwd=rec.cwd,
                             mode=rec.mode,
                             model=rec.model,
+                            reasoning_effort=rec.reasoning_effort,
                             remote_session_id=rec.remote_session_id,
                             image_paths=current_imgs,
                             append_system_prompt=current_dev_inst,

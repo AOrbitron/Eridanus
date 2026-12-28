@@ -22,6 +22,7 @@ from .models import (
     ProviderType,
     SessionRecord,
     canonical_cwd,
+    normalize_effort,
     normalize_mode,
 )
 
@@ -63,6 +64,7 @@ class CLISessionStore:
                         cwd TEXT NOT NULL,
                         mode TEXT NOT NULL DEFAULT 'full-auto',
                         model TEXT NOT NULL DEFAULT '',
+                        reasoning_effort TEXT NOT NULL DEFAULT '',
                         remote_session_id TEXT NOT NULL DEFAULT '',
                         channel_key TEXT NOT NULL DEFAULT '',
                         source TEXT NOT NULL DEFAULT 'webui',
@@ -119,6 +121,10 @@ class CLISessionStore:
                     );
                     """
                 )
+                # 兼容旧版数据库：自动补充 reasoning_effort 字段
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(cli_sessions)").fetchall()}
+                if "reasoning_effort" not in cols:
+                    conn.execute("ALTER TABLE cli_sessions ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT ''")
                 # 服务重启后，将遗留的 running / waiting_interaction 状态复位为 idle
                 conn.execute(
                     "UPDATE cli_sessions SET status='idle' WHERE status IN ('running', 'waiting_interaction')"
@@ -195,6 +201,7 @@ class CLISessionStore:
             cwd=row["cwd"] or canonical_cwd(REPO_ROOT),
             mode=normalize_mode(row["mode"], "full-auto"),
             model=row["model"] or "",
+            reasoning_effort=(row["reasoning_effort"] or "") if "reasoning_effort" in row.keys() else "",
             remote_session_id=row["remote_session_id"] or "",
             channel_key=row["channel_key"] or "",
             source=row["source"] or "webui",
@@ -218,6 +225,7 @@ class CLISessionStore:
         cwd: Optional[str] = None,
         mode: PermissionMode = "full-auto",
         model: str = "",
+        reasoning_effort: str = "",
         title: str = "",
         channel_key: str = "",
         source: str = "webui",
@@ -229,6 +237,7 @@ class CLISessionStore:
         sid = f"cli_{uuid.uuid4().hex[:10]}"
         norm_cwd = canonical_cwd(cwd or REPO_ROOT)
         norm_mode = normalize_mode(mode, "full-auto")
+        norm_effort = normalize_effort(reasoning_effort, provider=provider, default="")
         clean_title = (title or "").strip() or f"{provider.capitalize()} · {os.path.basename(norm_cwd) or norm_cwd}"
 
         with self._lock:
@@ -242,13 +251,13 @@ class CLISessionStore:
                 conn.execute(
                     """
                     INSERT INTO cli_sessions(
-                        session_id, provider, title, cwd, mode, model, remote_session_id,
+                        session_id, provider, title, cwd, mode, model, reasoning_effort, remote_session_id,
                         channel_key, source, owner_user_id, group_id, status,
                         created_at, updated_at, last_prompt, turn_count, is_active_for_channel
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
-                        sid, provider, clean_title, norm_cwd, norm_mode, model or "", "",
+                        sid, provider, clean_title, norm_cwd, norm_mode, model or "", norm_effort, "",
                         channel_key or "", source or "webui",
                         str(owner_user_id) if owner_user_id is not None else None,
                         str(group_id) if group_id is not None else None,
@@ -340,7 +349,7 @@ class CLISessionStore:
 
     def update_session(self, session_id: str, **fields: Any) -> Optional[SessionRecord]:
         allowed = {
-            "title", "cwd", "mode", "model", "remote_session_id", "status",
+            "title", "cwd", "mode", "model", "reasoning_effort", "remote_session_id", "status",
             "last_prompt", "turn_count", "total_input_tokens", "total_output_tokens",
             "total_cached_tokens", "total_cost_usd", "updated_at", "channel_key",
             "is_active_for_channel",
@@ -352,6 +361,8 @@ class CLISessionStore:
             updates["cwd"] = canonical_cwd(updates["cwd"])
         if "mode" in updates:
             updates["mode"] = normalize_mode(updates["mode"], "full-auto")
+        if "reasoning_effort" in updates:
+            updates["reasoning_effort"] = normalize_effort(updates["reasoning_effort"], default="")
         if "updated_at" not in updates:
             updates["updated_at"] = time.time()
 

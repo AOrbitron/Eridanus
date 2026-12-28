@@ -7,6 +7,10 @@ permission_level: 10
 # 默认权限档位：full-auto（全自动执行）| ask（危险命令/文件修改/追问双向审批）| readonly（只读分析）
 default_mode: "full-auto"
 
+# 默认思考深度（留空表示跟随底层 CLI 自身配置，如 ~/.codex/config.toml 中的 model_reasoning_effort）
+# Codex 可选：none | minimal | low | medium | high | xhigh；Claude 可选：low | medium | high | xhigh | max
+default_reasoning_effort: ""
+
 # 默认工作目录（留空表示 Eridanus 项目根目录）
 default_cwd: ""
 

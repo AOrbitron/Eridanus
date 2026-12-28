@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from framework_common.utils.system_logger import get_logger
 
 from ..models import (
+    CLAUDE_EFFORT_LEVELS,
     PermissionMode,
     TurnResult,
     canonical_cwd,
@@ -123,6 +124,7 @@ class ClaudeBackend:
         cwd: str,
         mode: PermissionMode = "full-auto",
         model: str = "",
+        reasoning_effort: str = "",
         remote_session_id: str = "",
         image_paths: Optional[List[str]] = None,
         append_system_prompt: str = "",
@@ -167,6 +169,9 @@ class ClaudeBackend:
 
         if model:
             cmd.extend(["--model", model])
+        effort_val = (reasoning_effort or "").strip().lower()
+        if effort_val in CLAUDE_EFFORT_LEVELS:
+            cmd.extend(["--effort", effort_val])
         if is_resume:
             cmd.extend(["--resume", remote_session_id.strip()])
         if append_system_prompt and not is_resume:
@@ -465,6 +470,7 @@ class ClaudeBackend:
                     cwd=cwd,
                     mode=mode,
                     model=model,
+                    reasoning_effort=effort_val,
                     remote_session_id="",
                     image_paths=image_paths,
                     append_system_prompt=append_system_prompt,

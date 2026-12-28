@@ -190,7 +190,7 @@ class CodexBackend:
         self._fallback_procs: Dict[str, subprocess.Popen] = {}
         # Track active threads loaded in current app-server instance and their last applied config
         self._loaded_threads: set[str] = set()
-        self._loaded_thread_configs: Dict[str, Tuple[str, str, str, str]] = {}
+        self._loaded_thread_configs: Dict[str, Tuple[str, str, str, str, str]] = {}
         self._closed = False
 
     def resolve_binary(self) -> Optional[str]:
@@ -704,10 +704,24 @@ class CodexBackend:
             out = []
             for m in items:
                 if isinstance(m, dict):
+                    raw_efforts = m.get("supportedReasoningEfforts") or []
+                    supported_efforts: List[Dict[str, str]] = []
+                    for ef in raw_efforts:
+                        if isinstance(ef, dict):
+                            val = str(ef.get("reasoningEffort") or ef.get("effort") or "").strip()
+                            if val:
+                                supported_efforts.append({
+                                    "effort": val,
+                                    "description": str(ef.get("description") or "").strip(),
+                                })
+                        elif isinstance(ef, str) and ef.strip():
+                            supported_efforts.append({"effort": ef.strip(), "description": ""})
                     out.append({
                         "id": str(m.get("id") or m.get("model") or m.get("slug") or ""),
                         "display_name": str(m.get("displayName") or m.get("id") or m.get("model") or ""),
                         "is_default": bool(m.get("isDefault", False)),
+                        "default_reasoning_effort": str(m.get("defaultReasoningEffort") or "").strip(),
+                        "supported_reasoning_efforts": supported_efforts,
                     })
             return [x for x in out if x["id"]]
         except Exception as exc:
@@ -783,6 +797,7 @@ class CodexBackend:
         cwd: str,
         mode: PermissionMode = "full-auto",
         model: str = "",
+        reasoning_effort: str = "",
         remote_thread_id: str = "",
         image_paths: Optional[List[str]] = None,
         developer_instructions: str = "",
@@ -796,6 +811,7 @@ class CodexBackend:
         norm_cwd = canonical_cwd(cwd)
         if not os.path.isdir(norm_cwd):
             norm_cwd = canonical_cwd(os.getcwd())
+        effort_val = (reasoning_effort or "").strip().lower()
 
         if self._ensure_app_server():
             res = self._run_turn_app_server(
@@ -804,6 +820,7 @@ class CodexBackend:
                 cwd=norm_cwd,
                 mode=mode,
                 model=model,
+                reasoning_effort=effort_val,
                 remote_thread_id=remote_thread_id,
                 image_paths=image_paths,
                 developer_instructions=developer_instructions,
@@ -826,6 +843,7 @@ class CodexBackend:
                         cwd=norm_cwd,
                         mode=mode,
                         model=model,
+                        reasoning_effort=effort_val,
                         remote_thread_id=remote_thread_id,
                         image_paths=image_paths,
                         developer_instructions=developer_instructions,
@@ -845,6 +863,7 @@ class CodexBackend:
                     cwd=norm_cwd,
                     mode=mode,
                     model=model,
+                    reasoning_effort=effort_val,
                     remote_thread_id=remote_thread_id,
                     image_paths=image_paths,
                     timeout=timeout,
@@ -860,6 +879,7 @@ class CodexBackend:
             cwd=norm_cwd,
             mode=mode,
             model=model,
+            reasoning_effort=effort_val,
             remote_thread_id=remote_thread_id,
             image_paths=image_paths,
             timeout=timeout,
@@ -875,6 +895,7 @@ class CodexBackend:
         cwd: str,
         mode: PermissionMode,
         model: str,
+        reasoning_effort: str,
         remote_thread_id: str,
         image_paths: Optional[List[str]],
         developer_instructions: str,
@@ -889,8 +910,9 @@ class CodexBackend:
         approval_policy, sandbox_mode = _mode_to_codex_policy(mode, self._full_auto_sandbox)
         thread_id = (remote_thread_id or "").strip()
         active_model = model or ""
+        effort_val = (reasoning_effort or "").strip().lower()
         resumed_notice = ""
-        desired_cfg = (cwd, approval_policy, sandbox_mode, model or "")
+        desired_cfg = (cwd, approval_policy, sandbox_mode, model or "", effort_val)
         skipped_resume = False
 
         # 1. Start or Resume Thread
@@ -1048,6 +1070,8 @@ class CodexBackend:
             }
             if model:
                 turn_params["model"] = model
+            if effort_val:
+                turn_params["effort"] = effort_val
 
             try:
                 turn_resp = self._rpc_call("turn/start", turn_params, timeout=25.0)
@@ -1065,6 +1089,7 @@ class CodexBackend:
                         cwd=cwd,
                         mode=mode,
                         model=model,
+                        reasoning_effort=effort_val,
                         remote_thread_id=thread_id,
                         image_paths=image_paths,
                         developer_instructions=developer_instructions,
@@ -1157,6 +1182,7 @@ class CodexBackend:
         cwd: str,
         mode: PermissionMode,
         model: str,
+        reasoning_effort: str,
         remote_thread_id: str,
         image_paths: Optional[List[str]],
         timeout: float,
@@ -1176,6 +1202,7 @@ class CodexBackend:
             )
 
         is_resume = bool(remote_thread_id)
+        effort_val = (reasoning_effort or "").strip().lower()
         cmd = [exe, "exec"]
         if is_resume:
             cmd.append("resume")
@@ -1190,6 +1217,8 @@ class CodexBackend:
             cmd.extend(["-C", cwd])
         if model:
             cmd.extend(["-m", model])
+        if effort_val:
+            cmd.extend(["-c", f"model_reasoning_effort={effort_val}"])
         for img in image_paths or []:
             if img and os.path.isfile(img):
                 cmd.extend(["-i", os.path.abspath(img)])
@@ -1338,6 +1367,7 @@ class CodexBackend:
                     cwd=cwd,
                     mode=mode,
                     model=model,
+                    reasoning_effort=effort_val,
                     remote_thread_id="",
                     image_paths=image_paths,
                     timeout=timeout,

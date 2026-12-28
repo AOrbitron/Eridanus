@@ -42,6 +42,11 @@ function_declarations = [
                     "enum": ["full-auto", "ask", "readonly"],
                     "description": "可选：权限档位。full-auto（全自动，默认）、ask（危险命令/修改前向用户审批）、readonly（只读分析）",
                 },
+                "reasoning_effort": {
+                    "type": "string",
+                    "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "default"],
+                    "description": "可选：思考深度。Codex 支持 none/minimal/low/medium/high/xhigh；Claude 支持 low/medium/high/xhigh/max；default 表示跟随 CLI 默认",
+                },
                 "image_path": {
                     "type": "string",
                     "description": "可选：附带图片的本地路径或 URL",
