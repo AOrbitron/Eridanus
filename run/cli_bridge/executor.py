@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from framework_common.utils.system_logger import get_logger
 from framework_common.utils.utils import (
@@ -28,11 +28,267 @@ RUNNING_TASKS: Dict[str, Dict[str, Any]] = {}
 
 ANSI_REGEX = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
+# QQ 单条文本/合并转发 Node 节点安全长度上限（兼顾移动端可读性与 OneBot/Milky/NTQQ 字节限制）
+QQ_NODE_MAX_CHARS = 850
+QQ_NODE_MAX_BYTES = 2200
+QQ_MAX_FORWARD_NODES = 30
+
 
 def strip_ansi(text: str) -> str:
     if not text:
         return ""
     return ANSI_REGEX.sub("", text)
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _split_oversized_line(line: str, max_chars: int, max_bytes: int) -> List[str]:
+    """将单行超长文本按字符数与 UTF-8 字节数双上限安全切片，绝不截断多字节字符。"""
+    if not line:
+        return []
+    parts: List[str] = []
+    n = len(line)
+    idx = 0
+    while idx < n:
+        end = min(n, idx + max_chars)
+        seg = line[idx:end]
+        if _utf8_len(seg) > max_bytes:
+            lo, hi = 1, len(seg)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _utf8_len(seg[:mid]) <= max_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            end = idx + max(1, lo)
+            seg = line[idx:end]
+        parts.append(seg)
+        idx = end
+    return parts
+
+
+def split_qq_chunks(
+    text: str,
+    max_chars: int = QQ_NODE_MAX_CHARS,
+    max_bytes: int = QQ_NODE_MAX_BYTES,
+) -> List[str]:
+    """
+    将长文本按行边界切分为适合 QQ 单条消息/合并转发 Node 的安全片段：
+    - 每段严格满足 <= max_chars 字符且 <= max_bytes UTF-8 字节；
+    - 优先在换行边界处断开，保持代码块与列表排版可读。
+    """
+    cleaned = strip_ansi(text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not cleaned:
+        return []
+
+    max_c = max(120, int(max_chars or QQ_NODE_MAX_CHARS))
+    max_b = max(360, int(max_bytes or QQ_NODE_MAX_BYTES))
+
+    chunks: List[str] = []
+    buf_lines: List[str] = []
+    buf_chars = 0
+    buf_bytes = 0
+
+    def _flush() -> None:
+        nonlocal buf_lines, buf_chars, buf_bytes
+        if buf_lines:
+            joined = "\n".join(buf_lines).strip()
+            if joined:
+                chunks.append(joined)
+            buf_lines = []
+            buf_chars = 0
+            buf_bytes = 0
+
+    for raw_line in cleaned.split("\n"):
+        line_chars = len(raw_line)
+        line_bytes = _utf8_len(raw_line)
+
+        if line_chars > max_c or line_bytes > max_b:
+            _flush()
+            for piece in _split_oversized_line(raw_line, max_c, max_b):
+                if piece.strip():
+                    chunks.append(piece)
+            continue
+
+        sep_chars = 1 if buf_lines else 0
+        sep_bytes = 1 if buf_lines else 0
+        if buf_lines and (buf_chars + sep_chars + line_chars > max_c or buf_bytes + sep_bytes + line_bytes > max_b):
+            _flush()
+            sep_chars = 0
+            sep_bytes = 0
+
+        buf_lines.append(raw_line)
+        buf_chars += sep_chars + line_chars
+        buf_bytes += sep_bytes + line_bytes
+
+    _flush()
+    return chunks
+
+
+def _format_turn_meta_line(res: TurnResult) -> str:
+    """生成单轮执行的结构化元数据摘要行。"""
+    meta_parts: List[str] = []
+    if res.duration_sec > 0:
+        if res.duration_sec >= 60:
+            m, s = divmod(int(res.duration_sec), 60)
+            meta_parts.append(f"耗时 {m}m{s}s")
+        else:
+            meta_parts.append(f"耗时 {res.duration_sec:.1f}s")
+    if res.commands_run:
+        meta_parts.append(f"命令 {len(res.commands_run)} 次")
+    if res.files_changed:
+        meta_parts.append(f"改动 {len(res.files_changed)} 个文件")
+    total_tok = (res.input_tokens or 0) + (res.output_tokens or 0)
+    if total_tok > 0:
+        tok_str = f"Token {total_tok:,}"
+        if res.cost_usd > 0:
+            tok_str += f" (${res.cost_usd:.4f})"
+        meta_parts.append(tok_str)
+    meta_parts.append(f"会话 {res.session_id[-6:]}")
+    return " · ".join(meta_parts)
+
+
+def _format_turn_body(res: TurnResult, max_length: int = 6000) -> str:
+    """格式化单轮正文（不含脚标），并按 max_length 截断。"""
+    body = strip_ansi(res.final_text or "").strip()
+    if not body:
+        if res.status == "timeout":
+            body = f"⚠️【{res.provider.capitalize()} CLI 执行超时】\n{res.error}"
+        elif res.status == "interrupted":
+            body = f"⏹️【{res.provider.capitalize()} 任务已中断】\n{res.error or '已保留当前会话上下文，可继续追问或重试。'}"
+        elif not res.ok:
+            body = f"❌【{res.provider.capitalize()} 执行失败】\n{res.error or '未返回有效输出。'}"
+        else:
+            body = "CLI 执行完成，但未产生文本输出。"
+    elif not res.ok and res.error and res.error not in body:
+        body = f"{body}\n\n[状态: {res.status}] {res.error}"
+
+    budget = max(400, int(max_length or 6000))
+    if len(body) > budget:
+        body = body[:budget].rstrip() + f"\n\n... [输出较长，已截断前 {budget} 字符，完整记录可在 WebUI「CLI 工作台」查看]"
+    return body
+
+
+def build_turn_forward_nodes_data(
+    res: TurnResult,
+    *,
+    bot_name: str = "Eridanus",
+    distilled_brief: str = "",
+    persona_reply: Optional[str] = None,
+    max_output_length: int = 6000,
+    node_max_chars: int = QQ_NODE_MAX_CHARS,
+    node_max_bytes: int = QQ_NODE_MAX_BYTES,
+    max_nodes: int = QQ_MAX_FORWARD_NODES,
+) -> List[Tuple[str, str]]:
+    """
+    构建合并转发 Node 节点列表 [(nickname, text), ...]：
+    1. 人设转述汇报（若有，置于最前便于 QQ 聊天卡片外层直接预览）；
+    2. trigger_llm 精简客观汇报 + 本轮元数据；
+    3. Codex/Claude 执行过程（思考摘要、执行命令及输出摘录、改动文件清单）；
+    4. 最终详细输出 / 报错详情 + 引用续聊提示。
+    每一条 Node 文本均经过 split_qq_chunks 严格控长，避免 QQ 单条消息超限被吞或拒发。
+    """
+    prov = res.provider.capitalize()
+    meta_line = _format_turn_meta_line(res)
+    status_badge = {
+        "completed": "✅ 已完成",
+        "timeout": "⚠️ 执行超时",
+        "interrupted": "⏹️ 已中止",
+        "failed": "❌ 执行失败",
+    }.get(res.status, res.status)
+
+    entries: List[Tuple[str, str]] = []
+
+    def _append_section(nickname: str, text: str) -> None:
+        for chunk in split_qq_chunks(text, max_chars=node_max_chars, max_bytes=node_max_bytes):
+            entries.append((nickname, chunk))
+
+    # 1. 主模型人设转述（若有）
+    clean_persona = (persona_reply or "").strip()
+    if clean_persona:
+        _append_section(bot_name or "Eridanus", clean_persona)
+
+    # 2. trigger_llm 精简汇报 + 状态元数据
+    clean_brief = (distilled_brief or "").strip()
+    if clean_brief:
+        brief_block = f"📋【{prov} 执行汇报 · {status_badge}】\n{clean_brief}\n\n─── {meta_line} ───"
+        _append_section(f"{prov} 汇报", brief_block)
+    else:
+        _append_section(f"{prov} 概览", f"📌【{prov} 任务状态 · {status_badge}】\n{meta_line}")
+
+    # 3. 执行过程：思考摘要 / 命令执行记录 / 改动文件清单
+    reasoning = strip_ansi(res.reasoning_summary or "").strip()
+    if reasoning:
+        if len(reasoning) > 1800:
+            reasoning = reasoning[:1800].rstrip() + "\n... [思考过程已节选]"
+        _append_section(f"{prov} 思考过程", f"🧠【思考摘要】\n{reasoning}")
+
+    cmds = res.commands_run or []
+    if cmds:
+        cmd_lines: List[str] = [f"💻【执行命令（共 {len(cmds)} 次）】"]
+        for idx, c in enumerate(cmds[:15], 1):
+            cmd_str = strip_ansi(str(c.get("command") or "")).strip()
+            if len(cmd_str) > 180:
+                cmd_str = cmd_str[:180] + "..."
+            exit_code = c.get("exit_code")
+            st = str(c.get("status") or "")
+            code_tag = f"exit={exit_code}" if exit_code is not None else (st or "done")
+            cmd_lines.append(f"{idx}. [{code_tag}] {cmd_str}")
+            out_tail = strip_ansi(str(c.get("output") or "")).strip()
+            if out_tail:
+                if len(out_tail) > 260:
+                    out_tail = "..." + out_tail[-260:]
+                indented = "\n".join(f"   {ln}" for ln in out_tail.splitlines()[:6])
+                cmd_lines.append(indented)
+        if len(cmds) > 15:
+            cmd_lines.append(f"... [其余 {len(cmds) - 15} 条命令请在 WebUI「CLI 工作台」查看]")
+        _append_section(f"{prov} 执行过程", "\n".join(cmd_lines))
+
+    files = res.files_changed or []
+    if files:
+        seen_files: List[str] = []
+        for f in files:
+            p = str(f.get("path") or "").strip()
+            k = str(f.get("kind") or "update").strip()
+            if p:
+                item = f"• [{k}] {p}"
+                if item not in seen_files:
+                    seen_files.append(item)
+        if seen_files:
+            file_lines = [f"📝【改动文件（共 {len(seen_files)} 个）】"] + seen_files[:25]
+            if len(seen_files) > 25:
+                file_lines.append(f"... [其余 {len(seen_files) - 25} 个文件已省略]")
+            _append_section(f"{prov} 文件改动", "\n".join(file_lines))
+
+    # 4. 最终详细输出 / 错误详情
+    body = _format_turn_body(res, max_length=max_output_length)
+    body_chunks = split_qq_chunks(body, max_chars=node_max_chars, max_bytes=node_max_bytes)
+    footer = f"\n\n─── {meta_line} ───\n💡 直接引用本条消息即可续聊"
+    if body_chunks:
+        last = body_chunks[-1]
+        if len(last) + len(footer) <= node_max_chars and _utf8_len(last + footer) <= node_max_bytes:
+            body_chunks[-1] = last + footer
+        else:
+            body_chunks.append(footer.strip())
+        for idx, c in enumerate(body_chunks):
+            label = f"{prov} CLI" if len(body_chunks) == 1 else f"{prov} CLI ({idx + 1}/{len(body_chunks)})"
+            entries.append((label, c))
+    else:
+        entries.append((f"{prov} CLI", f"─── {meta_line} ───\n💡 直接引用本条消息即可续聊"))
+
+    # 5. 总节点数兜底上限（防止超过 QQ 合并转发节点数限制）
+    cap = max(5, int(max_nodes or QQ_MAX_FORWARD_NODES))
+    if len(entries) > cap:
+        omitted = len(entries) - (cap - 1)
+        entries = entries[:cap - 1]
+        entries.append((
+            f"{prov} CLI",
+            f"... [后续还有 {omitted} 条过程/输出消息已折叠，请在 WebUI「CLI 工作台」查看完整记录]\n💡 直接引用本条消息即可续聊",
+        ))
+
+    return entries
 
 
 def extract_message_id(send_resp: Any) -> Optional[str]:
@@ -116,12 +372,17 @@ async def resolve_image(bot, event, raw_image: Optional[str] = None) -> Optional
 
 
 def format_interaction_card(inter: PendingInteraction) -> str:
-    """将待确认审批或 Agent 追问格式化为清晰直观的 QQ 交互卡片。"""
+    """将待确认审批或 Agent 追问格式化为清晰直观的 QQ 交互卡片（限制单条长度防超限）。"""
     p_name = inter.provider.capitalize()
+    raw_summary = strip_ansi(inter.summary or "").strip()
+    if len(raw_summary) > 550 or _utf8_len(raw_summary) > 1500:
+        parts = split_qq_chunks(raw_summary, max_chars=520, max_bytes=1400)
+        raw_summary = (parts[0] if parts else raw_summary[:520]) + "\n... [完整内容请在 WebUI「CLI 工作台」查看]"
+
     if inter.kind == "user_input":
         lines = [
             f"💬【{p_name} 需要你的确认与输入】",
-            inter.summary,
+            raw_summary,
             "",
             "👉 请直接回复选项编号（如 `1`）或输入你的具体回答，我会自动转交给正在等待中的 Agent。",
             f"（也可发送 `/{inter.provider} stop` 中止当前任务，或在 WebUI「CLI 工作台」中操作）",
@@ -131,7 +392,7 @@ def format_interaction_card(inter: PendingInteraction) -> str:
     lines = [
         f"🛡️【{p_name} 请求执行审批】",
         f"• 类型：{inter.title}",
-        inter.summary,
+        raw_summary,
         "",
         "👉 请直接回复：",
         "  • `y` / `同意` ：允许本次执行",
@@ -144,45 +405,9 @@ def format_interaction_card(inter: PendingInteraction) -> str:
 
 def format_turn_result(res: TurnResult, max_length: int = 6000) -> str:
     """格式化一轮 CLI 执行结果，严格执行长度截断，并附带结构化执行元数据。"""
-    body = strip_ansi(res.final_text or "").strip()
-    if not body:
-        if res.status == "timeout":
-            body = f"⚠️【{res.provider.capitalize()} CLI 执行超时】\n{res.error}"
-        elif res.status == "interrupted":
-            body = f"⏹️【{res.provider.capitalize()} 任务已中断】\n{res.error or '已保留当前会话上下文，可继续追问或重试。'}"
-        elif not res.ok:
-            body = f"❌【{res.provider.capitalize()} 执行失败】\n{res.error or '未返回有效输出。'}"
-        else:
-            body = "CLI 执行完成，但未产生文本输出。"
-    elif not res.ok and res.error and res.error not in body:
-        body = f"{body}\n\n[状态: {res.status}] {res.error}"
-
-    # 元数据摘要脚标
-    meta_parts: List[str] = []
-    if res.duration_sec > 0:
-        if res.duration_sec >= 60:
-            m, s = divmod(int(res.duration_sec), 60)
-            meta_parts.append(f"耗时 {m}m{s}s")
-        else:
-            meta_parts.append(f"耗时 {res.duration_sec:.1f}s")
-    if res.commands_run:
-        meta_parts.append(f"命令 {len(res.commands_run)} 次")
-    if res.files_changed:
-        meta_parts.append(f"改动 {len(res.files_changed)} 个文件")
-    total_tok = (res.input_tokens or 0) + (res.output_tokens or 0)
-    if total_tok > 0:
-        tok_str = f"Token {total_tok:,}"
-        if res.cost_usd > 0:
-            tok_str += f" (${res.cost_usd:.4f})"
-        meta_parts.append(tok_str)
-    meta_parts.append(f"会话 {res.session_id[-6:]}")
-
-    footer = f"\n\n─── {' · '.join(meta_parts)} ───\n💡 直接引用本条消息即可续聊"
-
+    footer = f"\n\n─── {_format_turn_meta_line(res)} ───\n💡 直接引用本条消息即可续聊"
     budget = max(400, int(max_length or 6000) - len(footer))
-    if len(body) > budget:
-        body = body[:budget].rstrip() + f"\n\n... [输出较长，已截断前 {budget} 字符，完整记录可在 WebUI「CLI 工作台」查看]"
-
+    body = _format_turn_body(res, max_length=budget)
     return body + footer
 
 

@@ -36,7 +36,11 @@ enable_summary: true
 # 单次返回给 QQ 端或大模型工具的最大输出字符长度（超出则截断）
 max_output_length: 6000
 
-# 是否优先使用合并转发节点（Node）发送长内容（失败时自动降级为普通分段消息）
+# 单条 QQ 合并转发 Node 节点的最大字符数 / UTF-8 字节数（避免超出 QQ 单条长度限制）
+node_max_chars: 850
+node_max_bytes: 2200
+
+# 是否将人设转述、trigger_llm 汇报与执行过程统一打包为合并转发节点（Node）发送（失败自动降级分段文本）
 forward_nodes: true
 
 # 当会话 Resume 恢复失败（如会话在外部已过期或被删）时，是否自动开启全新会话重试

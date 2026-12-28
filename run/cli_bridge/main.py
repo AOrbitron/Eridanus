@@ -26,6 +26,10 @@ from framework_common.database_util.User import get_user
 from framework_common.utils.system_logger import get_logger
 
 from .executor import (
+    QQ_MAX_FORWARD_NODES,
+    QQ_NODE_MAX_BYTES,
+    QQ_NODE_MAX_CHARS,
+    build_turn_forward_nodes_data,
     distill_cli_result_with_trigger_llm,
     extract_message_id,
     format_interaction_card,
@@ -33,6 +37,7 @@ from .executor import (
     record_cli_summary_to_chat_context,
     relay_cli_brief_via_main_model,
     resolve_images,
+    split_qq_chunks,
 )
 from .models import PendingInteraction, SessionRecord, TurnResult, canonical_cwd, normalize_mode
 from .runtime import (
@@ -95,6 +100,51 @@ async def _send_and_link(
     return resp
 
 
+def _get_bot_display_name(config: Any) -> str:
+    try:
+        if hasattr(config, "common_config") and hasattr(config.common_config, "basic_config"):
+            name = str((config.common_config.basic_config or {}).get("bot") or "").strip()
+            if name:
+                return name
+    except Exception:
+        pass
+    return "Eridanus"
+
+
+def _get_bot_uid(bot: Any) -> str:
+    for attr in ("id", "self_id"):
+        val = getattr(bot, attr, None)
+        if val is not None and str(val).strip() not in ("", "0", "None"):
+            return str(val).strip()
+    return "10000"
+
+
+async def _send_forward_entries(
+    bot: Any,
+    event: Any,
+    entries: List[tuple],
+    session_id: str,
+    channel_key: str,
+) -> bool:
+    """将 [(nickname, chunk_text), ...] 发送为单条 QQ 合并转发 Node 消息；失败返回 False。"""
+    if not entries:
+        return False
+    uid = _get_bot_uid(bot)
+    nodes = [
+        Node(user_id=uid, nickname=str(nick or "CLI"), content=[Text(str(txt))])
+        for nick, txt in entries
+        if str(txt or "").strip()
+    ]
+    if not nodes:
+        return False
+    try:
+        await _send_and_link(bot, event, nodes, session_id, channel_key)
+        return True
+    except Exception as exc:
+        logger.warning(f"CLI bridge: 发送合并转发失败，将降级为分段文本: {exc}")
+        return False
+
+
 async def _send_result(
     bot: Any,
     event: Any,
@@ -103,25 +153,32 @@ async def _send_result(
     session_id: str,
     channel_key: str,
     forward_nodes: bool = True,
+    node_max_chars: int = QQ_NODE_MAX_CHARS,
+    node_max_bytes: int = QQ_NODE_MAX_BYTES,
 ) -> None:
     if not text:
         await _send_and_link(bot, event, "CLI 执行完毕，无输出内容。", session_id, channel_key)
         return
 
     nickname = f"{provider.capitalize()} CLI"
-    chunk_size = 1200
-    chunks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+    chunks = split_qq_chunks(text, max_chars=node_max_chars, max_bytes=node_max_bytes)
+    if not chunks:
+        await _send_and_link(bot, event, "CLI 执行完毕，无输出内容。", session_id, channel_key)
+        return
 
-    if forward_nodes and len(text) > 700:
-        try:
-            nodes = [
-                Node(user_id=str(getattr(bot, "id", "10000")), nickname=nickname, content=[Text(c)])
-                for c in chunks
+    if forward_nodes and (len(chunks) > 1 or len(text) > 500):
+        capped = chunks[:QQ_MAX_FORWARD_NODES]
+        if len(chunks) > QQ_MAX_FORWARD_NODES:
+            omitted = len(chunks) - (QQ_MAX_FORWARD_NODES - 1)
+            capped = chunks[:QQ_MAX_FORWARD_NODES - 1] + [
+                f"... [后续还有 {omitted} 段内容已折叠，请在 WebUI「CLI 工作台」查看完整记录]"
             ]
-            await _send_and_link(bot, event, nodes, session_id, channel_key)
+        entries = [
+            (nickname if len(capped) == 1 else f"{nickname} ({i + 1}/{len(capped)})", c)
+            for i, c in enumerate(capped)
+        ]
+        if await _send_forward_entries(bot, event, entries, session_id, channel_key):
             return
-        except Exception as exc:
-            logger.warning(f"CLI bridge: 发送合并转发失败，降级分段文本: {exc}")
 
     for chunk in chunks[:5]:
         await _send_and_link(bot, event, chunk, session_id, channel_key)
@@ -169,7 +226,7 @@ async def _progress_reporter(
             lines = [
                 f"⏳【{session.provider.capitalize()} 执行进展】",
                 f"• 已耗时：{_format_duration(snap.get('elapsed_sec', 0))}",
-                f"• 当前阶段：{snap.get('current_action') or '正在执行...'}",
+                f"• 当前阶段：{str(snap.get('current_action') or '正在执行...')[:160]}",
             ]
             files = snap.get("files_changed") or []
             if files:
@@ -180,7 +237,7 @@ async def _progress_reporter(
                 tail = "\n  > ".join(str(x)[:110] for x in steps[-3:])
                 lines.append(f"• 最近动态：\n  > {tail}")
             if snap.get("retry_warning"):
-                lines.append(f"• ⚠️ {snap['retry_warning']}")
+                lines.append(f"• ⚠️ {str(snap['retry_warning'])[:180]}")
             lines.append(f"\n💡 引用本消息或直接发 `/{session.provider} <补充>` 可中途纠偏；发 `/{session.provider} stop` 可优雅中止。")
             try:
                 await _send_and_link(bot, event, "\n".join(lines), session.session_id, channel_key)
@@ -229,23 +286,25 @@ async def _deliver_turn_result_to_qq(
 ) -> str:
     """
     任务完成交付链路：
-    1. 若开启 send_raw_result，向 QQ 发送结构化原始输出卡片（支持引用续聊，但绝不写入主模型上下文）；
-    2. 若开启 enable_summary，先由低成本 trigger_llm 将原始结果压缩为精简客观汇报，
-       再交由主回复模型按人设口吻自然转述，并仅将「精简汇报 + 转述回复」写入 core_reply 上下文。
+    1. 若开启 enable_summary，先由低成本 trigger_llm 将原始结果压缩为精简客观汇报，
+       再交由主回复模型按人设口吻自然转述，并仅将「精简汇报 + 转述回复」写入 core_reply 上下文
+       （原始 CLI 执行过程、日志与代码块绝不进入主模型上下文）；
+    2. 当 forward_nodes 与 send_raw_result 均开启时，将人设转述、trigger_llm 汇报、
+       CLI 执行过程（思考/命令/改动文件）及最终输出统一整理为一条合并转发 Node 卡片发送，
+       每条 Node 严格按 QQ 单条安全字符/字节上限自动切分，避免单条超限或群聊多条刷屏。
     """
     cfg = config.cli_bridge.config if hasattr(config, "cli_bridge") else {}
     max_len = int(cfg.get("max_output_length", 6000))
+    node_max_chars = max(300, min(int(cfg.get("node_max_chars", QQ_NODE_MAX_CHARS) or QQ_NODE_MAX_CHARS), 1200))
+    node_max_bytes = max(900, min(int(cfg.get("node_max_bytes", QQ_NODE_MAX_BYTES) or QQ_NODE_MAX_BYTES), 3600))
     forward_nodes = bool(cfg.get("forward_nodes", True))
     send_raw = bool(cfg.get("send_raw_result", True))
     enable_summary = bool(cfg.get("enable_summary", True)) and include_summary
 
-    if send_raw:
-        formatted = format_turn_result(res, max_length=max_len)
-        await _send_result(bot, event, session.provider, formatted, session.session_id, channel_key, forward_nodes=forward_nodes)
-
     uid = getattr(event, "user_id", None)
     gid = getattr(event, "group_id", None)
     distilled_brief = ""
+    persona_reply: Optional[str] = None
 
     if enable_summary:
         distilled_brief = await distill_cli_result_with_trigger_llm(
@@ -263,17 +322,6 @@ async def _deliver_turn_result_to_qq(
             user_id=uid,
             group_id=gid,
         )
-        if persona_reply:
-            try:
-                await _send_and_link(bot, event, persona_reply, session.session_id, channel_key)
-            except Exception:
-                pass
-        elif not send_raw and distilled_brief:
-            try:
-                await _send_and_link(bot, event, distilled_brief, session.session_id, channel_key)
-            except Exception:
-                pass
-
         # 仅将压缩后的汇报与转述回复写入聊天上下文，原始 CLI 输出与日志绝不污染主模型上下文！
         record_cli_summary_to_chat_context(
             config=config,
@@ -283,6 +331,44 @@ async def _deliver_turn_result_to_qq(
             user_id=uid,
             group_id=gid,
         )
+
+    # 统一合并转发 Node 卡片模式（包含人设转述 + trigger_llm 汇报 + 执行过程 + 详细结果，每条 Node 均严格控长）
+    if send_raw and forward_nodes:
+        entries = build_turn_forward_nodes_data(
+            res,
+            bot_name=_get_bot_display_name(config),
+            distilled_brief=distilled_brief,
+            persona_reply=persona_reply,
+            max_output_length=max_len,
+            node_max_chars=node_max_chars,
+            node_max_bytes=node_max_bytes,
+            max_nodes=QQ_MAX_FORWARD_NODES,
+        )
+        if await _send_forward_entries(bot, event, entries, session.session_id, channel_key):
+            return distilled_brief
+
+    # 降级或非合并转发模式：先安全分段发原始结果，再发转述/汇报
+    if send_raw:
+        formatted = format_turn_result(res, max_length=max_len)
+        await _send_result(
+            bot,
+            event,
+            session.provider,
+            formatted,
+            session.session_id,
+            channel_key,
+            forward_nodes=False,
+            node_max_chars=node_max_chars,
+            node_max_bytes=node_max_bytes,
+        )
+
+    final_summary_text = (persona_reply or "").strip() or (distilled_brief if (not send_raw and distilled_brief) else "")
+    if final_summary_text:
+        for chunk in split_qq_chunks(final_summary_text, max_chars=node_max_chars, max_bytes=node_max_bytes):
+            try:
+                await _send_and_link(bot, event, chunk, session.session_id, channel_key)
+            except Exception:
+                pass
 
     return distilled_brief
 
@@ -837,6 +923,8 @@ def main(bot, config):
                 if not diff_txt:
                     await _send_and_link(bot, event, "当前会话暂无捕获到的文件 Diff。", session.session_id, channel_key)
                     return
+                node_max_chars = max(300, min(int(current_cfg.get("node_max_chars", QQ_NODE_MAX_CHARS) or QQ_NODE_MAX_CHARS), 1200))
+                node_max_bytes = max(900, min(int(current_cfg.get("node_max_bytes", QQ_NODE_MAX_BYTES) or QQ_NODE_MAX_BYTES), 3600))
                 await _send_result(
                     bot,
                     event,
@@ -845,6 +933,8 @@ def main(bot, config):
                     session.session_id,
                     channel_key,
                     forward_nodes=bool(current_cfg.get("forward_nodes", True)),
+                    node_max_chars=node_max_chars,
+                    node_max_bytes=node_max_bytes,
                 )
                 return
 
