@@ -66,10 +66,31 @@ def _build_user_inputs(prompt: str, image_paths: Optional[List[str]] = None) -> 
     return inputs
 
 
-def _is_thread_missing_error(err_msg: str) -> bool:
+def _is_transport_error(err_msg: str) -> bool:
+    """识别 Codex app-server 子进程退出、管道断开或未运行的底层传输错误。"""
     low = (err_msg or "").lower()
     markers = (
-        "thread/resume",
+        "codex app-server 未运行",
+        "codex app-server 进程已退出",
+        "codex app-server 连接中断",
+        "codex app-server 管道写入失败",
+        "broken pipe",
+        "epipe",
+        "closed file",
+        "i/o operation on closed file",
+        "errno 32",
+        "errno 22",
+        "invalid argument",
+        "connection reset",
+    )
+    return any(m in low for m in markers)
+
+
+def _is_thread_missing_error(err_msg: str) -> bool:
+    if _is_transport_error(err_msg):
+        return False
+    low = (err_msg or "").lower()
+    markers = (
         "not found",
         "no rollout",
         "no conversation",
@@ -84,6 +105,8 @@ def _is_thread_missing_error(err_msg: str) -> bool:
 
 def _is_active_writer_error(err_msg: str) -> bool:
     """识别 Codex Rollout 线程被其他进程（如 Codex Desktop / 其他 CLI 实例）占用写入锁的报错。"""
+    if _is_transport_error(err_msg):
+        return False
     low = (err_msg or "").lower()
     markers = (
         "already has an active writer",
@@ -203,6 +226,16 @@ class CodexBackend:
     # App-Server 生命周期管理
     # ------------------------------------------------------------------
 
+    def _is_app_server_alive(self) -> bool:
+        proc = self._proc
+        if proc is None or not self._initialized:
+            return False
+        if proc.poll() is not None:
+            return False
+        if proc.stdin is None or getattr(proc.stdin, "closed", False):
+            return False
+        return True
+
     def _ensure_app_server(self) -> bool:
         """确保常驻 codex app-server --stdio 运行且已完成 initialize 握手。"""
         with self._proc_lock:
@@ -210,7 +243,7 @@ class CodexBackend:
                 self._closed = False
             if self._app_server_supported is False:
                 return False
-            if self._proc is not None and self._proc.poll() is None and self._initialized:
+            if self._is_app_server_alive():
                 return True
 
             self._teardown_proc_locked()
@@ -273,11 +306,16 @@ class CodexBackend:
 
     def _teardown_proc_locked(self) -> None:
         proc = self._proc
+        was_initialized = self._initialized
         self._proc = None
         self._initialized = False
         self._loaded_threads.clear()
         self._loaded_thread_configs.clear()
         if proc is not None:
+            rc = proc.poll()
+            if was_initialized and not self._closed and rc is not None:
+                tail = " | ".join(self._stderr_tail[-4:])
+                logger.warning(f"[Codex] app-server 进程意外退出 (rc={rc}): {tail or '无 stderr 输出'}")
             try:
                 if proc.stdin:
                     proc.stdin.close()
@@ -319,12 +357,22 @@ class CodexBackend:
 
     def _write_json(self, obj: Dict[str, Any]) -> None:
         proc = self._proc
-        if proc is None or proc.poll() is not None or proc.stdin is None:
+        if proc is None or proc.poll() is not None or proc.stdin is None or getattr(proc.stdin, "closed", False):
+            if proc is not None:
+                with self._proc_lock:
+                    if self._proc is proc:
+                        self._teardown_proc_locked()
             raise CodexAppServerError("Codex app-server 未运行")
         line = json.dumps(obj, ensure_ascii=False) + "\n"
-        with self._write_lock:
-            proc.stdin.write(line)
-            proc.stdin.flush()
+        try:
+            with self._write_lock:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._teardown_proc_locked()
+            raise CodexAppServerError(f"Codex app-server 管道写入失败: {exc}") from exc
 
     def _rpc_call(self, method: str, params: Dict[str, Any], timeout: float = 30.0) -> Any:
         fut: concurrent.futures.Future = concurrent.futures.Future()
@@ -750,7 +798,7 @@ class CodexBackend:
             norm_cwd = canonical_cwd(os.getcwd())
 
         if self._ensure_app_server():
-            return self._run_turn_app_server(
+            res = self._run_turn_app_server(
                 session_id=session_id,
                 prompt=prompt,
                 cwd=norm_cwd,
@@ -765,6 +813,46 @@ class CodexBackend:
                 on_interaction=on_interaction,
                 on_session_id=on_session_id,
             )
+            if not res.ok and _is_transport_error(res.error):
+                # app-server 在执行期间崩溃或管道断开：强制重建常驻进程并重试一次
+                tail = " | ".join(self._stderr_tail[-4:])
+                logger.warning(f"[Codex] app-server 通信中断，正在重启并重试一次: {res.error} | stderr={tail}")
+                with self._proc_lock:
+                    self._teardown_proc_locked()
+                if self._ensure_app_server():
+                    res = self._run_turn_app_server(
+                        session_id=session_id,
+                        prompt=prompt,
+                        cwd=norm_cwd,
+                        mode=mode,
+                        model=model,
+                        remote_thread_id=remote_thread_id,
+                        image_paths=image_paths,
+                        developer_instructions=developer_instructions,
+                        timeout=timeout,
+                        auto_fallback_on_resume_error=auto_fallback_on_resume_error,
+                        on_event=on_event,
+                        on_interaction=on_interaction,
+                        on_session_id=on_session_id,
+                    )
+            if not res.ok and _is_transport_error(res.error):
+                # 重启后 app-server 仍通信异常：无感降级到独立子进程 `codex exec --json -` 兜底完成任务
+                tail = " | ".join(self._stderr_tail[-4:])
+                logger.warning(f"[Codex] app-server 重启后仍异常，自动降级至 `codex exec --json -`: {res.error} | stderr={tail}")
+                return self._run_turn_exec_json_fallback(
+                    session_id=session_id,
+                    prompt=prompt,
+                    cwd=norm_cwd,
+                    mode=mode,
+                    model=model,
+                    remote_thread_id=remote_thread_id,
+                    image_paths=image_paths,
+                    timeout=timeout,
+                    auto_fallback_on_resume_error=auto_fallback_on_resume_error,
+                    on_event=on_event,
+                    on_session_id=on_session_id,
+                )
+            return res
 
         return self._run_turn_exec_json_fallback(
             session_id=session_id,
@@ -839,6 +927,8 @@ class CodexBackend:
                         if model:
                             fork_params["model"] = model
                         try:
+                            if not self._is_app_server_alive() and not self._ensure_app_server():
+                                raise CodexAppServerError("Codex app-server 未运行")
                             fork_res = self._rpc_call("thread/fork", fork_params, timeout=25.0)
                             fork_thread = (fork_res or {}).get("thread") or {}
                             forked_id = str(fork_thread.get("id") or "")
@@ -850,6 +940,21 @@ class CodexBackend:
                             self._loaded_thread_configs[thread_id] = desired_cfg
                             logger.info(f"[Codex] 已无损分叉为可写会话 {thread_id}（保留原对话上下文）")
                         except Exception as fork_exc:
+                            if _is_transport_error(str(fork_exc)):
+                                # 若 thread/fork 触发 app-server 崩溃，先拉活 app-server 再走新建会话兜底
+                                logger.warning(f"[Codex] thread/fork 期间 app-server 异常退出，尝试重启后新建会话: {fork_exc}")
+                                with self._proc_lock:
+                                    self._teardown_proc_locked()
+                                if not self._ensure_app_server():
+                                    return TurnResult(
+                                        ok=False,
+                                        session_id=session_id,
+                                        provider="codex",
+                                        remote_session_id=thread_id,
+                                        status="failed",
+                                        error=f"Codex app-server 未运行: {fork_exc}",
+                                        duration_sec=time.time() - t0,
+                                    )
                             if auto_fallback_on_resume_error:
                                 logger.warning(f"[Codex] thread/fork 分叉失败，自动开启全新会话: {fork_exc}")
                                 thread_id = ""
@@ -880,6 +985,15 @@ class CodexBackend:
                         )
 
         if not thread_id:
+            if not self._is_app_server_alive() and not self._ensure_app_server():
+                return TurnResult(
+                    ok=False,
+                    session_id=session_id,
+                    provider="codex",
+                    status="failed",
+                    error="创建 Codex 会话失败: Codex app-server 未运行",
+                    duration_sec=time.time() - t0,
+                )
             start_params: Dict[str, Any] = {
                 "cwd": cwd,
                 "approvalPolicy": approval_policy,
@@ -1103,6 +1217,9 @@ class CodexBackend:
         captured_tid = remote_thread_id
         agent_messages: List[str] = []
         reasoning_parts: List[str] = []
+        commands_run: List[Dict[str, Any]] = []
+        files_changed: List[Dict[str, Any]] = []
+        event_errors: List[str] = []
         stderr_lines: List[str] = []
         in_tok = out_tok = cached_tok = reasoning_tok = 0
 
@@ -1160,6 +1277,40 @@ class CodexBackend:
                             reasoning_parts.append(rt)
                             if on_event:
                                 on_event("reasoning_done", {"text": rt})
+                        elif it in ("command_execution", "commandExecution"):
+                            cmd_txt = str(item.get("command") or "")
+                            agg = str(item.get("aggregated_output") or item.get("aggregatedOutput") or "")
+                            exit_c = item.get("exit_code") if "exit_code" in item else item.get("exitCode")
+                            st = str(item.get("status") or "completed")
+                            commands_run.append({
+                                "id": str(item.get("id") or ""),
+                                "command": cmd_txt,
+                                "output": agg[-8000:],
+                                "exit_code": exit_c,
+                                "status": st,
+                            })
+                            if on_event:
+                                on_event("command_done", {
+                                    "command": cmd_txt,
+                                    "exit_code": exit_c,
+                                    "status": st,
+                                    "output_tail": agg[-1200:],
+                                })
+                        elif it in ("file_change", "fileChange"):
+                            for ch in item.get("changes") or []:
+                                if isinstance(ch, dict):
+                                    files_changed.append({
+                                        "path": str(ch.get("path") or ""),
+                                        "kind": ch.get("kind") or "update",
+                                        "diff": str(ch.get("diff") or "")[:6000],
+                                    })
+                            if on_event:
+                                on_event("file_change", {"status": str(item.get("status") or "completed"), "changes": item.get("changes") or []})
+                    elif etype in ("error", "turn.failed"):
+                        err_obj = ev.get("error") or ev.get("message") or ""
+                        err_txt = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        if err_txt:
+                            event_errors.append(err_txt)
                     elif etype == "turn.completed":
                         usage = ev.get("usage") or {}
                         in_tok = int(usage.get("input_tokens") or 0)
@@ -1177,7 +1328,7 @@ class CodexBackend:
 
             rc = proc.wait(timeout=max(1.0, deadline - time.time()))
             t_err.join(timeout=2.0)
-            err_joined = "\n".join(stderr_lines).strip()
+            err_joined = "\n".join(event_errors + stderr_lines).strip()
             if is_resume and rc != 0 and auto_fallback_on_resume_error and (
                 _is_thread_missing_error(err_joined) or _is_active_writer_error(err_joined)
             ):
@@ -1204,6 +1355,8 @@ class CodexBackend:
                 status="completed" if rc == 0 else "failed",
                 final_text=final_text,
                 reasoning_summary="\n".join(reasoning_parts),
+                commands_run=commands_run,
+                files_changed=files_changed,
                 model=model,
                 input_tokens=in_tok,
                 output_tokens=out_tok,

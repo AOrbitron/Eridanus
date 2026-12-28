@@ -735,14 +735,13 @@ async def plugin_cleanup():
 # ======================================================================
 
 def main(bot, config):
-    rt = get_cli_runtime()
-
     @bot.on(GroupMessageEvent)
     @bot.on(PrivateMessageEvent)
     async def cli_message_handler(event):
         current_cfg = config.cli_bridge.config if hasattr(config, "cli_bridge") else {}
         if not current_cfg.get("enable", True):
             return
+        rt = get_cli_runtime()
 
         text = (getattr(event, "pure_text", None) or "").strip()
         low = text.lower()
