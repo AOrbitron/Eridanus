@@ -2,7 +2,7 @@
 enable: true
 
 # 最低使用权限等级（默认 10 级）
-permission_level: 10
+permission_level: 999
 
 # 默认权限档位：full-auto（全自动执行）| ask（危险命令/文件修改/追问双向审批）| readonly（只读分析）
 default_mode: "full-auto"
