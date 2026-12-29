@@ -169,28 +169,28 @@ def extract_api_usage(payload: Any) -> Optional[Tuple[int, int, int]]:
     # 1. OpenAI 兼容格式
     usage = payload.get("usage")
     if isinstance(usage, dict):
-        p = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-        c = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-        t = int(usage.get("total_tokens") or 0)
-        if t <= 0 and (p > 0 or c > 0):
+        p = max(0, int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0))
+        c = max(0, int(usage.get("completion_tokens") or usage.get("output_tokens") or 0))
+        t = max(0, int(usage.get("total_tokens") or 0))
+        if t < p + c:
             t = p + c
         if t > 0:
-            return (max(0, p), max(0, c), max(0, t))
+            return (p, c, t)
 
     # 2. Gemini usageMetadata 格式
     meta = payload.get("usageMetadata")
     if isinstance(meta, dict):
-        p = int(meta.get("promptTokenCount") or 0)
-        cand = int(meta.get("candidatesTokenCount") or 0)
-        thoughts = int(meta.get("thoughtsTokenCount") or 0)
+        p = max(0, int(meta.get("promptTokenCount") or 0))
+        cand = max(0, int(meta.get("candidatesTokenCount") or 0))
+        thoughts = max(0, int(meta.get("thoughtsTokenCount") or 0))
         c = cand + thoughts
-        t = int(meta.get("totalTokenCount") or 0)
-        if t <= 0 and (p > 0 or c > 0):
-            t = p + c
-        elif c <= 0 and t > p:
+        t = max(0, int(meta.get("totalTokenCount") or 0))
+        if c <= 0 and t > p:
             c = t - p
+        if t < p + c:
+            t = p + c
         if t > 0:
-            return (max(0, p), max(0, c), max(0, t))
+            return (p, c, t)
 
     return None
 
@@ -298,7 +298,8 @@ def record_token_usage(
     """将一次 LLM 调用的 Token 消耗原子写入 token_usage.db（全局总账 + 单用户总账 + 流水）。"""
     p = max(0, int(prompt_tokens or 0))
     c = max(0, int(completion_tokens or 0))
-    t = max(0, int(total_tokens if total_tokens is not None else (p + c)))
+    raw_t = int(total_tokens) if total_tokens is not None else (p + c)
+    t = max(p + c, raw_t)
     if t <= 0:
         return {"total_tokens": 0, "source": source}
 
@@ -479,9 +480,12 @@ def get_token_summary(day_str: Optional[str] = None, db_path: Optional[str] = No
         try:
             g = conn.execute("SELECT * FROM token_global_totals WHERE id = 1").fetchone()
             if g:
-                empty["total_tokens"] = int(g["total_tokens"] or 0)
-                empty["prompt_tokens"] = int(g["prompt_tokens"] or 0)
-                empty["completion_tokens"] = int(g["completion_tokens"] or 0)
+                gp = int(g["prompt_tokens"] or 0)
+                gc = int(g["completion_tokens"] or 0)
+                gt = max(int(g["total_tokens"] or 0), gp + gc)
+                empty["total_tokens"] = gt
+                empty["prompt_tokens"] = gp
+                empty["completion_tokens"] = gc
                 empty["api_tokens"] = int(g["api_tokens"] or 0)
                 empty["estimated_tokens"] = int(g["estimated_tokens"] or 0)
                 empty["call_count"] = int(g["call_count"] or 0)
@@ -505,9 +509,12 @@ def get_token_summary(day_str: Optional[str] = None, db_path: Optional[str] = No
                 (target_day,),
             ).fetchone()
             if td:
-                empty["today_prompt"] = int(td["p"] or 0)
-                empty["today_completion"] = int(td["c"] or 0)
-                empty["today_total"] = int(td["t"] or 0)
+                tp = int(td["p"] or 0)
+                tc = int(td["c"] or 0)
+                tt = max(int(td["t"] or 0), tp + tc)
+                empty["today_prompt"] = tp
+                empty["today_completion"] = tc
+                empty["today_total"] = tt
                 empty["today_api"] = int(td["api_t"] or 0)
                 empty["today_estimated"] = int(td["est_t"] or 0)
                 empty["today_calls"] = int(td["cnt"] or 0)

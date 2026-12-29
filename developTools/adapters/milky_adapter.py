@@ -140,6 +140,11 @@ class MilkyAdapter:
         self.event_bus = EventBus(handler_timeout_warning=handler_timeout_warning, enable_monitoring=enable_monitoring)
 
         self.websocket: Optional[websockets.WebSocketClientProtocol] = None
+        self._connected_at: Optional[float] = None
+        self._last_event_at: Optional[float] = None
+        self._last_api_rtt_ms: Optional[float] = None
+        self._impl_info: Dict[str, Any] = {}
+        self._login_nickname: str = ""
         self._message_queue = asyncio.Queue()
         self.receive_task: Optional[asyncio.Task] = None
         self._processing_task: Optional[asyncio.Task] = None
@@ -187,19 +192,29 @@ class MilkyAdapter:
 
     def get_transport_status(self) -> Dict[str, Any]:
         """返回当前 Milky 各传输通道状态（不含 access_token）。"""
+        ws_connected = self.websocket is not None
+        webhook_listening = self._webhook_runner is not None
+        connected_at = self._connected_at
+        connected_seconds = max(0, int(time.time() - connected_at)) if connected_at else 0
         return {
+            "ws_connected": ws_connected,
+            "webhook_listening": webhook_listening,
+            "connected_at": connected_at,
+            "connected_seconds": connected_seconds,
+            "last_event_at": self._last_event_at,
+            "last_api_rtt_ms": self._last_api_rtt_ms,
             "client": {
                 "enable": self.client_enable,
                 "api_enable": self.api_enable,
                 "api_url": self.api_url if self.api_enable else "",
                 "event_ws_url": self.event_ws_url if self._event_ws_enabled else "",
-                "ws_connected": self.websocket is not None,
+                "ws_connected": ws_connected,
             },
             "webhook_server": {
                 "enable": self.webhook_enable,
                 "host": self.webhook_host,
                 "port": self._webhook_bound_port if self._webhook_bound_port is not None else self.webhook_port,
-                "listening": self._webhook_runner is not None,
+                "listening": webhook_listening,
                 "error": self._webhook_error,
             },
         }
@@ -245,8 +260,10 @@ class MilkyAdapter:
             post_kwargs: Dict[str, Any] = {"json": params, "headers": headers}
             if timeout is not None:
                 post_kwargs["timeout"] = httpx.Timeout(float(timeout), connect=10.0)
+            t0 = time.perf_counter()
             resp = await self._http_client.post(url, **post_kwargs)
             if resp.status_code == 200:
+                self._last_api_rtt_ms = round((time.perf_counter() - t0) * 1000, 1)
                 data = resp.json()
                 if data.get("retcode", 0) != 0 or data.get("status") == "failed":
                     self.logger.error(f"Milky API [{endpoint}] 失败: {data.get('message', data.get('msg', 'unknown error'))}")
@@ -1073,6 +1090,7 @@ class MilkyAdapter:
     async def _receive(self):
         try:
             async for raw in self.websocket:
+                self._last_event_at = time.time()
                 await self._message_queue.put(raw)
         except websockets.exceptions.ConnectionClosed as e:
             self.logger.warning(f"Milky Event WebSocket 连接关闭: {e}")
@@ -1173,7 +1191,10 @@ class MilkyAdapter:
             info = await self._call_api("get_login_info")
             if info.get("status") == "ok" and isinstance(info.get("data"), dict):
                 self.id = int(info["data"].get("uin", self.id))
-                self.logger.info(f"Milky 连接成功，当前登录 UIN: {self.id}, 昵称: {info['data'].get('nickname', '')}")
+                self._login_nickname = str(info["data"].get("nickname") or self._login_nickname or "")
+                if not self._event_ws_enabled and self._connected_at is None:
+                    self._connected_at = time.time()
+                self.logger.info(f"Milky 连接成功，当前登录 UIN: {self.id}, 昵称: {self._login_nickname}")
                 meta_event = LifecycleMetaEvent(
                     time=int(time.time()),
                     self_id=self.id,
@@ -1182,6 +1203,17 @@ class MilkyAdapter:
                     sub_type="connect"
                 )
                 asyncio.create_task(self.event_bus.emit(meta_event))
+            try:
+                imp = await self._call_api("get_impl_info")
+                if isinstance(imp, dict) and imp.get("status") == "ok" and isinstance(imp.get("data"), dict):
+                    d = imp["data"]
+                    self._impl_info = {
+                        "impl_name": str(d.get("impl_name") or d.get("name") or ""),
+                        "impl_version": str(d.get("impl_version") or d.get("version") or ""),
+                        "qq_protocol_version": str(d.get("qq_protocol_version") or d.get("milky_version") or ""),
+                    }
+            except Exception:
+                pass
         except Exception as e:
             self.logger.warning(f"获取 Milky 登录信息失败: {e}")
 
@@ -1199,9 +1231,11 @@ class MilkyAdapter:
                 self.event_ws_url,
                 **conn_kwargs
             )
+            self._connected_at = time.time()
             self.logger.info_msg("Milky Event WebSocket 连接已建立")
         except Exception as e:
             self.websocket = None
+            self._connected_at = None
             self.logger.error(f"Milky Event WebSocket 连接错误: {e}")
 
     async def _wait_or_stop(self, seconds: float) -> None:
@@ -1256,6 +1290,7 @@ class MilkyAdapter:
                 except Exception:
                     pass
                 self.websocket = None
+            self._connected_at = None
 
     async def _run_connection(self):
         await self._probe_login_info()
@@ -1285,6 +1320,7 @@ class MilkyAdapter:
                     except Exception:
                         pass
                 self.websocket = None
+                self._connected_at = None
 
     async def send(self, event: EventBase, components: Union[str, list], Quote: bool = False):
         components = self._normalize_components(components)

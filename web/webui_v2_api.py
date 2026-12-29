@@ -20,6 +20,7 @@ webui_v2_api.py — Eridanus WebUI v2 扩展后端路由与实时桥接层
 import asyncio
 import base64
 from collections import deque
+import contextvars
 import datetime
 import hashlib
 import io
@@ -56,6 +57,8 @@ MFACE_DIR = os.path.join(DATA_DIR, "pictures", "Mface")
 LOG_DIR = os.path.join(REPO_ROOT, "log")
 WEBQQ_CACHE_DB = os.path.join(DB_DIR, "webqq_cache.db")
 GROUP_MSG_DB = os.path.join(DB_DIR, "group_messages.db")
+MILKY_RECENT_DB = os.path.join(DB_DIR, "milky_recent_messages.db")
+TELEMETRY_DB = os.path.join(DB_DIR, "webui_telemetry.db")
 DYNAMIC_SCHEDULES_DB = os.path.join(DB_DIR, "dynamic_schedules.db")
 USER_MGMT_DB = os.path.join(DB_DIR, "user_management.db")
 IMPRESSION_DB = os.path.join(DB_DIR, "impression_store.db")
@@ -230,14 +233,109 @@ log_hub = RealtimeLogHub()
 # ==============================================================================
 
 class TelemetryTracker:
-    def __init__(self):
+    def __init__(self, db_path: str = TELEMETRY_DB):
         self._lock = threading.Lock()
+        self._db_path = db_path
         self._day = datetime.date.today().isoformat()
         self._recv_hourly = [0] * 24
         self._sent_hourly = [0] * 24
         self._func_hourly = [0] * 24
         self._func_counts: Dict[str, int] = {}
         self._started_at = time.time()
+        self._init_db()
+        self._load_day(self._day)
+
+    def _connect(self) -> sqlite3.Connection:
+        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+        conn = sqlite3.connect(self._db_path, timeout=3.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self):
+        try:
+            conn = self._connect()
+            try:
+                conn.executescript(
+                    """
+                    PRAGMA journal_mode=WAL;
+                    PRAGMA synchronous=NORMAL;
+                    CREATE TABLE IF NOT EXISTS telemetry_hourly (
+                        date TEXT NOT NULL,
+                        hour INTEGER NOT NULL,
+                        recv_count INTEGER NOT NULL DEFAULT 0,
+                        sent_count INTEGER NOT NULL DEFAULT 0,
+                        func_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (date, hour)
+                    );
+                    CREATE TABLE IF NOT EXISTS telemetry_func_counts (
+                        date TEXT NOT NULL,
+                        func_name TEXT NOT NULL,
+                        count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (date, func_name)
+                    );
+                    """
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def _load_day(self, day: str):
+        try:
+            conn = self._connect()
+            try:
+                for row in conn.execute(
+                    "SELECT hour, recv_count, sent_count, func_count FROM telemetry_hourly WHERE date = ?",
+                    (day,),
+                ).fetchall():
+                    hi = int(row["hour"])
+                    if 0 <= hi < 24:
+                        self._recv_hourly[hi] = max(self._recv_hourly[hi], int(row["recv_count"] or 0))
+                        self._sent_hourly[hi] = max(self._sent_hourly[hi], int(row["sent_count"] or 0))
+                        self._func_hourly[hi] = max(self._func_hourly[hi], int(row["func_count"] or 0))
+                for row in conn.execute(
+                    "SELECT func_name, count FROM telemetry_func_counts WHERE date = ?",
+                    (day,),
+                ).fetchall():
+                    fname = str(row["func_name"] or "")
+                    if fname:
+                        self._func_counts[fname] = max(self._func_counts.get(fname, 0), int(row["count"] or 0))
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    def _persist_hourly(self, day: str, hour: int, recv_inc: int = 0, sent_inc: int = 0, func_inc: int = 0, func_name: str = ""):
+        try:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO telemetry_hourly (date, hour, recv_count, sent_count, func_count)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(date, hour) DO UPDATE SET
+                        recv_count = recv_count + excluded.recv_count,
+                        sent_count = sent_count + excluded.sent_count,
+                        func_count = func_count + excluded.func_count
+                    """,
+                    (day, hour, recv_inc, sent_inc, func_inc),
+                )
+                if func_name and func_inc > 0:
+                    conn.execute(
+                        """
+                        INSERT INTO telemetry_func_counts (date, func_name, count)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(date, func_name) DO UPDATE SET
+                            count = count + excluded.count
+                        """,
+                        (day, func_name, func_inc),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
 
     def _rollover_if_needed(self):
         today = datetime.date.today().isoformat()
@@ -247,18 +345,23 @@ class TelemetryTracker:
             self._sent_hourly = [0] * 24
             self._func_hourly = [0] * 24
             self._func_counts.clear()
+            self._load_day(today)
 
     def record_recv(self):
         h = datetime.datetime.now().hour
         with self._lock:
             self._rollover_if_needed()
+            day = self._day
             self._recv_hourly[h] += 1
+        self._persist_hourly(day, h, recv_inc=1)
 
     def record_sent(self):
         h = datetime.datetime.now().hour
         with self._lock:
             self._rollover_if_needed()
+            day = self._day
             self._sent_hourly[h] += 1
+        self._persist_hourly(day, h, sent_inc=1)
 
     def record_func(self, raw_msg: str = ""):
         h = datetime.datetime.now().hour
@@ -266,10 +369,12 @@ class TelemetryTracker:
         name = m.group(1) if m else "tool_call"
         with self._lock:
             self._rollover_if_needed()
+            day = self._day
             self._func_hourly[h] += 1
             self._func_counts[name] = self._func_counts.get(name, 0) + 1
+        self._persist_hourly(day, h, func_inc=1, func_name=name)
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, bot_self_id: Any = None) -> Dict[str, Any]:
         with self._lock:
             self._rollover_if_needed()
             recv_h = list(self._recv_hourly)
@@ -277,29 +382,103 @@ class TelemetryTracker:
             func_h = list(self._func_hourly)
             top_funcs = sorted(self._func_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
 
-        # 结合 group_messages.db 中今日已记录的群消息条数，保证重启后今日曲线依然有真实数据
-        db_today_hourly = [0] * 24
-        db_today_total = 0
-        today_prefix = datetime.date.today().isoformat()
+        today_date = datetime.date.today()
+        today_prefix = today_date.isoformat()
+        day_start_ts = datetime.datetime(today_date.year, today_date.month, today_date.day).timestamp()
+        day_end_ts = day_start_ts + 86400.0
+        self_id_str = ""
+        if bot_self_id is not None:
+            s = str(bot_self_id).strip()
+            if s and s not in ("0", "1000000", "None"):
+                self_id_str = s
+
+        # 1. 结合 group_messages.db 中今日群消息，排除 Bot 自身发送（若存在则归入 sent）
+        db_recv_hourly = [0] * 24
+        db_sent_hourly = [0] * 24
         if os.path.isfile(GROUP_MSG_DB):
             try:
                 conn = sqlite3.connect(f"file:{GROUP_MSG_DB}?mode=ro", uri=True, timeout=2.0)
-                cur = conn.execute(
-                    "SELECT substr(timestamp, 12, 2) AS hr, COUNT(*) FROM group_messages "
-                    "WHERE timestamp LIKE ? GROUP BY hr",
-                    (f"{today_prefix}%",),
-                )
-                for hr_str, cnt in cur.fetchall():
-                    if hr_str and hr_str.isdigit():
-                        hi = int(hr_str)
-                        if 0 <= hi < 24:
-                            db_today_hourly[hi] = int(cnt)
-                            db_today_total += int(cnt)
+                if self_id_str and self_id_str.isdigit():
+                    cur = conn.execute(
+                        "SELECT substr(timestamp, 12, 2) AS hr, "
+                        "SUM(CASE WHEN CAST(user_id AS TEXT) = ? THEN 1 ELSE 0 END) AS s_cnt, "
+                        "SUM(CASE WHEN CAST(user_id AS TEXT) != ? THEN 1 ELSE 0 END) AS r_cnt "
+                        "FROM group_messages WHERE timestamp LIKE ? GROUP BY hr",
+                        (self_id_str, self_id_str, f"{today_prefix}%"),
+                    )
+                    for hr_str, s_cnt, r_cnt in cur.fetchall():
+                        if hr_str and hr_str.isdigit():
+                            hi = int(hr_str)
+                            if 0 <= hi < 24:
+                                db_sent_hourly[hi] = int(s_cnt or 0)
+                                db_recv_hourly[hi] = int(r_cnt or 0)
+                else:
+                    cur = conn.execute(
+                        "SELECT substr(timestamp, 12, 2) AS hr, COUNT(*) FROM group_messages "
+                        "WHERE timestamp LIKE ? GROUP BY hr",
+                        (f"{today_prefix}%",),
+                    )
+                    for hr_str, cnt in cur.fetchall():
+                        if hr_str and hr_str.isdigit():
+                            hi = int(hr_str)
+                            if 0 <= hi < 24:
+                                db_recv_hourly[hi] = int(cnt or 0)
                 conn.close()
             except Exception:
                 pass
 
-        merged_recv = [max(recv_h[i], db_today_hourly[i]) for i in range(24)]
+        # 2. 结合 webqq_cache.db 中今日 Bot 已发消息（is_self = 1）作为发送量兜底
+        webqq_sent_hourly = [0] * 24
+        if os.path.isfile(WEBQQ_CACHE_DB):
+            try:
+                conn = sqlite3.connect(f"file:{WEBQQ_CACHE_DB}?mode=ro", uri=True, timeout=2.0)
+                cur = conn.execute(
+                    "SELECT timestamp FROM webqq_messages WHERE is_self = 1 AND timestamp >= ? AND timestamp < ?",
+                    (day_start_ts, day_end_ts),
+                )
+                for (ts_val,) in cur.fetchall():
+                    try:
+                        hi = datetime.datetime.fromtimestamp(float(ts_val)).hour
+                        if 0 <= hi < 24:
+                            webqq_sent_hourly[hi] += 1
+                    except Exception:
+                        pass
+                conn.close()
+            except Exception:
+                pass
+
+        # 3. 结合 Milky 适配器近期消息库（milky_recent_messages.db）中今日自身发送记录，保障重启后立刻还原全天发送量
+        milky_sent_hourly = [0] * 24
+        if os.path.isfile(MILKY_RECENT_DB):
+            try:
+                conn = sqlite3.connect(f"file:{MILKY_RECENT_DB}?mode=ro", uri=True, timeout=2.0)
+                cur = conn.execute(
+                    "SELECT account, body, saved FROM messages WHERE saved >= ? AND saved < ?",
+                    (day_start_ts - 60.0, day_end_ts + 60.0),
+                )
+                for acct, body_raw, saved_ts in cur.fetchall():
+                    try:
+                        body = json.loads(body_raw) if body_raw else None
+                        if not isinstance(body, dict):
+                            continue
+                        sender_s = str(body.get("sender_id") or "")
+                        acct_s = str(acct or "")
+                        is_bot_sent = bool(sender_s and (sender_s == acct_s or (self_id_str and sender_s == self_id_str)))
+                        if not is_bot_sent:
+                            continue
+                        msg_ts = float(body.get("time") or saved_ts or 0)
+                        if day_start_ts <= msg_ts < day_end_ts:
+                            hi = datetime.datetime.fromtimestamp(msg_ts).hour
+                            if 0 <= hi < 24:
+                                milky_sent_hourly[hi] += 1
+                    except Exception:
+                        pass
+                conn.close()
+            except Exception:
+                pass
+
+        merged_recv = [max(recv_h[i], db_recv_hourly[i]) for i in range(24)]
+        merged_sent = [max(sent_h[i], db_sent_hourly[i], webqq_sent_hourly[i], milky_sent_hourly[i]) for i in range(24)]
 
         legacy_tokens = 0
         total_users = 0
@@ -368,7 +547,7 @@ class TelemetryTracker:
             "date": self._day,
             "uptime_seconds": int(time.time() - self._started_at),
             "today_received": sum(merged_recv),
-            "today_sent": sum(sent_h),
+            "today_sent": sum(merged_sent),
             "today_func_calls": sum(func_h),
             "total_tokens": int(token_summary.get("total_tokens", 0)),
             "legacy_tokens": legacy_tokens,
@@ -378,7 +557,7 @@ class TelemetryTracker:
                 {
                     "hour": f"{i:02d}:00",
                     "received": merged_recv[i],
-                    "sent": sent_h[i],
+                    "sent": merged_sent[i],
                     "func_calls": func_h[i],
                     "token_prompt": int(tok_hourly[i].get("prompt", 0)) if i < len(tok_hourly) else 0,
                     "token_completion": int(tok_hourly[i].get("completion", 0)) if i < len(tok_hourly) else 0,
@@ -1028,8 +1207,75 @@ def _is_virtual_event(event) -> bool:
     return False
 
 
+_SEND_API_ACTIONS = {
+    "send_group_msg",
+    "send_private_msg",
+    "send_group_message",
+    "send_private_message",
+    "send_group_forward_msg",
+    "send_private_forward_msg",
+    "send_msg",
+}
+_skip_auto_webqq_save: contextvars.ContextVar[bool] = contextvars.ContextVar("_skip_auto_webqq_save", default=False)
+
+
+def _summarize_api_send_params(action: str, params: dict) -> Tuple[str, str, List[Dict[str, Any]], str]:
+    """从 _call_api 的发送参数提取 (peer_type, peer_id, segments, raw_text)，供直调接口补写 WebQQ 缓存。"""
+    if not isinstance(params, dict):
+        return ("", "", [], "")
+    gid = params.get("group_id")
+    uid = params.get("user_id")
+    if gid is not None and str(gid).strip():
+        peer_type, peer_id = "group", str(gid).strip()
+    elif uid is not None and str(uid).strip():
+        peer_type, peer_id = "private", str(uid).strip()
+    else:
+        return ("", "", [], "")
+
+    if "forward" in action:
+        return (peer_type, peer_id, [{"type": "text", "text": "[合并转发消息]"}], "[合并转发消息]")
+
+    msg_raw = params.get("message")
+    segs: List[Dict[str, Any]] = []
+    parts: List[str] = []
+    if isinstance(msg_raw, str):
+        segs.append({"type": "text", "text": msg_raw})
+        parts.append(msg_raw)
+    elif isinstance(msg_raw, list):
+        for seg in msg_raw:
+            if not isinstance(seg, dict):
+                continue
+            st = str(seg.get("type") or "")
+            sd = seg.get("data") if isinstance(seg.get("data"), dict) else {}
+            if st == "text":
+                t = str(sd.get("text") or "")
+                segs.append({"type": "text", "text": t})
+                parts.append(t)
+            elif st in ("at", "mention"):
+                qq = str(sd.get("qq") or sd.get("user_id") or "")
+                segs.append({"type": "at", "qq": qq})
+                parts.append(f"@{qq}")
+            elif st == "image":
+                url = str(sd.get("url") or sd.get("uri") or sd.get("file") or "")
+                segs.append({"type": "image", "url": url})
+                parts.append("[图片]")
+            elif st == "record":
+                segs.append({"type": "record", "url": str(sd.get("url") or sd.get("uri") or sd.get("file") or "")})
+                parts.append("[语音]")
+            elif st == "forward":
+                segs.append({"type": "text", "text": "[合并转发消息]"})
+                parts.append("[合并转发消息]")
+            elif st == "reply":
+                segs.append({"type": "reply", "id": str(sd.get("id") or sd.get("message_seq") or "")})
+            else:
+                segs.append({"type": st or "unknown", "text": f"[{st}]"})
+                parts.append(f"[{st}]")
+    txt = "".join(parts).strip()
+    return (peer_type, peer_id, segs, txt)
+
+
 def _attach_bot_hooks(app):
-    """在主 Bot 上安装非侵入式事件监听（实时统计 + WebQQ 缓存 + 沙箱拦截）。"""
+    """在主 Bot 上安装非侵入式事件监听（全通道实时统计 + WebQQ 缓存 + 沙箱拦截）。"""
     bot1 = app.config.get("PRIMARY_BOT")
     if bot1 is None or getattr(bot1, "_webui_v2_hooks_installed", False):
         return
@@ -1040,11 +1286,12 @@ def _attach_bot_hooks(app):
     @bot1.on(GroupMessageEvent)
     async def _v2_tap_group(event: GroupMessageEvent):
         try:
-            if getattr(event, "adapter_source", None) == "sandbox":
+            if getattr(event, "adapter_source", None) == "sandbox" or _is_virtual_event(event):
                 return
-            telemetry.record_recv()
-            if _is_virtual_event(event):
-                return
+            self_id = getattr(bot1, "id", None)
+            is_self = bool(self_id and str(getattr(event, "user_id", "")) == str(self_id))
+            if not is_self:
+                telemetry.record_recv()
             segs, txt = _serialize_components_to_segments(getattr(event, "message", None) or getattr(event, "message_chain", []))
             sender = getattr(event, "sender", None)
             if isinstance(sender, dict):
@@ -1053,8 +1300,6 @@ def _attach_bot_hooks(app):
             else:
                 sname = getattr(sender, "card", None) or getattr(sender, "nickname", None) or str(getattr(event, "user_id", ""))
                 srole = getattr(sender, "role", "")
-            self_id = getattr(bot1, "id", None)
-            is_self = bool(self_id and str(getattr(event, "user_id", "")) == str(self_id))
             webqq_store.save_message(
                 peer_type="group",
                 peer_id=str(event.group_id),
@@ -1073,19 +1318,18 @@ def _attach_bot_hooks(app):
     @bot1.on(PrivateMessageEvent)
     async def _v2_tap_private(event: PrivateMessageEvent):
         try:
-            if getattr(event, "adapter_source", None) == "sandbox":
+            if getattr(event, "adapter_source", None) == "sandbox" or _is_virtual_event(event):
                 return
-            telemetry.record_recv()
-            if _is_virtual_event(event):
-                return
+            self_id = getattr(bot1, "id", None)
+            is_self = bool(self_id and str(getattr(event, "user_id", "")) == str(self_id))
+            if not is_self:
+                telemetry.record_recv()
             segs, txt = _serialize_components_to_segments(getattr(event, "message", None) or getattr(event, "message_chain", []))
             sender = getattr(event, "sender", None)
             if isinstance(sender, dict):
                 sname = sender.get("nickname") or str(event.user_id)
             else:
                 sname = getattr(sender, "nickname", None) or str(getattr(event, "user_id", ""))
-            self_id = getattr(bot1, "id", None)
-            is_self = bool(self_id and str(getattr(event, "user_id", "")) == str(self_id))
             webqq_store.save_message(
                 peer_type="private",
                 peer_id=str(event.user_id),
@@ -1100,8 +1344,47 @@ def _attach_bot_hooks(app):
         except Exception:
             pass
 
-    # 包装 bot1.send：1) 拦截沙箱事件不外发真 QQ；2) 统计发消息数并回写 WebQQ 缓存
-    def _wrap_send():
+    # 1) 在最底层协议发包入口 _call_api 拦截全通道外发消息（覆盖 send / send_group_message / send_friend_message / forward / 主动消息 / 定时任务 / WebQQ）
+    # 不受 DualBotManager 覆盖 bot1.send 的时机影响，且确保每条真实外发消息仅计数一次。
+    if hasattr(bot1, "_call_api") and not getattr(bot1, "_webui_v2_call_api_wrapped", False):
+        bot1._webui_v2_call_api_wrapped = True
+        orig_call_api = bot1._call_api
+
+        async def _wrapped_call_api(action, *args, **kwargs):
+            res = await orig_call_api(action, *args, **kwargs)
+            try:
+                act_name = str(action or "").strip()
+                if act_name in _SEND_API_ACTIONS and isinstance(res, dict):
+                    ok = (res.get("status") == "ok") or (res.get("retcode") == 0)
+                    if ok:
+                        telemetry.record_sent()
+                        if not _skip_auto_webqq_save.get():
+                            call_params = args[0] if args else kwargs.get("params")
+                            peer_type, peer_id, segs, txt = _summarize_api_send_params(act_name, call_params or {})
+                            if peer_type and peer_id and (segs or txt):
+                                d = res.get("data") if isinstance(res.get("data"), dict) else {}
+                                msg_id = str(d.get("message_id") or d.get("message_seq") or "")
+                                webqq_store.save_message(
+                                    peer_type=peer_type,
+                                    peer_id=peer_id,
+                                    sender_id=str(getattr(bot1, "id", "") or "bot"),
+                                    sender_name="Bot",
+                                    sender_role="bot",
+                                    segments=segs,
+                                    raw_text=txt,
+                                    is_self=True,
+                                    message_id=msg_id,
+                                )
+            except Exception:
+                pass
+            return res
+
+        bot1._call_api = _wrapped_call_api
+
+    # 2) 立即包装 bot1.send：拦截沙箱事件不外发真 QQ，并在发送常规消息时将完整富媒体组件回写 WebQQ 缓存
+    # 立即安装（不依赖延迟线程）：即使后续 DualBotManager 覆盖 bot1.send，非虚拟事件（含 sandbox）仍会透传到此处。
+    if hasattr(bot1, "send") and not getattr(bot1, "_webui_v2_send_wrapped", False):
+        bot1._webui_v2_send_wrapped = True
         orig_send = bot1.send
 
         async def _wrapped_send(event, components, Quote=False):
@@ -1121,14 +1404,18 @@ def _attach_bot_hooks(app):
                 )
                 return {"status": "ok", "retcode": 0, "data": {"message_id": int(time.time() * 1000)}}
 
-            telemetry.record_sent()
-            res = await orig_send(event, components, Quote)
+            tok = _skip_auto_webqq_save.set(True)
+            try:
+                res = await orig_send(event, components, Quote)
+            finally:
+                _skip_auto_webqq_save.reset(tok)
             try:
                 if not _is_virtual_event(event):
                     segs, txt = _serialize_components_to_segments(components)
                     msg_id = ""
                     if isinstance(res, dict):
-                        msg_id = str((res.get("data") or {}).get("message_id", "") or "")
+                        d = res.get("data") if isinstance(res.get("data"), dict) else {}
+                        msg_id = str(d.get("message_id") or d.get("message_seq") or "")
                     if hasattr(event, "group_id") and getattr(event, "group_id", None):
                         webqq_store.save_message(
                             peer_type="group",
@@ -1158,16 +1445,6 @@ def _attach_bot_hooks(app):
             return res
 
         bot1.send = _wrapped_send
-
-    # 延迟挂钩以兼容 DualBotManager 覆盖 bot1.send 的时机
-    def _delayed_wrap():
-        time.sleep(2.5)
-        try:
-            _wrap_send()
-        except Exception:
-            pass
-
-    threading.Thread(target=_delayed_wrap, daemon=True, name="WebUIV2SendHook").start()
 
 
 # ==============================================================================
@@ -1293,6 +1570,16 @@ def register_webui_v2_routes(
         webhook_live = bool(bot_transports.get("webhook_listening") or (bot1 is not None and getattr(bot1, "_webhook_bound_port", None)))
         transport_mode = "WS 长连接" if ws_live else ("Webhook" if webhook_live else "HTTP API")
         secondary_ok = bool(bot2 and getattr(bot2, "receive_task", None) and not bot2.receive_task.done())
+        connected_at = bot_transports.get("connected_at") or (getattr(bot1, "_connected_at", None) if bot1 is not None else None)
+        connected_seconds = max(0, int(time.time() - float(connected_at))) if connected_at else 0
+        last_event_at = bot_transports.get("last_event_at") or (getattr(bot1, "_last_event_at", None) if bot1 is not None else None)
+        passive_rtt_ms = (
+            bot_transports.get("last_api_rtt_ms")
+            if bot_transports.get("last_api_rtt_ms") is not None
+            else (getattr(bot1, "_last_api_rtt_ms", None) if bot1 is not None else None)
+        )
+        adapter_impl = (getattr(bot1, "_impl_info", None) or {}) if bot1 is not None else {}
+        adapter_nick = str(getattr(bot1, "_login_nickname", "") or "") if bot1 is not None else ""
 
         if bot1 is None:
             return jsonify({
@@ -1307,6 +1594,9 @@ def register_webui_v2_routes(
                 "ws_connected": False,
                 "connected": False,
                 "online": False,
+                "connected_at": None,
+                "connected_seconds": 0,
+                "last_event_at": None,
                 "rtt_ms": None,
                 "uin": "",
                 "nickname": "",
@@ -1325,12 +1615,18 @@ def register_webui_v2_routes(
             cached_meta = _proto_cache["meta"]
             meta_age = now_mono - float(_proto_cache["meta_at"] or 0.0)
 
-        # 命中 60s 后端缓存：仅刷新内存中的长连接标志，不向协议端发任何额外网络请求！
-        if not force_refresh and cached_snap is not None and snap_age < _PROTO_STATUS_TTL:
+        # 默认仅读取适配器内存中真实长连接状态与已缓存元数据，不因前端打开页面主动向协议端发起额外探测请求！
+        if not force_refresh and cached_snap is not None and (ws_live and cached_meta is not None and meta_age < _PROTO_META_TTL or snap_age < _PROTO_STATUS_TTL):
             out = dict(cached_snap)
             out["transports"] = bot_transports
             out["ws_connected"] = ws_live
+            out["connected"] = bool(ws_live or out.get("connected"))
+            out["online"] = out["connected"]
             out["transport_mode"] = transport_mode
+            out["connected_at"] = connected_at
+            out["connected_seconds"] = connected_seconds
+            out["last_event_at"] = last_event_at
+            out["rtt_ms"] = passive_rtt_ms
             out["secondary_connected"] = secondary_ok
             out["cached"] = True
             return jsonify(out)
@@ -1341,18 +1637,21 @@ def register_webui_v2_routes(
         result: Dict[str, Any] = {
             "protocol_type": "milky" if is_milky else cfg_proto,
             "protocol_label": "Milky" if (is_milky or cfg_proto == "milky") else "OneBot v11",
-            "impl_name": meta_base.get("impl_name", ""),
-            "impl_version": meta_base.get("impl_version", ""),
-            "qq_protocol_version": meta_base.get("qq_protocol_version", ""),
+            "impl_name": meta_base.get("impl_name") or adapter_impl.get("impl_name", ""),
+            "impl_version": meta_base.get("impl_version") or adapter_impl.get("impl_version", ""),
+            "qq_protocol_version": meta_base.get("qq_protocol_version") or adapter_impl.get("qq_protocol_version", ""),
             "endpoint": bot_endpoint or cfg_endpoint,
             "transports": bot_transports,
             "transport_mode": transport_mode,
             "ws_connected": ws_live,
             "connected": ws_live,
             "online": ws_live,
-            "rtt_ms": None,
+            "connected_at": connected_at,
+            "connected_seconds": connected_seconds,
+            "last_event_at": last_event_at,
+            "rtt_ms": passive_rtt_ms,
             "uin": str(meta_base.get("uin") or getattr(bot1, "id", "") or ""),
-            "nickname": meta_base.get("nickname", ""),
+            "nickname": meta_base.get("nickname") or adapter_nick,
             "group_count": int(meta_base.get("group_count") or 0),
             "friend_count": int(meta_base.get("friend_count") or 0),
             "secondary_connected": secondary_ok,
@@ -1362,28 +1661,30 @@ def register_webui_v2_routes(
         }
 
         async def _probe():
-            # 仅测量最轻量的本地元数据接口单次往返，复用 bot1 已有连接，绝不把拉群/拉好友算进延迟！
-            ping_ok = False
-            rtt = None
-            impl_name = meta_base.get("impl_name", "")
-            impl_version = meta_base.get("impl_version", "")
-            qq_ver = meta_base.get("qq_protocol_version", "")
+            # 仅在首次缺少元数据、超过 5 分钟刷新窗口或用户手动点击刷新时拉取元信息；
+            # 严禁把“前端请求触发探测”的时间当作协议端连接时间或延迟。
+            ping_ok = bool(ws_live)
+            impl_name = meta_base.get("impl_name") or adapter_impl.get("impl_name", "")
+            impl_version = meta_base.get("impl_version") or adapter_impl.get("impl_version", "")
+            qq_ver = meta_base.get("qq_protocol_version") or adapter_impl.get("qq_protocol_version", "")
             uin = str(meta_base.get("uin") or getattr(bot1, "id", "") or "")
-            nickname = meta_base.get("nickname", "")
+            nickname = meta_base.get("nickname") or adapter_nick
             groups_count = int(meta_base.get("group_count") or 0)
             friends_count = int(meta_base.get("friend_count") or 0)
 
             if is_milky:
-                t0 = time.perf_counter()
-                imp = await bot1._call_api("get_impl_info")
-                rtt = round((time.perf_counter() - t0) * 1000, 1)
-                if isinstance(imp, dict) and imp.get("status") == "ok":
-                    ping_ok = True
-                    d = imp.get("data") if isinstance(imp.get("data"), dict) else {}
-                    impl_name = str(d.get("impl_name") or d.get("name") or impl_name)
-                    impl_version = str(d.get("impl_version") or d.get("version") or impl_version)
-                    qq_ver = str(d.get("qq_protocol_version") or d.get("milky_version") or qq_ver)
-                if need_meta:
+                if force_refresh or not impl_name or not ws_live:
+                    try:
+                        imp = await bot1._call_api("get_impl_info")
+                        if isinstance(imp, dict) and imp.get("status") == "ok":
+                            ping_ok = True
+                            d = imp.get("data") if isinstance(imp.get("data"), dict) else {}
+                            impl_name = str(d.get("impl_name") or d.get("name") or impl_name)
+                            impl_version = str(d.get("impl_version") or d.get("version") or impl_version)
+                            qq_ver = str(d.get("qq_protocol_version") or d.get("milky_version") or qq_ver)
+                    except Exception:
+                        pass
+                if force_refresh or not nickname:
                     try:
                         login_res = await bot1.get_login_info()
                         if isinstance(login_res, dict) and login_res.get("status") == "ok":
@@ -1394,15 +1695,14 @@ def register_webui_v2_routes(
                     except Exception:
                         pass
             else:
-                t0 = time.perf_counter()
-                try:
-                    st_res = await bot1._call_api("get_status", {})
-                except Exception:
-                    st_res = await (bot1.get_login_info() if hasattr(bot1, "get_login_info") else bot1._call_api("get_login_info", {}))
-                rtt = round((time.perf_counter() - t0) * 1000, 1)
-                if isinstance(st_res, dict) and st_res.get("status") == "ok":
-                    ping_ok = True
-                if need_meta:
+                if not ws_live or force_refresh:
+                    try:
+                        st_res = await bot1._call_api("get_status", {})
+                        if isinstance(st_res, dict) and st_res.get("status") == "ok":
+                            ping_ok = True
+                    except Exception:
+                        pass
+                if need_meta or not nickname:
                     try:
                         login_res = await (bot1.get_login_info() if hasattr(bot1, "get_login_info") else bot1._call_api("get_login_info", {}))
                         if isinstance(login_res, dict) and login_res.get("status") == "ok":
@@ -1412,6 +1712,7 @@ def register_webui_v2_routes(
                             nickname = str(ld.get("nickname") or nickname)
                     except Exception:
                         pass
+                if need_meta or not impl_name:
                     try:
                         ver = await bot1._call_api("get_version_info", {})
                         if isinstance(ver, dict) and ver.get("status") == "ok" and isinstance(ver.get("data"), dict):
@@ -1437,16 +1738,24 @@ def register_webui_v2_routes(
                 except Exception:
                     pass
 
-            return ping_ok, rtt, impl_name, impl_version, qq_ver, uin, nickname, groups_count, friends_count
+            return ping_ok, impl_name, impl_version, qq_ver, uin, nickname, groups_count, friends_count
 
         try:
-            ping_ok, rtt, impl_name, impl_ver, qq_ver, uin, nickname, g_cnt, f_cnt = _run_on_bot_loop(app, _probe(), timeout=8.0)
+            ping_ok, impl_name, impl_ver, qq_ver, uin, nickname, g_cnt, f_cnt = _run_on_bot_loop(app, _probe(), timeout=8.0)
             ok = bool(ping_ok or ws_live)
+            latest_connected_at = getattr(bot1, "_connected_at", None) or connected_at
+            latest_connected_sec = max(0, int(time.time() - float(latest_connected_at))) if latest_connected_at else 0
+            latest_rtt = getattr(bot1, "_last_api_rtt_ms", None)
+            if latest_rtt is None:
+                latest_rtt = passive_rtt_ms
             result.update(
                 {
                     "connected": ok,
                     "online": ok,
-                    "rtt_ms": rtt if ping_ok else None,
+                    "connected_at": latest_connected_at,
+                    "connected_seconds": latest_connected_sec,
+                    "last_event_at": getattr(bot1, "_last_event_at", None) or last_event_at,
+                    "rtt_ms": latest_rtt,
                     "impl_name": impl_name or ("Milky 协议端" if is_milky else "OneBot v11 协议端"),
                     "impl_version": impl_ver,
                     "qq_protocol_version": qq_ver,
@@ -1483,7 +1792,8 @@ def register_webui_v2_routes(
     @app.route("/api/stats/telemetry", methods=["GET"])
     @auth_decorator
     def api_stats_telemetry():
-        snap = telemetry.snapshot()
+        bot1 = app.config.get("PRIMARY_BOT")
+        snap = telemetry.snapshot(bot_self_id=getattr(bot1, "id", None) if bot1 is not None else None)
         cpu = psutil.cpu_percent(interval=0.1)
         mem = psutil.virtual_memory()
         disk = psutil.disk_usage(REPO_ROOT)
@@ -2951,13 +3261,16 @@ def register_webui_v2_routes(
 
         async def _send():
             pid = int(peer_id) if peer_id.isdigit() else peer_id
-            if peer_type == "group":
-                return await bot1.send_group_message(pid, components)
-            return await bot1.send_friend_message(pid, components)
+            tok = _skip_auto_webqq_save.set(True)
+            try:
+                if peer_type == "group":
+                    return await bot1.send_group_message(pid, components)
+                return await bot1.send_friend_message(pid, components)
+            finally:
+                _skip_auto_webqq_save.reset(tok)
 
         try:
             res = _run_on_bot_loop(app, _send(), timeout=15.0)
-            telemetry.record_sent()
             segs, txt = _serialize_components_to_segments(components)
             msg_id = ""
             if isinstance(res, dict):

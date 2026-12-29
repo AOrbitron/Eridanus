@@ -234,6 +234,11 @@ class WebSocketBot:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._running: bool = False
         self._stop_event: Optional[asyncio.Event] = None
+        self._connected_at: Optional[float] = None
+        self._last_event_at: Optional[float] = None
+        self._last_api_rtt_ms: Optional[float] = None
+        self._impl_info: Dict[str, Any] = {}
+        self._login_nickname: str = ""
 
     def get_endpoint_summary(self) -> str:
         """返回不包含鉴权密钥的已启用传输通道摘要。"""
@@ -252,7 +257,15 @@ class WebSocketBot:
 
     def get_transport_status(self) -> Dict[str, Any]:
         """返回当前 OneBot v11 各传输通道状态（不含 access_token）。"""
+        ws_connected = self._ws_client_socket is not None or bool(self._reverse_ws_conns)
+        connected_at = self._connected_at
+        connected_seconds = max(0, int(time.time() - connected_at)) if connected_at else 0
         return {
+            "ws_connected": ws_connected,
+            "connected_at": connected_at,
+            "connected_seconds": connected_seconds,
+            "last_event_at": self._last_event_at,
+            "last_api_rtt_ms": self._last_api_rtt_ms,
             "ws_client": {
                 "enable": self.ws_client_enable,
                 "url": self.uri if self.ws_client_enable else "",
@@ -415,6 +428,7 @@ class WebSocketBot:
             return
         try:
             async for response in socket:
+                self._last_event_at = time.time()
                 if isinstance(response, (bytes, bytearray)):
                     response = response.decode("utf-8", errors="replace")
                 if isinstance(response, str) and '"echo"' in response and '"status"' in response:
@@ -520,6 +534,8 @@ class WebSocketBot:
             path=request.path or "/",
         )
         self._reverse_ws_conns.append(conn)
+        if self._connected_at is None:
+            self._connected_at = time.time()
         self._sync_primary_websocket()
         self.logger.info(
             f"🔗 OneBot v11 反向 WS 客户端已连接 | peer={conn.peer} path={conn.path} role={conn.role} self_id={conn.self_id}"
@@ -527,6 +543,7 @@ class WebSocketBot:
 
         try:
             async for msg in ws:
+                self._last_event_at = time.time()
                 if msg.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                     raw_text = msg.data if msg.type == aiohttp.WSMsgType.TEXT else msg.data.decode("utf-8", errors="replace")
                     try:
@@ -552,6 +569,8 @@ class WebSocketBot:
                 self._reverse_ws_conns.remove(conn)
             self._cancel_pending_for_target(conn)
             self._sync_primary_websocket()
+            if self._ws_client_socket is None and not self._reverse_ws_conns:
+                self._connected_at = None
             if not ws.closed:
                 try:
                     await ws.close()
@@ -770,6 +789,8 @@ class WebSocketBot:
                 self.receive_task = None
                 if self._ws_client_socket is socket:
                     self._ws_client_socket = None
+                if self._ws_client_socket is None and not self._reverse_ws_conns:
+                    self._connected_at = None
                 self._sync_primary_websocket()
                 try:
                     await socket.close()
@@ -851,10 +872,13 @@ class WebSocketBot:
             )
             ws = await websockets.connect(self.uri, **conn_kwargs)
             self._ws_client_socket = ws
+            self._connected_at = time.time()
             self._sync_primary_websocket()
             self.logger.info_msg("WebSocket 连接已建立")
         except Exception as e:
             self._ws_client_socket = None
+            if not self._reverse_ws_conns:
+                self._connected_at = None
             self._sync_primary_websocket()
             self.logger.error(f"WebSocket 连接出现错误: {e}")
 
@@ -864,12 +888,16 @@ class WebSocketBot:
         effective_timeout = float(timeout) if timeout is not None else self.http_client_timeout
         client = self._get_http_client()
         try:
+            t0 = time.perf_counter()
             resp = await client.post(
                 url,
                 json=params or {},
                 timeout=httpx.Timeout(effective_timeout, connect=10.0),
             )
             if resp.status_code == 200:
+                self._last_api_rtt_ms = round((time.perf_counter() - t0) * 1000, 1)
+                if not self.ws_client_enable and not self._reverse_ws_conns and self._connected_at is None:
+                    self._connected_at = time.time()
                 data = resp.json()
                 if isinstance(data, dict):
                     return data
@@ -919,8 +947,12 @@ class WebSocketBot:
         self._conn_pending_echos.setdefault(target, set()).add(echo)
 
         try:
+            t0 = time.perf_counter()
             await self._send_ws_text(target, json.dumps(message))
-            return await asyncio.wait_for(future, timeout=timeout)
+            res = await asyncio.wait_for(future, timeout=timeout)
+            if isinstance(res, dict) and (res.get("status") == "ok" or res.get("retcode") == 0):
+                self._last_api_rtt_ms = round((time.perf_counter() - t0) * 1000, 1)
+            return res
         except asyncio.TimeoutError:
             self.logger.error(f"调用 API 超时: {action}")
             return {"status": "failed", "retcode": 98, "data": None, "msg": "API call timeout", "echo": echo}
