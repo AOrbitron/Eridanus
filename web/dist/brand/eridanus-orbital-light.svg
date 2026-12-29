@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="g1-eridanus-orbital-l" x1="14%" y1="6%" x2="86%" y2="94%">
+      <stop offset="0%" stop-color="#8299F2"/>
+      <stop offset="50%" stop-color="#6072DC"/>
+      <stop offset="100%" stop-color="#4A55B8"/>
+    </linearGradient>
+    <linearGradient id="g2-eridanus-orbital-l" x1="10%" y1="5%" x2="90%" y2="95%">
+      <stop offset="0%" stop-color="#A0B5FA"/>
+      <stop offset="52%" stop-color="#6C7FE6"/>
+      <stop offset="100%" stop-color="#515EC4"/>
+    </linearGradient>
+    <linearGradient id="g3-eridanus-orbital-l" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#96A9EE" stop-opacity="0.84"/>
+      <stop offset="100%" stop-color="#5E6ED0" stop-opacity="0.94"/>
+    </linearGradient>
+    <linearGradient id="g4-eridanus-orbital-l" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#B0C2FA" stop-opacity="0.86"/>
+      <stop offset="100%" stop-color="#869AE8" stop-opacity="0.68"/>
+    </linearGradient>
+    <mask id="m-orb-eridanus-orbital-l">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 31.50 8.40 Q 33.38 22.77 45.50 25.00 Q 33.38 27.23 31.50 41.60 Q 29.62 27.23 17.50 25.00 Q 29.62 22.77 31.50 8.40 Z" fill="black" stroke="black" stroke-width="4.4" stroke-linejoin="round"/>
+      <path d="M 31.50 43.40 C 33.80 47.43, 36.10 50.60, 36.10 53.05 C 36.10 57.80, 26.90 57.80, 26.90 53.05 C 26.90 50.60, 29.20 47.43, 31.50 43.40 Z" fill="black" stroke="black" stroke-width="4.4" stroke-linejoin="round"/>
+    </mask>
+    <mask id="m-cs-eridanus-orbital-l">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 31.5 20.2 L 34.8 25.0 L 31.5 29.8 L 28.2 25.0 Z" fill="black"/>
+    </mask>
+  </defs>
+    <path d="M 41.5 11.8 C 51.6 10.6, 58.2 15.6, 56.6 24.0 C 54.8 33.4, 45.4 43.4, 32.0 48.4 C 19.6 53.0, 9.6 50.8, 7.6 43.4 C 6.6 39.6, 7.8 35.2, 10.6 31.0 C 10.4 35.2, 11.4 38.6, 13.8 40.8 C 18.6 45.0, 29.0 43.6, 38.6 37.6 C 47.8 31.8, 52.2 24.0, 50.4 19.2 C 49.2 15.8, 46.0 13.4, 41.5 11.8 Z" fill="url(#g3-eridanus-orbital-l)" mask="url(#m-orb-eridanus-orbital-l)"/>
+    <path d="M 31.50 8.40 Q 33.38 22.77 45.50 25.00 Q 33.38 27.23 31.50 41.60 Q 29.62 27.23 17.50 25.00 Q 29.62 22.77 31.50 8.40 Z" fill="url(#g2-eridanus-orbital-l)" mask="url(#m-cs-eridanus-orbital-l)"/>
+    <path d="M 31.50 43.40 C 33.80 47.43, 36.10 50.60, 36.10 53.05 C 36.10 57.80, 26.90 57.80, 26.90 53.05 C 26.90 50.60, 29.20 47.43, 31.50 43.40 Z" fill="url(#g1-eridanus-orbital-l)"/>
+    <path d="M 14.80 9.00 Q 15.58 14.42 21.00 15.20 Q 15.58 15.98 14.80 21.40 Q 14.02 15.98 8.60 15.20 Q 14.02 14.42 14.80 9.00 Z" fill="url(#g2-eridanus-orbital-l)"/>
+</svg>

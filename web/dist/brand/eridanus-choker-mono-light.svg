@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <mask id="m-cf-frill-eridanus-choker-ml">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 18.0 10.0 L 20.5 17.8" stroke="black" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M 46.0 10.0 L 43.5 17.8" stroke="black" stroke-width="1.6" stroke-linecap="round"/>
+      <path d="M 13.0 16.0 Q 32.0 22.0 51.0 16.0 L 52.0 22.0 Q 32.0 28.0 12.0 22.0 Z" fill="black" stroke="black" stroke-width="2.0" stroke-linejoin="round"/>
+      <path d="M 32.00 8.80 Q 34.92 18.08 42.20 21.80 Q 34.92 25.52 32.00 34.80 Q 29.08 25.52 21.80 21.80 Q 29.08 18.08 32.00 8.80 Z" fill="black" stroke="black" stroke-width="3.4" stroke-linejoin="round"/>
+      <path d="M 27.6 20.2 L 12.2 23.2 C 11.0 23.5, 10.4 24.4, 10.8 25.5 L 13.6 32.0 C 14.1 33.0, 15.1 33.3, 16.2 32.8 L 28.2 27.0 Z" fill="black" stroke="black" stroke-width="2.2" stroke-linejoin="round"/>
+      <path d="M 36.4 20.2 L 51.8 23.2 C 53.0 23.5, 53.6 24.4, 53.2 25.5 L 50.4 32.0 C 49.9 33.0, 48.9 33.3, 47.8 32.8 L 35.8 27.0 Z" fill="black" stroke="black" stroke-width="2.2" stroke-linejoin="round"/>
+      <path d="M 25.4 27.2 L 14.2 52.6 L 21.2 55.6 L 30.0 30.6 Z" fill="black" stroke="black" stroke-width="2.0"/>
+      <path d="M 38.6 27.2 L 49.8 52.6 L 42.8 55.6 L 34.0 30.6 Z" fill="black" stroke="black" stroke-width="2.0"/>
+    </mask>
+    <mask id="m-cf-band-eridanus-choker-ml">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 32.00 8.80 Q 34.92 18.08 42.20 21.80 Q 34.92 25.52 32.00 34.80 Q 29.08 25.52 21.80 21.80 Q 29.08 18.08 32.00 8.80 Z" fill="black" stroke="black" stroke-width="3.4" stroke-linejoin="round"/>
+      <path d="M 27.6 20.2 L 12.2 23.2 C 11.0 23.5, 10.4 24.4, 10.8 25.5 L 13.6 32.0 C 14.1 33.0, 15.1 33.3, 16.2 32.8 L 28.2 27.0 Z" fill="black" stroke="black" stroke-width="2.0" stroke-linejoin="round"/>
+      <path d="M 36.4 20.2 L 51.8 23.2 C 53.0 23.5, 53.6 24.4, 53.2 25.5 L 50.4 32.0 C 49.9 33.0, 48.9 33.3, 47.8 32.8 L 35.8 27.0 Z" fill="black" stroke="black" stroke-width="2.0" stroke-linejoin="round"/>
+    </mask>
+    <mask id="m-cf-tail-eridanus-choker-ml">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 32.00 8.80 Q 34.92 18.08 42.20 21.80 Q 34.92 25.52 32.00 34.80 Q 29.08 25.52 21.80 21.80 Q 29.08 18.08 32.00 8.80 Z" fill="black" stroke="black" stroke-width="3.4" stroke-linejoin="round"/>
+      <path d="M 27.6 20.2 L 12.2 23.2 C 11.0 23.5, 10.4 24.4, 10.8 25.5 L 13.6 32.0 C 14.1 33.0, 15.1 33.3, 16.2 32.8 L 28.2 27.0 Z" fill="black" stroke="black" stroke-width="2.0" stroke-linejoin="round"/>
+      <path d="M 36.4 20.2 L 51.8 23.2 C 53.0 23.5, 53.6 24.4, 53.2 25.5 L 50.4 32.0 C 49.9 33.0, 48.9 33.3, 47.8 32.8 L 35.8 27.0 Z" fill="black" stroke="black" stroke-width="2.0" stroke-linejoin="round"/>
+      <path d="M 15.2 48.0 L 24.0 51.8" stroke="black" stroke-width="1.9"/>
+      <path d="M 48.8 48.0 L 40.0 51.8" stroke="black" stroke-width="1.9"/>
+    </mask>
+    <mask id="m-cf-bow-eridanus-choker-ml">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 32.00 8.80 Q 34.92 18.08 42.20 21.80 Q 34.92 25.52 32.00 34.80 Q 29.08 25.52 21.80 21.80 Q 29.08 18.08 32.00 8.80 Z" fill="black" stroke="black" stroke-width="3.4" stroke-linejoin="round"/>
+    </mask>
+    <mask id="m-cf-star-eridanus-choker-ml">
+      <rect width="64" height="64" fill="white"/>
+      <path d="M 32.00 15.40 Q 33.49 19.89 37.00 21.80 Q 33.49 23.71 32.00 28.20 Q 30.50 23.71 27.00 21.80 Q 30.50 19.89 32.00 15.40 Z" fill="black"/>
+    </mask>
+  </defs>
+    <g mask="url(#m-cf-frill-eridanus-choker-ml)">
+      <path d="M 13.5 19.6 L 7.8 7.4 C 12.6 5.2, 18.6 6.4, 22.0 10.0 C 25.0 7.2, 29.0 7.0, 32.0 10.2 C 35.0 7.0, 39.0 7.2, 42.0 10.0 C 45.4 6.4, 51.4 5.2, 56.2 7.4 L 50.5 19.6 Q 32.0 25.0 13.5 19.6 Z" fill="rgba(244,246,255,0.48)"/>
+      <path d="M 15.2 19.2 C 8.2 18.8, 3.0 22.0, 4.0 27.4 C 4.8 31.4, 8.0 34.0, 11.4 35.0 C 13.2 37.2, 17.0 38.0, 21.6 36.2 L 26.8 25.6 Z" fill="rgba(244,246,255,0.48)"/>
+      <path d="M 48.8 19.2 C 55.8 18.8, 61.0 22.0, 60.0 27.4 C 59.2 31.4, 56.0 34.0, 52.6 35.0 C 50.8 37.2, 47.0 38.0, 42.4 36.2 L 37.2 25.6 Z" fill="rgba(244,246,255,0.48)"/>
+    </g>
+    <path d="M 13.0 16.0 Q 32.0 22.0 51.0 16.0 L 52.0 22.0 Q 32.0 28.0 12.0 22.0 Z" fill="rgba(244,246,255,0.72)" mask="url(#m-cf-band-eridanus-choker-ml)"/>
+    <g mask="url(#m-cf-tail-eridanus-choker-ml)">
+      <path d="M 25.4 27.2 L 14.2 52.6 L 21.2 55.6 L 30.0 30.6 Z" fill="rgba(244,246,255,0.72)"/>
+      <path d="M 38.6 27.2 L 49.8 52.6 L 42.8 55.6 L 34.0 30.6 Z" fill="rgba(244,246,255,0.72)"/>
+    </g>
+    <g mask="url(#m-cf-bow-eridanus-choker-ml)">
+      <path d="M 27.6 20.2 L 12.2 23.2 C 11.0 23.5, 10.4 24.4, 10.8 25.5 L 13.6 32.0 C 14.1 33.0, 15.1 33.3, 16.2 32.8 L 28.2 27.0 Z" fill="#F4F6FF"/>
+      <path d="M 36.4 20.2 L 51.8 23.2 C 53.0 23.5, 53.6 24.4, 53.2 25.5 L 50.4 32.0 C 49.9 33.0, 48.9 33.3, 47.8 32.8 L 35.8 27.0 Z" fill="#F4F6FF"/>
+    </g>
+    <path d="M 32.00 8.80 Q 34.92 18.08 42.20 21.80 Q 34.92 25.52 32.00 34.80 Q 29.08 25.52 21.80 21.80 Q 29.08 18.08 32.00 8.80 Z" fill="#FFFFFF" mask="url(#m-cf-star-eridanus-choker-ml)"/>
+    <path d="M 32.00 18.40 Q 32.81 20.78 34.70 21.80 Q 32.81 22.82 32.00 25.20 Q 31.19 22.82 29.30 21.80 Q 31.19 20.78 32.00 18.40 Z" fill="#FFFFFF"/>
+    <path d="M 32.00 35.60 C 33.40 37.56, 34.80 39.10, 34.80 40.29 C 34.80 42.60, 29.20 42.60, 29.20 40.29 C 29.20 39.10, 30.60 37.56, 32.00 35.60 Z" fill="#FFFFFF"/>
+    <path d="M 32.00 44.20 C 33.30 46.05, 34.60 47.50, 34.60 48.62 C 34.60 50.80, 29.40 50.80, 29.40 48.62 C 29.40 47.50, 30.70 46.05, 32.00 44.20 Z" fill="#F4F6FF"/>
+    <path d="M 32.00 52.20 C 33.23 53.94, 34.45 55.30, 34.45 56.35 C 34.45 58.40, 29.55 58.40, 29.55 56.35 C 29.55 55.30, 30.77 53.94, 32.00 52.20 Z" fill="#F4F6FF"/>
+</svg>
