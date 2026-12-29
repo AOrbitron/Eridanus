@@ -231,6 +231,7 @@ class CLIBridgeRuntime:
         claude_bin = self._extract_bin_name(cmds.get("claude"), "claude")
         max_claude_retries = int(cfg.get("claude_max_api_retries", 6) or 6)
         self.codex = CodexBackend(executable=codex_bin)
+        self.codex.set_on_external_config_changed(self._handle_codex_config_reloaded)
         self.claude = ClaudeBackend(executable=claude_bin, max_api_retries=max_claude_retries)
 
         self._lock = threading.RLock()
@@ -650,15 +651,70 @@ class CLIBridgeRuntime:
             out.append(d)
         return out
 
+    def _handle_codex_config_reloaded(self, old_model: str, new_model: str) -> None:
+        """当 Codex 外部配置（如 CC Switch）变更触发 app-server 自动重启时，清理曾被旧默认模型锁死的会话。"""
+        cleared = 0
+        if old_model and old_model != new_model:
+            try:
+                cleared = self.store.reset_stale_models("codex", old_model)
+            except Exception as exc:
+                logger.debug(f"[CLI] 清理旧默认模型会话失败: {exc}")
+        logger.info(
+            f"[CLI] Codex 外部配置已热重载（{old_model or '默认'} -> {new_model or '默认'}），"
+            f"已复位 {cleared} 个旧默认模型会话"
+        )
+        self.emit("global", "backend_reloaded", {
+            "provider": "codex",
+            "old_model": old_model,
+            "new_model": new_model,
+            "cleared_sessions": cleared,
+        })
+
+    def reload_backend(self, provider: ProviderType, session_id: Optional[str] = None, reset_session_model: bool = True) -> Tuple[bool, str]:
+        """手动重载后端配置（无需重启 Eridanus，常用于 CC Switch 切换后立即同步）。"""
+        if provider == "codex":
+            with self._lock:
+                running_codex = [
+                    sid for sid, r in self._active_runs.items()
+                    if r.provider == "codex" and r.future and not r.future.done()
+                ]
+            if running_codex:
+                return False, "当前有正在运行中的 Codex 任务，请等待完成或先 `/codex stop` 后再重载配置。"
+            _, old_m, new_m = self.codex.reload_if_config_changed(force=True)
+            models = self.codex.list_models()
+            cli_cfg = self.codex.get_cli_default_config()
+            eff_default = cli_cfg.get("model") or next((m["id"] for m in models if m.get("is_default")), "")
+            if session_id and reset_session_model:
+                self.update_session_settings(session_id, model="")
+            prov_tag = f"（提供方：{cli_cfg['model_provider']}）" if cli_cfg.get("model_provider") else ""
+            avail = ", ".join(m["id"] for m in models[:8]) if models else (eff_default or "无")
+            return (
+                True,
+                f"🔄 已热重载 Codex 配置并重启常驻进程{prov_tag}\n"
+                f"• 当前默认模型：`{eff_default or '跟随 CLI 默认'}`（会话已同步为跟随默认）\n"
+                f"• 可用模型：{avail}",
+            )
+        if session_id and reset_session_model:
+            self.update_session_settings(session_id, model="")
+        return True, "🔄 Claude 每次执行均即时读取最新配置，已将当前会话复位为跟随 CLI 默认模型。"
+
     def probe_backends(self) -> Dict[str, Any]:
         codex_info = self.codex.probe_info()
         claude_info = self.claude.probe_info()
         codex_models = self.codex.list_models() if codex_info.get("available") else []
+        codex_cli_cfg = self.codex.get_cli_default_config() if codex_info.get("available") else {}
         with self._lock:
             active_count = sum(1 for r in self._active_runs.values() if r.future and not r.future.done())
             pending_count = sum(1 for inter, _, _ in self._interactions.values() if not inter.resolved)
         return {
-            "codex": {**codex_info, "models": codex_models, "effort_levels": list(CODEX_EFFORT_LEVELS)},
+            "codex": {
+                **codex_info,
+                "models": codex_models,
+                "default_model": codex_cli_cfg.get("model", ""),
+                "model_provider": codex_cli_cfg.get("model_provider", ""),
+                "default_reasoning_effort": codex_cli_cfg.get("model_reasoning_effort", ""),
+                "effort_levels": list(CODEX_EFFORT_LEVELS),
+            },
             "claude": {**claude_info, "effort_levels": list(CLAUDE_EFFORT_LEVELS)},
             "default_cwd": self.get_default_cwd(),
             "default_mode": self.get_default_mode(),
@@ -964,10 +1020,9 @@ class CLIBridgeRuntime:
                         self.emit(session_id, kind, payload)
 
                     def _on_session_id(remote_id: str, model_name: str) -> None:
-                        patch: Dict[str, Any] = {"remote_session_id": remote_id}
-                        if model_name and not rec.model:
-                            patch["model"] = model_name
-                        self.store.update_session(session_id, **patch)
+                        # 仅持久化远端 thread/session ID；严禁把底层默认模型自动写死进 session.model，
+                        # 否则用户在 CC Switch 切换模型后会因 session.model 被锁死而无法跟随新默认配置！
+                        self.store.update_session(session_id, remote_session_id=remote_id)
                         updated = self.store.get_session(session_id)
                         if updated:
                             self.emit(session_id, "session_updated", {"session": updated.to_dict()})
@@ -1008,12 +1063,11 @@ class CLIBridgeRuntime:
                         )
 
                     last_result = res
-                    # 持久化消息与用量
+                    # 持久化远端会话 ID（保持 session.model 语义为“用户显式覆盖”，不回填覆盖空值）
                     if res.remote_session_id:
                         self.store.update_session(
                             session_id,
                             remote_session_id=res.remote_session_id,
-                            model=res.model or rec.model,
                         )
                     self.store.add_usage(
                         session_id,

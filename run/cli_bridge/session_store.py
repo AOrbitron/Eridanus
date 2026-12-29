@@ -439,6 +439,23 @@ class CLISessionStore:
             finally:
                 conn.close()
 
+    def reset_stale_models(self, provider: ProviderType, stale_model: str) -> int:
+        """当外部 CLI 默认配置切换（如 CC Switch）时，将曾被自动回填为旧默认模型的会话复位为跟随默认。"""
+        target = (stale_model or "").strip()
+        if not target:
+            return 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE cli_sessions SET model='', updated_at=? WHERE provider=? AND model=?",
+                    (time.time(), provider, target),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
     def append_message(
         self,
         session_id: str,

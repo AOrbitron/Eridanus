@@ -14,13 +14,20 @@ Codex CLI 后端适配层：
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 
 from framework_common.utils.system_logger import get_logger
 
@@ -99,6 +106,9 @@ def _is_thread_missing_error(err_msg: str) -> bool:
         "does not exist",
         "session not found",
         "missing rollout",
+        "provider mismatch",
+        "unknown model provider",
+        "different provider",
     )
     return any(m in low for m in markers)
 
@@ -190,8 +200,136 @@ class CodexBackend:
         self._fallback_procs: Dict[str, subprocess.Popen] = {}
         # Track active threads loaded in current app-server instance and their last applied config
         self._loaded_threads: set[str] = set()
-        self._loaded_thread_configs: Dict[str, Tuple[str, str, str, str, str]] = {}
+        self._loaded_thread_configs: Dict[str, Tuple[Any, ...]] = {}
+        self._config_fingerprint: Optional[Tuple[str, str, str]] = None
+        self._last_cli_default_model: str = ""
+        self._config_dirty: bool = False
+        self._on_external_config_changed: Optional[Callable[[str, str], None]] = None
         self._closed = False
+
+    def set_on_external_config_changed(self, cb: Optional[Callable[[str, str], None]]) -> None:
+        """注册外部配置（config.toml / auth.json）变更回调，参数为 (old_default_model, new_default_model)。"""
+        self._on_external_config_changed = cb
+
+    def resolve_codex_home(self) -> str:
+        """定位当前生效的 Codex 配置目录（CODEX_HOME 或 ~/.codex）。"""
+        home = (self._codex_home or os.environ.get("CODEX_HOME") or "").strip()
+        if home:
+            return os.path.abspath(os.path.expanduser(home))
+        return os.path.abspath(os.path.expanduser("~/.codex"))
+
+    @staticmethod
+    def _hash_file_digest(path: str) -> str:
+        """计算配置文件的轻量内容哈希（不暴露密钥原文，且不受 mtime 粒度或原子替换影响）。"""
+        if not path or not os.path.isfile(path):
+            return ""
+        try:
+            h = hashlib.blake2b(digest_size=16)
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            return h.hexdigest()
+        except OSError:
+            return ""
+
+    def _compute_config_fingerprint(self) -> Tuple[str, str, str]:
+        home = self.resolve_codex_home()
+        cfg_hash = self._hash_file_digest(os.path.join(home, "config.toml"))
+        auth_hash = self._hash_file_digest(os.path.join(home, "auth.json"))
+        return (home, cfg_hash, auth_hash)
+
+    def get_cli_default_config(self) -> Dict[str, str]:
+        """实时读取 ~/.codex/config.toml 中的非敏感默认模型与提供方信息（适配 CC Switch 外部热切）。"""
+        home = self.resolve_codex_home()
+        cfg_path = os.path.join(home, "config.toml")
+        out = {
+            "codex_home": home,
+            "model": "",
+            "model_provider": "",
+            "model_reasoning_effort": "",
+        }
+        if not os.path.isfile(cfg_path):
+            return out
+        try:
+            with open(cfg_path, "r", encoding="utf-8-sig", errors="replace") as f:
+                raw = f.read()
+        except OSError:
+            return out
+
+        data: Dict[str, Any] = {}
+        if tomllib is not None:
+            try:
+                parsed = tomllib.loads(raw)
+                if isinstance(parsed, dict):
+                    data = parsed
+            except Exception:
+                data = {}
+        if data:
+            out["model"] = str(data.get("model") or "").strip()
+            out["model_provider"] = str(data.get("model_provider") or "").strip()
+            out["model_reasoning_effort"] = str(data.get("model_reasoning_effort") or "").strip()
+            return out
+
+        # 兜底正则：仅解析顶层（首个 [section] 之前）的 key = "value"
+        top_section = re.split(r"(?m)^\s*\[", raw, maxsplit=1)[0]
+        for key in ("model", "model_provider", "model_reasoning_effort"):
+            m = re.search(rf'(?m)^\s*{key}\s*=\s*["\']([^"\']+)["\']', top_section)
+            if m:
+                out[key] = m.group(1).strip()
+        return out
+
+    def reload_if_config_changed(self, force: bool = False) -> Tuple[bool, str, str]:
+        """
+        检测 ~/.codex/config.toml 或 auth.json 是否被外部工具（如 CC Switch）修改。
+        若已变更且当前无运行中的 Turn，自动重启常驻 codex app-server 以加载最新模型与凭据；
+        若正有 Turn 运行中，则标记脏状态，待空闲后立即重载。
+        返回 (reloaded, old_default_model, new_default_model)。
+        """
+        notify_args: Optional[Tuple[str, str]] = None
+        cur_cfg = self.get_cli_default_config()
+        new_model = cur_cfg.get("model", "")
+        with self._proc_lock:
+            cur_fp = self._compute_config_fingerprint()
+            changed = bool(
+                force
+                or self._config_dirty
+                or (self._config_fingerprint is not None and cur_fp != self._config_fingerprint)
+            )
+            if not changed:
+                if self._config_fingerprint is None:
+                    self._config_fingerprint = cur_fp
+                    self._last_cli_default_model = new_model
+                return False, self._last_cli_default_model, new_model
+
+            with self._active_turns_lock:
+                has_active = bool(self._active_turns)
+            if has_active and not force:
+                self._config_dirty = True
+                return False, self._last_cli_default_model, new_model
+
+            old_model = self._last_cli_default_model
+            was_running = self._proc is not None and self._proc.poll() is None
+            if was_running or force:
+                logger.info(
+                    f"[Codex] 检测到外部配置变更（{old_model or '默认'} -> {new_model or '默认'}），"
+                    "正在自动重启常驻 app-server 以加载最新配置..."
+                )
+                self._teardown_proc_locked()
+            self._config_fingerprint = cur_fp
+            self._last_cli_default_model = new_model
+            self._config_dirty = False
+            if old_model != new_model or force:
+                notify_args = (old_model, new_model)
+
+        if notify_args and self._on_external_config_changed:
+            try:
+                self._on_external_config_changed(notify_args[0], notify_args[1])
+            except Exception as exc:
+                logger.debug(f"[Codex] on_external_config_changed 回调异常: {exc}")
+        return True, (notify_args[0] if notify_args else new_model), new_model
 
     def resolve_binary(self) -> Optional[str]:
         return find_executable(self._executable_name)
@@ -237,7 +375,10 @@ class CodexBackend:
         return True
 
     def _ensure_app_server(self) -> bool:
-        """确保常驻 codex app-server --stdio 运行且已完成 initialize 握手。"""
+        """确保常驻 codex app-server --stdio 运行且已完成 initialize 握手；若外部配置变更则自动重启重载。"""
+        # 每次使用前先检测 ~/.codex/config.toml 与 auth.json 是否被 CC Switch 等外部工具更新
+        self.reload_if_config_changed(force=False)
+
         with self._proc_lock:
             if self._closed:
                 self._closed = False
@@ -291,6 +432,9 @@ class CodexBackend:
                 )
                 self._user_agent = str((init_res or {}).get("userAgent") or "")
                 self._codex_home = str((init_res or {}).get("codexHome") or "")
+                self._config_fingerprint = self._compute_config_fingerprint()
+                self._last_cli_default_model = self.get_cli_default_config().get("model", "")
+                self._config_dirty = False
                 self._rpc_notify("initialized", {})
                 self._initialized = True
                 self._app_server_supported = True
@@ -697,7 +841,20 @@ class CodexBackend:
 
     def list_models(self) -> List[Dict[str, Any]]:
         if not self._ensure_app_server():
+            cli_cfg = self.get_cli_default_config()
+            cfg_model = cli_cfg.get("model", "")
+            if cfg_model:
+                return [{
+                    "id": cfg_model,
+                    "display_name": cfg_model,
+                    "is_default": True,
+                    "default_reasoning_effort": cli_cfg.get("model_reasoning_effort", ""),
+                    "supported_reasoning_efforts": [],
+                }]
             return []
+        cli_cfg = self.get_cli_default_config()
+        cfg_model = cli_cfg.get("model", "")
+        cfg_effort = cli_cfg.get("model_reasoning_effort", "")
         try:
             res = self._rpc_call("model/list", {}, timeout=12.0)
             items = (res or {}).get("data") or (res or {}).get("models") or []
@@ -723,9 +880,34 @@ class CodexBackend:
                         "default_reasoning_effort": str(m.get("defaultReasoningEffort") or "").strip(),
                         "supported_reasoning_efforts": supported_efforts,
                     })
-            return [x for x in out if x["id"]]
+            out = [x for x in out if x["id"]]
+            if cfg_model:
+                matched = next((x for x in out if x["id"] == cfg_model), None)
+                if matched:
+                    for x in out:
+                        x["is_default"] = (x["id"] == cfg_model)
+                    out.sort(key=lambda x: 0 if x["id"] == cfg_model else 1)
+                else:
+                    for x in out:
+                        x["is_default"] = False
+                    out.insert(0, {
+                        "id": cfg_model,
+                        "display_name": cfg_model,
+                        "is_default": True,
+                        "default_reasoning_effort": cfg_effort,
+                        "supported_reasoning_efforts": [],
+                    })
+            return out
         except Exception as exc:
             logger.debug(f"[Codex] model/list 失败: {exc}")
+            if cfg_model:
+                return [{
+                    "id": cfg_model,
+                    "display_name": cfg_model,
+                    "is_default": True,
+                    "default_reasoning_effort": cfg_effort,
+                    "supported_reasoning_efforts": [],
+                }]
             return []
 
     def steer_turn(
@@ -909,10 +1091,12 @@ class CodexBackend:
         t0 = time.time()
         approval_policy, sandbox_mode = _mode_to_codex_policy(mode, self._full_auto_sandbox)
         thread_id = (remote_thread_id or "").strip()
-        active_model = model or ""
+        cli_default_model = self.get_cli_default_config().get("model", "")
+        effective_model = (model or "").strip() or cli_default_model
+        active_model = effective_model
         effort_val = (reasoning_effort or "").strip().lower()
         resumed_notice = ""
-        desired_cfg = (cwd, approval_policy, sandbox_mode, model or "", effort_val)
+        desired_cfg = (cwd, approval_policy, sandbox_mode, effective_model, effort_val, self._config_fingerprint)
         skipped_resume = False
 
         # 1. Start or Resume Thread
@@ -928,8 +1112,8 @@ class CodexBackend:
                         "sandbox": sandbox_mode,
                         "excludeTurns": True,
                     }
-                    if model:
-                        resume_params["model"] = model
+                    if effective_model:
+                        resume_params["model"] = effective_model
                     res = self._rpc_call("thread/resume", resume_params, timeout=25.0)
                     active_model = str((res or {}).get("model") or active_model)
                     self._loaded_threads.add(thread_id)
@@ -946,8 +1130,8 @@ class CodexBackend:
                             "approvalPolicy": approval_policy,
                             "sandbox": sandbox_mode,
                         }
-                        if model:
-                            fork_params["model"] = model
+                        if effective_model:
+                            fork_params["model"] = effective_model
                         try:
                             if not self._is_app_server_alive() and not self._ensure_app_server():
                                 raise CodexAppServerError("Codex app-server 未运行")
@@ -1021,8 +1205,8 @@ class CodexBackend:
                 "approvalPolicy": approval_policy,
                 "sandbox": sandbox_mode,
             }
-            if model:
-                start_params["model"] = model
+            if effective_model:
+                start_params["model"] = effective_model
             if developer_instructions:
                 start_params["developerInstructions"] = developer_instructions
             try:
@@ -1068,8 +1252,8 @@ class CodexBackend:
                 "cwd": cwd,
                 "approvalPolicy": approval_policy,
             }
-            if model:
-                turn_params["model"] = model
+            if effective_model:
+                turn_params["model"] = effective_model
             if effort_val:
                 turn_params["effort"] = effort_val
 

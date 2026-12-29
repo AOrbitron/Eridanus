@@ -85,7 +85,8 @@ def _get_help_text(provider: Optional[str] = None) -> str:
         f"• 引用回复 Bot 的任意 CLI 消息：无需前缀，自动衔接该会话继续对话或纠偏\n"
         f"• {p_cmd} mode <auto|ask|readonly> ：切换权限档位（全自动 / 双向审批 / 只读）\n"
         f"• {p_cmd} cd <目录> ：切换工作目录（支持项目外任意路径）\n"
-        f"• {p_cmd} model [模型名] ：查看或切换模型\n"
+        f"• {p_cmd} model [模型名] ：查看或切换模型（发 `default` 跟随 CLI 默认）\n"
+        f"• {p_cmd} reload ：热重载 CLI 外部配置（CC Switch 切换后无需重启 Eridanus）\n"
         f"• {p_cmd} effort [档位] ：查看或切换思考深度（{' / '.join(allowed_efforts_for_provider(provider))} / default）\n"
         f"• {p_cmd} sessions / switch <序号或ID> ：查看与切换历史会话\n"
         f"• {p_cmd} new [目录] ：新建独立会话（保留旧会话历史）\n"
@@ -1023,6 +1024,21 @@ def main(bot, config):
                     await _send_and_link(bot, event, f"📁 工作目录已切换为：`{updated.cwd}`", updated.session_id, channel_key)
                 return
 
+            # reload（热重载 CLI 外部配置，CC Switch 切换后免重启）
+            if sub_low in ("reload", "refresh", "重载", "刷新", "同步配置"):
+                session = rt.store.get_active_session(channel_key, provider)  # type: ignore[arg-type]
+                ok, msg = await asyncio.to_thread(
+                    rt.reload_backend,
+                    provider,  # type: ignore[arg-type]
+                    session.session_id if session else None,
+                    True,
+                )
+                if session:
+                    await _send_and_link(bot, event, msg if ok else f"⚠️ {msg}", session.session_id, channel_key)
+                else:
+                    await bot.send(event, msg if ok else f"⚠️ {msg}")
+                return
+
             # model [name]
             if sub_low == "model" or sub_low.startswith("model "):
                 arg = sub_text[5:].strip()
@@ -1033,26 +1049,60 @@ def main(bot, config):
                     group_id=str(group_id) if group_id is not None else None,
                     source="qq",
                 )
+                if arg.lower() in ("reload", "refresh", "重载", "刷新"):
+                    ok, msg = await asyncio.to_thread(
+                        rt.reload_backend,
+                        provider,  # type: ignore[arg-type]
+                        session.session_id,
+                        True,
+                    )
+                    await _send_and_link(bot, event, msg if ok else f"⚠️ {msg}", session.session_id, channel_key)
+                    return
                 if not arg:
                     extra = ""
+                    cli_default_model = ""
                     if provider == "codex":
                         ms = await asyncio.to_thread(rt.codex.list_models)
+                        cli_cfg = await asyncio.to_thread(rt.codex.get_cli_default_config)
+                        cli_default_model = cli_cfg.get("model", "")
+                        # 如果外部配置变更后刚好重置了本会话的旧模型，重新读取最新会话状态
+                        fresh_sess = rt.store.get_session(session.session_id)
+                        if fresh_sess:
+                            session = fresh_sess
                         if ms:
                             extra = "\n可用模型：" + ", ".join(m["id"] for m in ms[:10])
+                    if session.model:
+                        if cli_default_model and session.model != cli_default_model:
+                            cur_line = (
+                                f"当前模型：`{session.model}`（会话固定覆盖；CLI 当前默认：`{cli_default_model}`）"
+                            )
+                        else:
+                            cur_line = f"当前模型：`{session.model}`"
+                    else:
+                        cur_line = (
+                            f"当前模型：跟随 CLI 默认（`{cli_default_model}`）"
+                            if cli_default_model
+                            else "当前模型：跟随 CLI 默认配置"
+                        )
                     await _send_and_link(
                         bot,
                         event,
-                        f"当前模型：`{session.model or '跟随 CLI 默认配置'}`{extra}\n切换：`{matched_prefix} model <模型名>`（发 `default` 恢复默认）",
+                        f"{cur_line}{extra}\n切换：`{matched_prefix} model <模型名>`（发 `default` 跟随 CLI 默认，发 `reload` 热重载外部配置）",
                         session.session_id,
                         channel_key,
                     )
                     return
                 target_model = "" if arg.lower() in ("default", "默认", "reset") else arg
                 rt.update_session_settings(session.session_id, model=target_model)
+                cli_hint = ""
+                if not target_model and provider == "codex":
+                    cli_m = (await asyncio.to_thread(rt.codex.get_cli_default_config)).get("model", "")
+                    if cli_m:
+                        cli_hint = f"（当前为 `{cli_m}`）"
                 await _send_and_link(
                     bot,
                     event,
-                    f"🧠 已切换模型为：`{target_model or '跟随 CLI 默认配置'}`",
+                    f"🧠 已切换模型为：`{target_model or '跟随 CLI 默认配置'}`{cli_hint}",
                     session.session_id,
                     channel_key,
                 )
