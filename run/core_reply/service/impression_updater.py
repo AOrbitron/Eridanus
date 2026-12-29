@@ -541,7 +541,7 @@ class ImpressionUpdater:
         return applied
 
     async def _extract_and_update_memory_slots(
-        self, user_id: int, user_name: str, history_text: str
+        self, user_id: int, user_name: str, history_text: str, group_id=None
     ) -> None:
         """阶段1：专门使用 Tool Calling 分析对话并抽取硬事实，维护固定记忆槽位"""
         try:
@@ -785,6 +785,7 @@ class ImpressionUpdater:
                     user_id=user_id,
                     user_name=user_name,
                     history_text=history_text,
+                    group_id=group_id,
                 )
 
             # 阶段 2：生成第一人称主观情感印象（仅在模式包含 impression 时执行，彻底杜绝浪费 API）
