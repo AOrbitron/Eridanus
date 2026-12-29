@@ -242,6 +242,19 @@ class TelemetryTracker:
         self._func_hourly = [0] * 24
         self._func_counts: Dict[str, int] = {}
         self._started_at = time.time()
+        # 后台历史兜底缓存（避免每次前端轮询都全表扫描 group_messages / milky_recent_messages）
+        self._floor_day: str = ""
+        self._floor_recv_hourly: List[int] = [0] * 24
+        self._floor_sent_hourly: List[int] = [0] * 24
+        self._floor_updated_at: float = 0.0
+        self._floor_refreshing: bool = False
+        # Token 汇总与旧版用户统计短 TTL 缓存
+        self._legacy_cache_ts: float = 0.0
+        self._legacy_tokens_cache: int = 0
+        self._total_users_cache: int = 0
+        self._token_summary_ts: float = 0.0
+        self._token_summary_day: str = ""
+        self._token_summary_cache: Optional[Dict[str, Any]] = None
         self._init_db()
         self._load_day(self._day)
 
@@ -374,14 +387,8 @@ class TelemetryTracker:
             self._func_counts[name] = self._func_counts.get(name, 0) + 1
         self._persist_hourly(day, h, func_inc=1, func_name=name)
 
-    def snapshot(self, bot_self_id: Any = None) -> Dict[str, Any]:
-        with self._lock:
-            self._rollover_if_needed()
-            recv_h = list(self._recv_hourly)
-            sent_h = list(self._sent_hourly)
-            func_h = list(self._func_hourly)
-            top_funcs = sorted(self._func_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
-
+    def _scan_db_floors(self, bot_self_id: Any = None) -> Tuple[str, List[int], List[int]]:
+        """扫描历史数据库作为当日收发下限兜底（放在后台线程执行，绝不阻塞前端接口）。"""
         today_date = datetime.date.today()
         today_prefix = today_date.isoformat()
         day_start_ts = datetime.datetime(today_date.year, today_date.month, today_date.day).timestamp()
@@ -447,99 +454,203 @@ class TelemetryTracker:
             except Exception:
                 pass
 
-        # 3. 结合 Milky 适配器近期消息库（milky_recent_messages.db）中今日自身发送记录，保障重启后立刻还原全天发送量
+        # 3. 结合 Milky 适配器近期消息库（milky_recent_messages.db）中今日自身发送记录
+        # 优先使用 SQLite 原生 json_extract 过滤，避免在 Python 层对上万条接收消息逐条 json.loads
         milky_sent_hourly = [0] * 24
         if os.path.isfile(MILKY_RECENT_DB):
             try:
                 conn = sqlite3.connect(f"file:{MILKY_RECENT_DB}?mode=ro", uri=True, timeout=2.0)
-                cur = conn.execute(
-                    "SELECT account, body, saved FROM messages WHERE saved >= ? AND saved < ?",
-                    (day_start_ts - 60.0, day_end_ts + 60.0),
-                )
-                for acct, body_raw, saved_ts in cur.fetchall():
-                    try:
-                        body = json.loads(body_raw) if body_raw else None
-                        if not isinstance(body, dict):
-                            continue
-                        sender_s = str(body.get("sender_id") or "")
-                        acct_s = str(acct or "")
-                        is_bot_sent = bool(sender_s and (sender_s == acct_s or (self_id_str and sender_s == self_id_str)))
-                        if not is_bot_sent:
-                            continue
-                        msg_ts = float(body.get("time") or saved_ts or 0)
-                        if day_start_ts <= msg_ts < day_end_ts:
-                            hi = datetime.datetime.fromtimestamp(msg_ts).hour
-                            if 0 <= hi < 24:
-                                milky_sent_hourly[hi] += 1
-                    except Exception:
-                        pass
+                try:
+                    if self_id_str:
+                        cur = conn.execute(
+                            "SELECT COALESCE(CAST(json_extract(body, '$.time') AS REAL), saved) AS msg_ts "
+                            "FROM messages WHERE saved >= ? AND saved < ? "
+                            "AND (CAST(json_extract(body, '$.sender_id') AS TEXT) = CAST(account AS TEXT) "
+                            "     OR CAST(json_extract(body, '$.sender_id') AS TEXT) = ?)",
+                            (day_start_ts - 60.0, day_end_ts + 60.0, self_id_str),
+                        )
+                    else:
+                        cur = conn.execute(
+                            "SELECT COALESCE(CAST(json_extract(body, '$.time') AS REAL), saved) AS msg_ts "
+                            "FROM messages WHERE saved >= ? AND saved < ? "
+                            "AND CAST(json_extract(body, '$.sender_id') AS TEXT) = CAST(account AS TEXT)",
+                            (day_start_ts - 60.0, day_end_ts + 60.0),
+                        )
+                    for (msg_ts,) in cur.fetchall():
+                        try:
+                            ts_f = float(msg_ts or 0)
+                            if day_start_ts <= ts_f < day_end_ts:
+                                hi = datetime.datetime.fromtimestamp(ts_f).hour
+                                if 0 <= hi < 24:
+                                    milky_sent_hourly[hi] += 1
+                        except Exception:
+                            pass
+                except sqlite3.OperationalError:
+                    # 兼容无 JSON1 扩展的极老 SQLite 环境
+                    cur = conn.execute(
+                        "SELECT account, body, saved FROM messages WHERE saved >= ? AND saved < ?",
+                        (day_start_ts - 60.0, day_end_ts + 60.0),
+                    )
+                    for acct, body_raw, saved_ts in cur.fetchall():
+                        try:
+                            body = json.loads(body_raw) if body_raw else None
+                            if not isinstance(body, dict):
+                                continue
+                            sender_s = str(body.get("sender_id") or "")
+                            acct_s = str(acct or "")
+                            is_bot_sent = bool(sender_s and (sender_s == acct_s or (self_id_str and sender_s == self_id_str)))
+                            if not is_bot_sent:
+                                continue
+                            msg_ts = float(body.get("time") or saved_ts or 0)
+                            if day_start_ts <= msg_ts < day_end_ts:
+                                hi = datetime.datetime.fromtimestamp(msg_ts).hour
+                                if 0 <= hi < 24:
+                                    milky_sent_hourly[hi] += 1
+                        except Exception:
+                            pass
                 conn.close()
             except Exception:
                 pass
 
-        merged_recv = [max(recv_h[i], db_recv_hourly[i]) for i in range(24)]
-        merged_sent = [max(sent_h[i], db_sent_hourly[i], webqq_sent_hourly[i], milky_sent_hourly[i]) for i in range(24)]
+        floor_recv = db_recv_hourly
+        floor_sent = [max(db_sent_hourly[i], webqq_sent_hourly[i], milky_sent_hourly[i]) for i in range(24)]
+        return today_prefix, floor_recv, floor_sent
 
-        legacy_tokens = 0
-        total_users = 0
-        if os.path.isfile(USER_MGMT_DB):
+    def refresh_db_floors(self, bot_self_id: Any = None, sync: bool = False) -> None:
+        """同步或后台刷新当日历史兜底数据（默认 120s 节流，不阻塞主请求）。"""
+        if sync:
+            day_str, fr, fs = self._scan_db_floors(bot_self_id)
+            with self._lock:
+                self._floor_day = day_str
+                self._floor_recv_hourly = fr
+                self._floor_sent_hourly = fs
+                self._floor_updated_at = time.monotonic()
+                self._floor_refreshing = False
+            return
+
+        with self._lock:
+            if self._floor_refreshing:
+                return
+            self._floor_refreshing = True
+
+        def _bg():
             try:
-                conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=2.0)
-                row = conn.execute("SELECT COUNT(*), COALESCE(SUM(ai_token_record), 0) FROM users").fetchone()
-                if row:
-                    total_users = int(row[0] or 0)
-                    legacy_tokens = int(row[1] or 0)
-                conn.close()
+                day_str, fr, fs = self._scan_db_floors(bot_self_id)
+                with self._lock:
+                    self._floor_day = day_str
+                    self._floor_recv_hourly = fr
+                    self._floor_sent_hourly = fs
+                    self._floor_updated_at = time.monotonic()
             except Exception:
                 pass
+            finally:
+                with self._lock:
+                    self._floor_refreshing = False
 
-        token_summary: Dict[str, Any] = {
-            "date": self._day,
-            "total_tokens": 0,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "api_tokens": 0,
-            "estimated_tokens": 0,
-            "call_count": 0,
-            "tracked_users": 0,
-            "today_total": 0,
-            "today_prompt": 0,
-            "today_completion": 0,
-            "today_api": 0,
-            "today_estimated": 0,
-            "today_calls": 0,
-            "hourly": [
-                {"hour": f"{i:02d}:00", "prompt": 0, "completion": 0, "total": 0, "api": 0, "estimated": 0}
-                for i in range(24)
-            ],
-            "by_module": [],
-            "by_model": [],
-            "top_users": [],
-        }
-        try:
-            from framework_common.database_util.token_usage import get_token_summary
-            token_summary = get_token_summary(self._day)
-            top_u = token_summary.get("top_users") or []
-            if top_u and os.path.isfile(USER_MGMT_DB):
+        threading.Thread(target=_bg, daemon=True, name="TelemetryFloorRefresh").start()
+
+    def snapshot(self, bot_self_id: Any = None, sync_floors: bool = False) -> Dict[str, Any]:
+        now_mono = time.monotonic()
+        with self._lock:
+            self._rollover_if_needed()
+            day = self._day
+            recv_h = list(self._recv_hourly)
+            sent_h = list(self._sent_hourly)
+            func_h = list(self._func_hourly)
+            top_funcs = sorted(self._func_counts.items(), key=lambda kv: kv[1], reverse=True)[:10]
+            need_floor = (self._floor_day != day) or ((now_mono - self._floor_updated_at) >= 120.0)
+            floor_recv = list(self._floor_recv_hourly) if self._floor_day == day else [0] * 24
+            floor_sent = list(self._floor_sent_hourly) if self._floor_day == day else [0] * 24
+
+        if need_floor:
+            self.refresh_db_floors(bot_self_id=bot_self_id, sync=sync_floors)
+            if sync_floors:
+                with self._lock:
+                    floor_recv = list(self._floor_recv_hourly) if self._floor_day == day else [0] * 24
+                    floor_sent = list(self._floor_sent_hourly) if self._floor_day == day else [0] * 24
+
+        merged_recv = [max(recv_h[i], floor_recv[i]) for i in range(24)]
+        merged_sent = [max(sent_h[i], floor_sent[i]) for i in range(24)]
+
+        # 旧版用户数与 ai_token_record（60s 缓存，避免高频重复扫表）
+        if (now_mono - self._legacy_cache_ts) >= 60.0 or sync_floors:
+            legacy_tokens = 0
+            total_users = 0
+            if os.path.isfile(USER_MGMT_DB):
                 try:
                     conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=2.0)
-                    ids = [int(u["user_id"]) for u in top_u if str(u.get("user_id", "")).isdigit()]
-                    if ids:
-                        ph = ",".join("?" for _ in ids)
-                        nmap = {
-                            str(r[0]): str(r[1] or r[2] or "")
-                            for r in conn.execute(
-                                f"SELECT user_id, nickname, card FROM users WHERE user_id IN ({ph})",
-                                ids,
-                            ).fetchall()
-                        }
-                        for u in top_u:
-                            u["nickname"] = nmap.get(str(u.get("user_id")), "")
+                    row = conn.execute("SELECT COUNT(*), COALESCE(SUM(ai_token_record), 0) FROM users").fetchone()
+                    if row:
+                        total_users = int(row[0] or 0)
+                        legacy_tokens = int(row[1] or 0)
                     conn.close()
                 except Exception:
                     pass
-        except Exception:
-            pass
+            self._legacy_tokens_cache = legacy_tokens
+            self._total_users_cache = total_users
+            self._legacy_cache_ts = now_mono
+        legacy_tokens = self._legacy_tokens_cache
+        total_users = self._total_users_cache
+
+        # Token 账本汇总（8s 缓存，兼顾实时性与低延迟）
+        if (
+            self._token_summary_cache is not None
+            and self._token_summary_day == day
+            and (now_mono - self._token_summary_ts) < 8.0
+            and not sync_floors
+        ):
+            token_summary = self._token_summary_cache
+        else:
+            token_summary = {
+                "date": day,
+                "total_tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "api_tokens": 0,
+                "estimated_tokens": 0,
+                "call_count": 0,
+                "tracked_users": 0,
+                "today_total": 0,
+                "today_prompt": 0,
+                "today_completion": 0,
+                "today_api": 0,
+                "today_estimated": 0,
+                "today_calls": 0,
+                "hourly": [
+                    {"hour": f"{i:02d}:00", "prompt": 0, "completion": 0, "total": 0, "api": 0, "estimated": 0}
+                    for i in range(24)
+                ],
+                "by_module": [],
+                "by_model": [],
+                "top_users": [],
+            }
+            try:
+                from framework_common.database_util.token_usage import get_token_summary
+                token_summary = get_token_summary(day)
+                top_u = token_summary.get("top_users") or []
+                if top_u and os.path.isfile(USER_MGMT_DB):
+                    try:
+                        conn = sqlite3.connect(f"file:{USER_MGMT_DB}?mode=ro", uri=True, timeout=2.0)
+                        ids = [int(u["user_id"]) for u in top_u if str(u.get("user_id", "")).isdigit()]
+                        if ids:
+                            ph = ",".join("?" for _ in ids)
+                            nmap = {
+                                str(r[0]): str(r[1] or r[2] or "")
+                                for r in conn.execute(
+                                    f"SELECT user_id, nickname, card FROM users WHERE user_id IN ({ph})",
+                                    ids,
+                                ).fetchall()
+                            }
+                            for u in top_u:
+                                u["nickname"] = nmap.get(str(u.get("user_id")), "")
+                        conn.close()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            self._token_summary_cache = token_summary
+            self._token_summary_day = day
+            self._token_summary_ts = now_mono
 
         tok_hourly = token_summary.get("hourly") or []
 
@@ -1789,12 +1900,17 @@ def register_webui_v2_routes(
     # ==========================================
     # B. Telemetry & Stats (Messages / Tool Calls / Tokens / System)
     # ==========================================
+    try:
+        psutil.cpu_percent(interval=None)
+    except Exception:
+        pass
+
     @app.route("/api/stats/telemetry", methods=["GET"])
     @auth_decorator
     def api_stats_telemetry():
         bot1 = app.config.get("PRIMARY_BOT")
         snap = telemetry.snapshot(bot_self_id=getattr(bot1, "id", None) if bot1 is not None else None)
-        cpu = psutil.cpu_percent(interval=0.1)
+        cpu = psutil.cpu_percent(interval=None)
         mem = psutil.virtual_memory()
         disk = psutil.disk_usage(REPO_ROOT)
         pm_getter = app.config.get("PLUGIN_MANAGER_GETTER")
@@ -1865,6 +1981,24 @@ def register_webui_v2_routes(
         parsed_host = urllib.parse.urlsplit(base_url).netloc if base_url else ""
         cache_key = f"{req_provider}:{base_url}"
         cached = _models_cache.get(cache_key)
+        local_only = request.args.get("local_only") in ("1", "true", "yes")
+        if local_only:
+            return jsonify(
+                {
+                    "provider": req_provider,
+                    "active_provider": active_provider,
+                    "main_model": main_model,
+                    "openai_model": str(oa_cfg.get("model", "")),
+                    "gemini_model": str(gm_cfg.get("model", "")),
+                    "trigger_model": trigger_model,
+                    "trigger_enabled": bool(trig_cfg.get("enable", False)),
+                    "base_host": parsed_host,
+                    "models": cached["models"] if cached else [],
+                    "fetched_at": cached["fetched_at"] if cached else None,
+                    "from_cache": True,
+                    "local_only": True,
+                }
+            )
         if not force_refresh and cached and (time.time() - cached["ts"] < 120):
             return jsonify(
                 {
@@ -1901,7 +2035,7 @@ def register_webui_v2_routes(
         models_out: List[Dict[str, Any]] = []
         err_msg = ""
         try:
-            with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            with httpx.Client(timeout=8.0, follow_redirects=True) as client:
                 if req_provider == "gemini":
                     cand_urls = [
                         f"{base_url}/v1beta/models" if "/v1" not in base_url else f"{base_url}/models",
@@ -2246,37 +2380,86 @@ def register_webui_v2_routes(
     # ==========================================
     # F. Database Telemetry & Visual CRUD Editor
     # ==========================================
-    @app.route("/api/db/overview", methods=["GET"])
-    @auth_decorator
-    def api_db_overview():
+    _db_ov_lock = threading.Lock()
+    _db_ov_per_file: Dict[str, Dict[str, Any]] = {}
+    _db_ov_cache: Dict[str, Any] = {
+        "payload": None,
+        "ts": 0.0,
+        "refreshing": False,
+    }
+    _DB_OVERVIEW_TTL = 30.0
+    _DB_LARGE_RECOUNT_TTL = 60.0
+
+    def _file_sig(fpath: str) -> Tuple[int, float, int, float]:
+        try:
+            st = os.stat(fpath)
+            size, mtime = st.st_size, st.st_mtime
+        except OSError:
+            size, mtime = 0, 0.0
+        wal_path = fpath + "-wal"
+        try:
+            wst = os.stat(wal_path)
+            wsize, wmtime = wst.st_size, wst.st_mtime
+        except OSError:
+            wsize, wmtime = 0, 0.0
+        return (size, mtime, wsize, wmtime)
+
+    def _compute_db_overview(force_refresh: bool = False) -> Dict[str, Any]:
         dbs = _discover_databases()
         result = []
         total_size = 0
         total_rows_all = 0
+        now_mono = time.monotonic()
+
         for db_name, fpath in dbs.items():
-            size = os.path.getsize(fpath)
-            mtime = os.path.getmtime(fpath)
+            sig = _file_sig(fpath)
+            size, mtime = sig[0], sig[1]
             total_size += size
-            tables_info = []
-            db_rows = 0
-            err = ""
-            if size > 0:
-                try:
-                    conn = sqlite3.connect(f"file:{fpath}?mode=ro", uri=True, timeout=2.0)
-                    trows = conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-                    ).fetchall()
-                    for (tname,) in trows:
-                        safe_t = '"' + tname.replace('"', '""') + '"'
-                        try:
-                            cnt = int(conn.execute(f"SELECT COUNT(*) FROM {safe_t}").fetchone()[0])
-                        except Exception:
-                            cnt = 0
-                        tables_info.append({"name": tname, "rows": cnt})
-                        db_rows += cnt
-                    conn.close()
-                except Exception as e:
-                    err = str(e)
+            with _db_ov_lock:
+                prev = _db_ov_per_file.get(db_name)
+
+            # 文件及 WAL 未变化时 0 次 SQLite 查询；>10MB 的大库在 60s 内也复用缓存行数，避免 1GB+ 全盘 COUNT(*)
+            reuse = False
+            if not force_refresh and prev is not None:
+                if prev.get("sig") == sig:
+                    reuse = True
+                elif size >= 10 * 1024 * 1024 and (now_mono - float(prev.get("counted_at") or 0.0)) < _DB_LARGE_RECOUNT_TTL:
+                    reuse = True
+
+            if reuse and prev is not None:
+                tables_info = prev["tables"]
+                db_rows = prev["rows"]
+                err = prev["error"]
+            else:
+                tables_info = []
+                db_rows = 0
+                err = ""
+                if size > 0:
+                    try:
+                        conn = sqlite3.connect(f"file:{fpath}?mode=ro", uri=True, timeout=2.0)
+                        trows = conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                        ).fetchall()
+                        for (tname,) in trows:
+                            safe_t = '"' + tname.replace('"', '""') + '"'
+                            try:
+                                cnt = int(conn.execute(f"SELECT COUNT(*) FROM {safe_t}").fetchone()[0])
+                            except Exception:
+                                cnt = 0
+                            tables_info.append({"name": tname, "rows": cnt})
+                            db_rows += cnt
+                        conn.close()
+                    except Exception as e:
+                        err = str(e)
+                with _db_ov_lock:
+                    _db_ov_per_file[db_name] = {
+                        "sig": sig,
+                        "tables": tables_info,
+                        "rows": db_rows,
+                        "error": err,
+                        "counted_at": now_mono,
+                    }
+
             total_rows_all += db_rows
             result.append(
                 {
@@ -2290,7 +2473,59 @@ def register_webui_v2_routes(
                 }
             )
         result.sort(key=lambda x: x["size"], reverse=True)
-        return jsonify({"databases": result, "total_size": total_size, "total_rows": total_rows_all})
+        payload = {"databases": result, "total_size": total_size, "total_rows": total_rows_all}
+        with _db_ov_lock:
+            _db_ov_cache["payload"] = payload
+            _db_ov_cache["ts"] = time.monotonic()
+        return payload
+
+    def _refresh_db_overview_bg():
+        with _db_ov_lock:
+            if _db_ov_cache["refreshing"]:
+                return
+            _db_ov_cache["refreshing"] = True
+
+        def _bg():
+            try:
+                _compute_db_overview(force_refresh=False)
+            except Exception:
+                pass
+            finally:
+                with _db_ov_lock:
+                    _db_ov_cache["refreshing"] = False
+
+        threading.Thread(target=_bg, daemon=True, name="DbOverviewRefresh").start()
+
+    # 启动后异步预热数据库总览与历史收发兜底缓存，确保首次打开总览页即毫秒级直出
+    def _startup_prewarm():
+        time.sleep(0.5)
+        try:
+            bot1 = app.config.get("PRIMARY_BOT")
+            telemetry.refresh_db_floors(bot_self_id=getattr(bot1, "id", None) if bot1 is not None else None, sync=False)
+        except Exception:
+            pass
+        try:
+            _refresh_db_overview_bg()
+        except Exception:
+            pass
+
+    threading.Thread(target=_startup_prewarm, daemon=True, name="WebUIV2Prewarm").start()
+
+    @app.route("/api/db/overview", methods=["GET"])
+    @auth_decorator
+    def api_db_overview():
+        force_refresh = request.args.get("refresh") in ("1", "true", "yes")
+        now_mono = time.monotonic()
+        with _db_ov_lock:
+            cached = _db_ov_cache["payload"]
+            age = now_mono - float(_db_ov_cache["ts"] or 0.0)
+
+        if not force_refresh and cached is not None:
+            if age >= _DB_OVERVIEW_TTL:
+                _refresh_db_overview_bg()
+            return jsonify(cached)
+
+        return jsonify(_compute_db_overview(force_refresh=force_refresh))
 
     @app.route("/api/db/tables", methods=["GET"])
     @auth_decorator

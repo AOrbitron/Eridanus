@@ -1083,13 +1083,20 @@ def diagnosis():
 
 
 # 机器人的基本信息
+_basic_info_cache = {"ranks": None, "total_users": 0, "ts": 0.0}
+try:
+    psutil.cpu_percent(interval=None)
+except Exception:
+    pass
+
+
 @app.route("/api/dashboard/basicInfo", methods=["GET"])
 @auth
 def basic_info():
     try:
         system_info_only = request.args.get("systemInfo")
-        # 获取系统信息
-        cpu_percent = psutil.cpu_percent(interval=0.5)
+        # 获取系统信息（非阻塞即时采样，避免每次请求硬阻塞 500ms）
+        cpu_percent = psutil.cpu_percent(interval=None)
         memory = psutil.virtual_memory()
         disk = psutil.disk_usage('/')
         if system_info_only:
@@ -1108,14 +1115,22 @@ def basic_info():
             user_info['friends'] = yaml_file['friends']
             user_info['groups'] = yaml_file['groups']
 
-        # 获取排行榜数据
-        async def get_ranks():
-            token_rank = await get_users_range(0, 10, "ai_token_record", "DESC")
-            signin_rank = await get_user_signed_days()
-            total_users = await get_users_count()
-            return token_rank, signin_rank, total_users
+        # 获取排行榜数据（30s 内存缓存，避免并发刷新反复新建事件循环扫表）
+        now_m = time.monotonic()
+        if _basic_info_cache["ranks"] is not None and (now_m - _basic_info_cache["ts"]) < 30.0:
+            token_rank, signin_rank = _basic_info_cache["ranks"]
+            total_users = _basic_info_cache["total_users"]
+        else:
+            async def get_ranks():
+                token_rank = await get_users_range(0, 10, "ai_token_record", "DESC")
+                signin_rank = await get_user_signed_days()
+                total_users = await get_users_count()
+                return token_rank, signin_rank, total_users
 
-        token_rank, signin_rank, total_users = asyncio.run(get_ranks())
+            token_rank, signin_rank, total_users = asyncio.run(get_ranks())
+            _basic_info_cache["ranks"] = (token_rank, signin_rank)
+            _basic_info_cache["total_users"] = total_users
+            _basic_info_cache["ts"] = now_m
 
         basic_info = {
             "systemInfo": {
