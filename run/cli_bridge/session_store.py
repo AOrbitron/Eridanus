@@ -129,6 +129,19 @@ class CLISessionStore:
                 conn.execute(
                     "UPDATE cli_sessions SET status='idle' WHERE status IN ('running', 'waiting_interaction')"
                 )
+                # 自愈历史会话 updated_at：以 cli_messages 中最后一条消息的真实时间为准，
+                # 修正此前批量清理旧模型时误刷 updated_at 导致的左侧会话列表乱序问题
+                conn.execute(
+                    """
+                    UPDATE cli_sessions
+                    SET updated_at = (
+                        SELECT MAX(m.created_at) FROM cli_messages m WHERE m.session_id = cli_sessions.session_id
+                    )
+                    WHERE EXISTS (
+                        SELECT 1 FROM cli_messages m WHERE m.session_id = cli_sessions.session_id
+                    )
+                    """
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -194,6 +207,12 @@ class CLISessionStore:
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
+        keys = row.keys()
+        eff_updated = (
+            float(row["last_active_at"] or 0)
+            if "last_active_at" in keys and row["last_active_at"] is not None
+            else float(row["updated_at"] or 0)
+        )
         return SessionRecord(
             session_id=row["session_id"],
             provider=row["provider"],
@@ -201,7 +220,7 @@ class CLISessionStore:
             cwd=row["cwd"] or canonical_cwd(REPO_ROOT),
             mode=normalize_mode(row["mode"], "full-auto"),
             model=row["model"] or "",
-            reasoning_effort=(row["reasoning_effort"] or "") if "reasoning_effort" in row.keys() else "",
+            reasoning_effort=(row["reasoning_effort"] or "") if "reasoning_effort" in keys else "",
             remote_session_id=row["remote_session_id"] or "",
             channel_key=row["channel_key"] or "",
             source=row["source"] or "webui",
@@ -209,7 +228,7 @@ class CLISessionStore:
             group_id=row["group_id"],
             status=row["status"] or "idle",
             created_at=float(row["created_at"] or 0),
-            updated_at=float(row["updated_at"] or 0),
+            updated_at=eff_updated,
             last_prompt=row["last_prompt"] or "",
             turn_count=int(row["turn_count"] or 0),
             total_input_tokens=int(row["total_input_tokens"] or 0),
@@ -314,8 +333,8 @@ class CLISessionStore:
                         (channel_key, rec.provider),
                     )
                     conn.execute(
-                        "UPDATE cli_sessions SET is_active_for_channel=1, channel_key=?, updated_at=? WHERE session_id=?",
-                        (channel_key, time.time(), session_id),
+                        "UPDATE cli_sessions SET is_active_for_channel=1, channel_key=? WHERE session_id=?",
+                        (channel_key, session_id),
                     )
                 conn.commit()
             finally:
@@ -337,7 +356,18 @@ class CLISessionStore:
             clauses.append("provider=?")
             params.append(provider)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM cli_sessions {where} ORDER BY updated_at DESC LIMIT ?"
+        sql = f"""
+            SELECT s.*,
+                   COALESCE(
+                       (SELECT MAX(m.created_at) FROM cli_messages m WHERE m.session_id = s.session_id),
+                       s.updated_at,
+                       s.created_at
+                   ) AS last_active_at
+            FROM cli_sessions s
+            {where}
+            ORDER BY last_active_at DESC, s.created_at DESC, s.session_id DESC
+            LIMIT ?
+        """
         params.append(max(1, min(int(limit or 80), 300)))
         with self._lock:
             conn = self._connect()
@@ -347,7 +377,7 @@ class CLISessionStore:
             finally:
                 conn.close()
 
-    def update_session(self, session_id: str, **fields: Any) -> Optional[SessionRecord]:
+    def update_session(self, session_id: str, *, touch_updated_at: bool = False, **fields: Any) -> Optional[SessionRecord]:
         allowed = {
             "title", "cwd", "mode", "model", "reasoning_effort", "remote_session_id", "status",
             "last_prompt", "turn_count", "total_input_tokens", "total_output_tokens",
@@ -363,7 +393,9 @@ class CLISessionStore:
             updates["mode"] = normalize_mode(updates["mode"], "full-auto")
         if "reasoning_effort" in updates:
             updates["reasoning_effort"] = normalize_effort(updates["reasoning_effort"], default="")
-        if "updated_at" not in updates:
+        # 仅在显式要求或提交新指令（last_prompt）时刷新 updated_at，
+        # 避免改配置/状态复位/回写 remote_session_id 时打乱会话时间排序
+        if "updated_at" not in updates and (touch_updated_at or "last_prompt" in updates):
             updates["updated_at"] = time.time()
 
         cols = ", ".join(f"{k}=?" for k in updates.keys())
@@ -469,13 +501,13 @@ class CLISessionStore:
                 conn.close()
 
     def clear_all_session_models(self, provider: ProviderType) -> int:
-        """清除指定引擎所有会话的独立模型覆盖，使全部群聊/私聊会话统一跟随全局默认模型。"""
+        """清除指定引擎所有会话的独立模型覆盖（不改动 updated_at，保持历史会话按真实对话时间排序）。"""
         with self._lock:
             conn = self._connect()
             try:
                 cur = conn.execute(
-                    "UPDATE cli_sessions SET model='', updated_at=? WHERE provider=? AND model!=''",
-                    (time.time(), provider),
+                    "UPDATE cli_sessions SET model='' WHERE provider=? AND model!=''",
+                    (provider,),
                 )
                 conn.commit()
                 return int(cur.rowcount or 0)
@@ -483,7 +515,7 @@ class CLISessionStore:
                 conn.close()
 
     def reset_stale_models(self, provider: ProviderType, stale_model: str) -> int:
-        """当外部 CLI 默认配置切换（如 CC Switch）时，将曾被自动回填为旧默认模型的会话复位为跟随默认。"""
+        """当外部 CLI 默认配置切换（如 CC Switch）时，将旧默认模型会话复位为跟随默认（不改动 updated_at）。"""
         target = (stale_model or "").strip()
         if not target:
             return 0
@@ -491,8 +523,8 @@ class CLISessionStore:
             conn = self._connect()
             try:
                 cur = conn.execute(
-                    "UPDATE cli_sessions SET model='', updated_at=? WHERE provider=? AND model=?",
-                    (time.time(), provider, target),
+                    "UPDATE cli_sessions SET model='' WHERE provider=? AND model=?",
+                    (provider, target),
                 )
                 conn.commit()
                 return int(cur.rowcount or 0)
@@ -543,6 +575,10 @@ class CLISessionStore:
                         status or "completed",
                         now,
                     ),
+                )
+                conn.execute(
+                    "UPDATE cli_sessions SET updated_at=? WHERE session_id=?",
+                    (now, session_id),
                 )
                 conn.commit()
                 return int(cur.lastrowid or 0)
