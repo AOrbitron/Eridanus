@@ -35,7 +35,7 @@ from framework_common.framework_util.function_control import (
     list_all_functions, save_disabled, list_all_skills, save_disabled_skills,
 )
 from userdb_query import get_users_range, get_users_count, search_users_by_id, get_user_signed_days
-from chatdb_manage import get_msg, get_msg_since, get_android_history_records, update_msg, delete_specified_msg, delete_all_msg, get_file_storage, update_file_storage
+from chatdb_manage import get_msg, get_msg_since, get_android_history_records, update_msg, delete_specified_msg, delete_all_msg, delete_msgs_by_mode, get_file_storage, update_file_storage
 
 flask_sock = install_and_import("flask_sock")
 from flask_sock import Sock
@@ -1431,8 +1431,12 @@ def del_history():
     try:
         body = request.get_json(silent=True) or {}
         msg_id = request.args.get("msg_id") or body.get("msg_id")
+        chat_mode = str(request.args.get("chat_mode") or body.get("chat_mode") or "").strip().lower()
         if msg_id:
             asyncio.run(delete_specified_msg(msg_id))
+        elif chat_mode in ("private", "group"):
+            deleted = asyncio.run(delete_msgs_by_mode(chat_mode))
+            return jsonify({"message": f"已清空{('私聊' if chat_mode == 'private' else '群聊模拟')}历史记录（共 {deleted} 条）", "deleted": deleted})
         else:
             asyncio.run(delete_all_msg())
         return jsonify({"message": "删除成功"})
@@ -1788,6 +1792,69 @@ def extract_onebot_images(message):
                             images.append(cached)
     return images
 
+_PRIVATE_MESSAGE_ACTIONS = {"send_private_msg", "send_private_forward_msg", "upload_private_file"}
+_chat_db_id_lock = threading.Lock()
+_last_chat_db_id = 0
+
+
+def _next_chat_db_id() -> int:
+    """生成单调递增的毫秒主键，防止多段消息同毫秒写入互相覆盖。"""
+    global _last_chat_db_id
+    with _chat_db_id_lock:
+        now_ms = int(time.time() * 1000)
+        if now_ms <= _last_chat_db_id:
+            now_ms = _last_chat_db_id + 1
+        _last_chat_db_id = now_ms
+        return now_ms
+
+
+def _infer_chat_record_mode(item_data: dict) -> str:
+    """推断历史记录所属模式（private / group），兼容旧版未带 chat_mode 字段的记录。"""
+    if not isinstance(item_data, dict):
+        return "group"
+    explicit = str(item_data.get("chat_mode") or "").strip().lower()
+    if explicit in ("private", "group"):
+        return explicit
+    msg_obj = item_data.get("message")
+    if isinstance(msg_obj, dict):
+        act = str(msg_obj.get("action") or "").strip().lower()
+        if act in _PRIVATE_MESSAGE_ACTIONS:
+            return "private"
+        if act in ("send_group_msg", "send_group_forward_msg", "upload_group_file"):
+            return "group"
+    return "group"
+
+
+def _extract_action_text_and_images(msg_obj: dict) -> tuple[str, list]:
+    """统一从 OneBot Action（普通消息 / 合并转发 / 文件上传）提取文本与图片列表。"""
+    if not isinstance(msg_obj, dict):
+        return extract_onebot_text(msg_obj), extract_onebot_images(msg_obj)
+    action = str(msg_obj.get("action") or "").strip().lower()
+    params = msg_obj.get("params") if isinstance(msg_obj.get("params"), dict) else {}
+
+    if action in ("send_private_forward_msg", "send_group_forward_msg"):
+        texts = []
+        images = []
+        for node in params.get("messages") or []:
+            if not isinstance(node, dict):
+                continue
+            content = (node.get("data") or {}).get("content") if isinstance(node.get("data"), dict) else node.get("content")
+            t = extract_onebot_text(content)
+            if t:
+                texts.append(t)
+            for img in extract_onebot_images(content):
+                if img not in images:
+                    images.append(img)
+        return "\n\n".join(texts).strip(), images
+
+    if action in ("upload_private_file", "upload_group_file"):
+        fname = str(params.get("name") or params.get("file_name") or os.path.basename(str(params.get("file") or "")) or "文件").strip()
+        return f"[文件] {fname}", []
+
+    raw_msg = params.get("message", "")
+    return extract_onebot_text(raw_msg), extract_onebot_images(raw_msg)
+
+
 def get_webui_auth_token():
     """读取 basic_config.yaml 中的 webui.auth_token 鉴权密钥"""
     try:
@@ -1905,6 +1972,7 @@ def android_history():
 
     try:
         limit = int(request.args.get("limit", 50))
+        mode_filter = str(request.args.get("chat_mode") or "private").strip().lower()
         since_id_raw = request.args.get("since_id")
         since_id = None
         if since_id_raw is not None and str(since_id_raw).strip() != "":
@@ -1913,7 +1981,8 @@ def android_history():
             except Exception:
                 since_id = None
 
-        rows = asyncio.run(get_android_history_records(since_id=since_id or 0, limit=limit))
+        fetch_limit = limit if mode_filter == "all" else min(max(limit * 3, 120), 600)
+        rows = asyncio.run(get_android_history_records(since_id=since_id or 0, limit=fetch_limit))
 
         results = []
         for mid, data_str in rows:
@@ -1923,14 +1992,22 @@ def android_history():
                 role = item_data.get("role", "start")
                 is_user = (role == "end")
                 time_val = item_data.get("message_id") or mid
+                rec_mode = _infer_chat_record_mode(item_data)
+                rec_src = str(item_data.get("source") or "").strip().lower()
+                is_legacy_android = (
+                    rec_src == "android"
+                    or (isinstance(msg_obj, dict) and str((msg_obj.get("params") or {}).get("group_id", "")) == "222222")
+                )
+                if mode_filter == "private" and rec_mode != "private" and not is_legacy_android:
+                    continue
+                if mode_filter == "group" and rec_mode != "group":
+                    continue
 
                 text_content = ""
                 images = []
 
                 if isinstance(msg_obj, dict):
-                    raw_msg = msg_obj.get("params", {}).get("message", "")
-                    text_content = extract_onebot_text(raw_msg)
-                    images = extract_onebot_images(raw_msg)
+                    text_content, images = _extract_action_text_and_images(msg_obj)
                 elif isinstance(msg_obj, list):
                     text_content = extract_onebot_text(msg_obj)
                     images = extract_onebot_images(msg_obj)
@@ -1949,7 +2026,8 @@ def android_history():
                                 "text": p_seg,
                                 "images": p_imgs,
                                 "is_user": False,
-                                "time": int(time_val)
+                                "time": int(time_val),
+                                "chat_mode": rec_mode,
                             })
                     else:
                         results.append({
@@ -1958,10 +2036,14 @@ def android_history():
                             "text": text_content,
                             "images": images,
                             "is_user": is_user,
-                            "time": int(time_val)
+                            "time": int(time_val),
+                            "chat_mode": rec_mode,
                         })
             except Exception:
                 continue
+
+        if not since_id and len(results) > limit:
+            results = results[-limit:]
 
         return jsonify({"status": "ok", "messages": results})
     except Exception as e:
@@ -2038,9 +2120,14 @@ def android_ask():
     except Exception:
         timeout = 60.0
 
+    # Android 为主人个人专属客户端，默认走私聊通道以共享 QQ 私聊 RAG 记忆与上下文；
+    # 仅在显式传 chat_mode="group" 时才走兼容虚拟群 222222。
+    raw_chat_mode = str(data.get("chat_mode") or "private").strip().lower()
+    chat_mode = raw_chat_mode if raw_chat_mode in ("private", "group") else "private"
+
     msg_segments = []
-    at_bot = data.get("at_bot", True)
-    if at_bot:
+    at_bot = bool(data.get("at_bot", True)) if chat_mode == "group" else False
+    if chat_mode == "group" and at_bot:
         msg_segments.append({
             "type": "at",
             "data": {"qq": "1000000", "name": "Eridanus"}
@@ -2076,34 +2163,59 @@ def android_ask():
             "data": {"text": text}
         })
 
-    if len(msg_segments) <= (1 if at_bot else 0):
+    if not any(seg.get("type") != "at" for seg in msg_segments):
         return jsonify({"status": "error", "message": "Prompt is empty"}), 400
 
-    now_ms = int(time.time() * 1000)
-    event_payload = {
-        "self_id": 1000000,
-        "user_id": user_id,
-        "time": int(time.time()),
-        "message_id": now_ms,
-        "real_id": now_ms % 2147483647,
-        "message_seq": now_ms % 2147483647,
-        "message_type": "group",
-        "sender": {
+    now_ms = _next_chat_db_id()
+    if chat_mode == "private":
+        event_payload = {
+            "self_id": 1000000,
             "user_id": user_id,
-            "nickname": nickname,
-            "card": "",
-            "role": "member",
-            "title": ""
-        },
-        "raw_message": text,
-        "font": 14,
-        "sub_type": "normal",
-        "message": msg_segments,
-        "message_format": "array",
-        "post_type": "message",
-        "group_id": 222222,  # 虚拟 Android 群号
-        "adapter_source": "android"
-    }
+            "time": int(time.time()),
+            "message_id": now_ms,
+            "real_id": now_ms % 2147483647,
+            "message_seq": now_ms % 2147483647,
+            "message_type": "private",
+            "sender": {
+                "user_id": user_id,
+                "nickname": nickname,
+                "card": "",
+                "role": "member",
+                "title": ""
+            },
+            "raw_message": text,
+            "font": 14,
+            "sub_type": "friend",
+            "message": msg_segments,
+            "message_format": "array",
+            "post_type": "message",
+            "adapter_source": "android"
+        }
+    else:
+        event_payload = {
+            "self_id": 1000000,
+            "user_id": user_id,
+            "time": int(time.time()),
+            "message_id": now_ms,
+            "real_id": now_ms % 2147483647,
+            "message_seq": now_ms % 2147483647,
+            "message_type": "group",
+            "sender": {
+                "user_id": user_id,
+                "nickname": nickname,
+                "card": "",
+                "role": "member",
+                "title": ""
+            },
+            "raw_message": text,
+            "font": 14,
+            "sub_type": "normal",
+            "message": msg_segments,
+            "message_format": "array",
+            "post_type": "message",
+            "group_id": 222222,  # 兼容模式虚拟 Android 群号
+            "adapter_source": "android"
+        }
 
     # 记录该提问消息至数据库
     try:
@@ -2112,6 +2224,8 @@ def android_ask():
                 now_ms, json.dumps({
                     "role": "end",
                     "message_id": now_ms,
+                    "chat_mode": chat_mode,
+                    "source": "android",
                     "message": msg_segments
                 }, ensure_ascii=False)
             )
@@ -2150,7 +2264,8 @@ def android_ask():
             "images": final_images,
             "msg_id": final_msg_id,
             "message": "success",
-            "user_id": user_id
+            "user_id": user_id,
+            "chat_mode": chat_mode,
         })
     else:
         android_pending_events.pop(user_id, None)
@@ -2160,7 +2275,8 @@ def android_ask():
             "reply": "(Eridanus 生成回复超时，请检查 Bot 是否已连接到 Hub)",
             "images": [],
             "message": "timeout",
-            "user_id": user_id
+            "user_id": user_id,
+            "chat_mode": chat_mode,
         }), 504
 
 def websocket_authenticated():
@@ -2200,6 +2316,10 @@ def websocket_authenticated():
 
 @sock.route('/api/ws')
 def handle_websocket(ws):
+    return _handle_websocket_connection(ws)
+
+
+def _handle_websocket_connection(ws):
     global auth_info
     try:
         if not websocket_authenticated():
@@ -2272,34 +2392,52 @@ def handle_websocket(ws):
 
             # 1. 转发主程序 Eridanus 发出的 Action 指令至所有外部客户端（包括 TG）
             if isinstance(message, dict) and message.get("action") in valid_message_actions:
-                target_group_id = message.get("params", {}).get("group_id", 879886836)
+                action_name = str(message.get("action") or "").strip().lower()
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                action_src = str(message.get("adapter_source") or "").strip().lower()
+                is_private_action = action_name in _PRIVATE_MESSAGE_ACTIONS
+                raw_group_id = params.get("group_id")
+                raw_user_id = params.get("user_id")
+                is_telegram_action = (
+                    action_src == "telegram"
+                    or (raw_group_id is not None and str(raw_group_id).startswith("11111"))
+                    or (raw_user_id is not None and str(raw_user_id).startswith("11111"))
+                )
 
-                # 捕获发送给 Android 客户端 (group_id == 222222) 的消息
-                if target_group_id == 222222 or str(target_group_id) == "222222":
+                # 捕获发送给 Android 客户端的回复（同时支持私聊 adapter_source=="android" 与旧版虚拟群 222222）
+                uid_int = None
+                if raw_user_id is not None:
                     try:
-                        raw_msg = message.get("params", {}).get("message", "")
-                        extracted_text = extract_onebot_text(raw_msg)
-                        extracted_images = extract_onebot_images(raw_msg)
+                        uid_int = int(raw_user_id)
+                    except (TypeError, ValueError):
+                        uid_int = None
 
-                        # 记录历史并唤醒等待的客户端
+                is_android_reply = (
+                    action_name != "get_msg"
+                    and not is_telegram_action
+                    and (
+                        action_src == "android"
+                        or raw_group_id in (222222, "222222")
+                        or (
+                            is_private_action
+                            and not action_src
+                            and uid_int is not None
+                            and uid_int in android_pending_events
+                        )
+                    )
+                )
+                if is_android_reply:
+                    try:
+                        extracted_text, extracted_images = _extract_action_text_and_images(message)
+
                         if extracted_text or extracted_images:
-                            # 保存到持久化数据库
-                            try:
-                                asyncio.run(
-                                    update_msg(
-                                        time_now, json.dumps({
-                                            "role": "start",
-                                            "message_id": time_now,
-                                            "message": message
-                                        }, ensure_ascii=False)
-                                    )
-                                )
-                            except Exception as e_db:
-                                logger.warning(f"Android 存储消息失败: {e_db}")
-
-                            # 唤醒当前阻塞等待回复的 Android 客户端
-                            # 若为多段消息（含 ||），累计拼装给长轮询或即时推送
-                            for uid, ev in list(android_pending_events.items()):
+                            # 唤醒当前阻塞等待回复的 Android 客户端（支持多段 || 拼装）
+                            target_waiters = (
+                                [(uid_int, android_pending_events[uid_int])]
+                                if (uid_int is not None and uid_int in android_pending_events)
+                                else list(android_pending_events.items())
+                            )
+                            for uid, ev in target_waiters:
                                 curr_info = android_pending_responses.get(uid, {"reply": "", "images": []})
                                 curr_reply = curr_info.get("reply", "")
                                 if curr_reply and extracted_text:
@@ -2307,7 +2445,7 @@ def handle_websocket(ws):
                                 elif extracted_text:
                                     curr_reply = extracted_text
 
-                                curr_imgs = curr_info.get("images", [])
+                                curr_imgs = list(curr_info.get("images", []))
                                 for img in extracted_images:
                                     if img not in curr_imgs:
                                         curr_imgs.append(img)
@@ -2320,8 +2458,9 @@ def handle_websocket(ws):
                                 ev.set()
                     except Exception as e_resp:
                         logger.warning(f"处理 Android 响应失败: {e_resp}")
+
                 action_json = json.dumps(message, ensure_ascii=False)
-                # 广播给除发送端外的其它客户端（如 TelegramAdapter）
+                # 广播给除发送端外的其它客户端（如 WebUI / Live2D / TelegramAdapter）
                 for client in list(clients):
                     if client != ws:
                         try:
@@ -2329,19 +2468,36 @@ def handle_websocket(ws):
                         except Exception:
                             clients.discard(client)
 
-                # 如果是 WebUI 的本地群，则持久化消息（排除查询动作如 get_msg）
-                if target_group_id == 879886836 and message.get("action") != "get_msg":
+                # 统一持久化一次 WebUI / Live2D / Android 回包（排除 get_msg 与 Telegram），避免重复写库
+                should_persist = (
+                    action_name != "get_msg"
+                    and not is_telegram_action
+                    and (
+                        is_private_action
+                        or action_src in ("webui", "android")
+                        or raw_group_id in (879886836, "879886836", 222222, "222222")
+                    )
+                )
+                if should_persist:
                     is_update = True
-                    message_id = time_now
+                    db_msg_id = _next_chat_db_id()
+                    message_id = db_msg_id
                     role = 'start'
+                    persisted_mode = "private" if is_private_action else "group"
+                    persisted_source = (
+                        action_src
+                        or ("android" if raw_group_id in (222222, "222222") else "webui")
+                    )
                     try:
                         asyncio.run(
                             update_msg(
-                                time_now, json.dumps({
+                                db_msg_id, json.dumps({
                                     "role": role,
-                                    "message_id": message_id,
+                                    "message_id": db_msg_id,
+                                    "chat_mode": persisted_mode,
+                                    "source": persisted_source,
                                     "message": message
-                                })
+                                }, ensure_ascii=False)
                             )
                         )
                     except Exception as ex:
@@ -2357,11 +2513,11 @@ def handle_websocket(ws):
                         except Exception:
                             clients.discard(client)
 
-            # 3. WebUI / Live2D 前端发送的 Array 格式消息，按 chat_mode 包装为标准 OneBot v11 Private 或 Group 事件并注入
+            # 3. WebUI / Live2D 前端发送的 Array 格式消息，按 chat_mode（默认 private）包装为标准 OneBot v11 Private 或 Group 事件并注入
             elif isinstance(message, list):
                 is_update = True
-                message_id = time_now
-                chat_mode = "group"
+                message_id = _next_chat_db_id()
+                chat_mode = "private"
                 live2d_flag = False
                 copilot_flag = False
                 proactive_copilot_flag = False
@@ -2381,37 +2537,42 @@ def handle_websocket(ws):
                     if isinstance(message[0].get("copilot_window"), dict):
                         copilot_window = message[0].get("copilot_window")
                     del message[0]
+
+                priv_message = [
+                    seg for seg in message
+                    if not (isinstance(seg, dict) and seg.get("type") == "at" and str((seg.get("data") or {}).get("qq", "")) in ("1000000", "0"))
+                ]
                 role = 'end'
                 if not proactive_copilot_flag:
+                    db_msg_id = _next_chat_db_id()
                     try:
                         asyncio.run(
                             update_msg(
-                                time_now, json.dumps({
+                                db_msg_id, json.dumps({
                                     "role": role,
                                     "message_id": message_id,
-                                    "message": message
-                                })
+                                    "chat_mode": chat_mode,
+                                    "source": "webui",
+                                    "message": priv_message if chat_mode == "private" else message
+                                }, ensure_ascii=False)
                             )
                         )
                     except Exception as ex:
                         logger.warning(f"消息记录更新失败: {ex}")
 
+                effective_uid = _get_configured_master_id() or 111111111
                 if chat_mode == "private":
-                    # 私聊事件自动剥离群聊专用的 @Bot 占位段，并走 PrivateMessageEvent 与 QQ 私聊共享上下文
-                    priv_message = [
-                        seg for seg in message
-                        if not (isinstance(seg, dict) and seg.get("type") == "at" and str((seg.get("data") or {}).get("qq", "")) in ("1000000", "0"))
-                    ]
+                    # 私聊事件自动剥离群聊专用的 @Bot 占位段，并走 PrivateMessageEvent 与 QQ 私聊共享 RAG 记忆及上下文
                     onebot_event = {
                         'self_id': 1000000,
-                        'user_id': 111111111,
-                        'time': time_now,
+                        'user_id': effective_uid,
+                        'time': int(time.time()),
                         'message_id': message_id,
                         'real_id': 1253451396,
                         'message_seq': 1253451396,
                         'message_type': 'private',
                         'sender': {
-                            'user_id': 111111111,
+                            'user_id': effective_uid,
                             'nickname': '主人',
                             'card': '',
                             'role': 'member',
@@ -2431,14 +2592,14 @@ def handle_websocket(ws):
                 else:
                     onebot_event = {
                         'self_id': 1000000,
-                        'user_id': 111111111,
-                        'time': time_now,
+                        'user_id': effective_uid,
+                        'time': int(time.time()),
                         'message_id': message_id,
                         'real_id': 1253451396,
                         'message_seq': 1253451396,
                         'message_type': 'group',
                         'sender': {
-                            'user_id': 111111111,
+                            'user_id': effective_uid,
                             'nickname': '主人',
                             'card': '',
                             'role': 'member',

@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import os
 import sys
 import threading
@@ -31,6 +32,12 @@ from developTools.message.message_chain import MessageChain
 from developTools.message.message_components import MessageComponent, Text, Reply, Node, File
 from developTools.utils.cq_code_handler import parse_message_2processed_message
 from developTools.utils.logger import get_logger
+
+# 仅在副 Bot（DualBotManager -> WebSocketBot）发送动作时通过 ContextVar 传递来源平台（webui / android / telegram），
+# 供 WebUI Hub / TelegramAdapter / Live2D 精准区分私聊回包归属；主 Bot 真实 QQ 协议不受影响。
+_secondary_action_source: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "_secondary_action_source", default=None
+)
 
 
 # 引入 EventBus
@@ -940,6 +947,9 @@ class WebSocketBot:
 
         echo = str(uuid.uuid4())
         message = {"action": action, "params": params or {}, "echo": echo}
+        action_source = _secondary_action_source.get()
+        if action_source:
+            message["adapter_source"] = action_source
 
         loop = asyncio.get_running_loop()
         future = loop.create_future()

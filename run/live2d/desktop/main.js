@@ -17,6 +17,7 @@ function readRuntimeConfig() {
       motion_sound: true,
       suppress_model_media: true,
       key_triggers: true,
+      chat_mode: "private",
       copilot_chat: true,
       copilot_proactive: false,
       copilot_interval_sec: 45,

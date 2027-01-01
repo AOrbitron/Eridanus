@@ -832,7 +832,9 @@ def main(bot: ExtendBot, config: YAMLManager):
         if await handle_clear_command(event, is_group=False):
             return
 
-        if not config.core_reply.config.get("trigger", {}).get("private_trigger", True):
+        # WebUI / Live2D / Android 均为主人鉴权后的个人私聊通道，即使关闭外部 QQ 陌生人私聊触发也应放行
+        is_personal_secondary = getattr(event, "adapter_source", None) in ("webui", "android")
+        if not is_personal_secondary and not config.core_reply.config.get("trigger", {}).get("private_trigger", True):
             return
 
         pure_text, content = await extract_message_content(event, bot)

@@ -1865,6 +1865,7 @@ function connectWebui() {
 
 function handleWebuiFrame(t) {
   if (!t || typeof t !== "object") return;
+  if (t.action === "pong" || t.action === "ping") return;
   // 1. Live2D 实时动作/表情控制帧（来自 core_reply 工具调用）
   if (t.action === "live2d_control") {
     const p = t.params || {};
@@ -1879,6 +1880,11 @@ function handleWebuiFrame(t) {
   // 2. 兼容直接下发的 OneBot Action 帧（t.action）与历史包裹帧（t.message）
   const m = t.action ? t : t.message;
   if (!m || Array.isArray(m) || typeof m !== "object") return;
+  // 过滤 Telegram 与 Android 独立端的回包，避免桌面宠替其它端播报语音
+  const src = String(m.adapter_source || t.adapter_source || "").toLowerCase();
+  if (src === "telegram" || src === "android") return;
+  const params = m.params || {};
+  if (params.group_id !== undefined && params.group_id !== null && Number(params.group_id) !== 879886836) return;
   const segs = extractBotSegments(m);
   if (segs.length && !_isDuplicateBotFrame(m, segs)) renderBotSegments(segs);
 }

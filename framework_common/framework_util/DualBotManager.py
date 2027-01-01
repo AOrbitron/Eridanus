@@ -181,7 +181,11 @@ class DualBotManager:
 
     async def _send_via_secondary_bot(self, event: EventBase, components: list[Union[MessageComponent, str]],
                                       Quote: bool = False):
-        """通过副Bot发送消息"""
+        """通过副Bot发送消息（携带原始 adapter_source 供 Hub 精准回传私聊/群聊目标端）"""
+        from developTools.adapters.websocket_adapter import _secondary_action_source
+
+        src = str(getattr(event, "adapter_source", "") or "").strip().lower() or None
+        tok = _secondary_action_source.set(src)
         try:
             # 直接调用副Bot的send方法（如果副Bot也是ExtendBot类型，需要处理适配器逻辑）
             if isinstance(self.secondary_bot, ExtendBot):
@@ -193,6 +197,8 @@ class DualBotManager:
             # 发送失败时可以选择回退到主Bot发送
             self.primary_bot.logger.warning("副Bot发送失败，回退到主Bot发送")
             return await self.primary_bot.__class__.__bases__[0].send(self.primary_bot, event, components, Quote)
+        finally:
+            _secondary_action_source.reset(tok)
 
     async def start_both_bots(self):
         """启动两个Bot"""

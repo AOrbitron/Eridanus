@@ -218,7 +218,11 @@ class TelegramAdapter:
             return None
 
         tg_chat_id = None
-        if src == "telegram":
+        src_norm = str(src or "").strip().lower()
+        # 显式标记为 webui / android 等其它副 Bot 来源的回包（尤其是走私聊通道的 master_id），绝不误转发到 Telegram
+        if src_norm and src_norm != "telegram":
+            return None
+        if src_norm == "telegram":
             if group_id:
                 gid = int(group_id)
                 tg_chat_id = self.group_to_tg_chat.get(gid) or _decode_fallback(gid)

@@ -80,6 +80,46 @@ async def delete_all_msg():
         await db.commit()
         print("已清理WebUI的所有对话记录。")
 
+
+async def delete_msgs_by_mode(chat_mode: str) -> int:
+    """按对话模式（private / group）选择性清理聊天记录，返回删除条数"""
+    import json as _json
+
+    target_mode = str(chat_mode or "").strip().lower()
+    if target_mode not in ("private", "group"):
+        await delete_all_msg()
+        return -1
+
+    def _infer_mode(raw_str: str) -> str:
+        try:
+            obj = _json.loads(raw_str)
+        except Exception:
+            return "group"
+        if not isinstance(obj, dict):
+            return "group"
+        explicit = str(obj.get("chat_mode") or "").strip().lower()
+        if explicit in ("private", "group"):
+            return explicit
+        msg_obj = obj.get("message")
+        if isinstance(msg_obj, dict):
+            act = str(msg_obj.get("action") or "").strip().lower()
+            if act in ("send_private_msg", "send_private_forward_msg", "upload_private_file"):
+                return "private"
+            if act in ("send_group_msg", "send_group_forward_msg", "upload_group_file"):
+                return "group"
+        return "group"
+
+    deleted = 0
+    async with aiosqlite.connect(DATABASE_FILE) as db:
+        async with db.execute("SELECT msg_id, data FROM conversation_history") as cursor:
+            rows = await cursor.fetchall() or []
+        to_delete = [(mid,) for mid, data_str in rows if _infer_mode(data_str) == target_mode]
+        if to_delete:
+            await db.executemany("DELETE FROM conversation_history WHERE msg_id = ?", to_delete)
+            await db.commit()
+            deleted = len(to_delete)
+    return deleted
+
 async def get_file_storage(origin_url):
     async with aiosqlite.connect(DATABASE_FILE) as db:
         #按照msg_id（ms时间戳）降序排序，取第start到第end个
