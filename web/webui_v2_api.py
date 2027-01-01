@@ -4675,6 +4675,31 @@ def register_webui_v2_routes(
         except Exception as e:
             return jsonify({"error": f"获取 CLI 状态失败: {e}"}), 500
 
+    @app.route("/api/cli/default-model", methods=["POST"])
+    @auth_decorator
+    def api_cli_set_default_model():
+        body = request.get_json(silent=True) or {}
+        provider = str(body.get("provider") or "codex").strip().lower()
+        if provider not in ("codex", "claude"):
+            return jsonify({"error": "provider 仅支持 codex 或 claude"}), 400
+        model = str(body.get("model") or "").strip()
+        clear_overrides = bool(body.get("clear_session_overrides", True))
+        try:
+            rt = _get_cli_rt()
+            saved, cleared = rt.set_global_default_model(
+                provider,  # type: ignore[arg-type]
+                model,
+                clear_session_overrides=clear_overrides,
+            )
+            return jsonify({
+                "provider": provider,
+                "model": saved,
+                "cleared_overrides": cleared,
+                "message": f"已全局切换 {provider} 默认模型为 {saved or '跟随 CLI 默认'}",
+            })
+        except Exception as e:
+            return jsonify({"error": f"设置全局默认模型失败: {e}"}), 500
+
     @app.route("/api/cli/sessions", methods=["GET"])
     @auth_decorator
     def api_cli_sessions_list():

@@ -85,7 +85,7 @@ def _get_help_text(provider: Optional[str] = None) -> str:
         f"• 引用回复 Bot 的任意 CLI 消息：无需前缀，自动衔接该会话继续对话或纠偏\n"
         f"• {p_cmd} mode <auto|ask|readonly> ：切换权限档位（全自动 / 双向审批 / 只读）\n"
         f"• {p_cmd} cd <目录> ：切换工作目录（支持项目外任意路径）\n"
-        f"• {p_cmd} model [模型名] ：查看或切换模型（发 `default` 跟随 CLI 默认）\n"
+        f"• {p_cmd} model [模型名] ：查看或全局切换默认模型（跨群/私聊生效，发 `default` 恢复跟随 CLI 默认）\n"
         f"• {p_cmd} reload ：热重载 CLI 外部配置（CC Switch 切换后无需重启 Eridanus）\n"
         f"• {p_cmd} effort [档位] ：查看或切换思考深度（{' / '.join(allowed_efforts_for_provider(provider))} / default）\n"
         f"• {p_cmd} sessions / switch <序号或ID> ：查看与切换历史会话\n"
@@ -443,13 +443,15 @@ async def _dispatch_qq_turn(
         return
 
     mode_badge = {"full-auto": "全自动", "ask": "双向审批", "readonly": "只读"}.get(session.mode, session.mode)
+    eff_model = rt.resolve_effective_model(session)
+    model_badge = f" · {eff_model}" if eff_model else ""
     effort_badge = f" · 深度 {session.reasoning_effort}" if session.reasoning_effort else ""
     img_note = f"（含 {len(image_paths)} 张图）" if image_paths else ""
     cwd_short = os.path.basename(session.cwd) or session.cwd
     await _send_and_link(
         bot,
         event,
-        f"🚀 已启动 {session.provider.capitalize()} [{mode_badge}{effort_badge} · {cwd_short}]{img_note}，执行中可继续发消息中途纠偏…",
+        f"🚀 已启动 {session.provider.capitalize()} [{mode_badge}{model_badge}{effort_badge} · {cwd_short}]{img_note}，执行中可继续发消息中途纠偏…",
         session.session_id,
         channel_key,
     )
@@ -927,18 +929,31 @@ def main(bot, config):
             if sub_low in ("status", "状态"):
                 session = rt.store.get_active_session(channel_key, provider)  # type: ignore[arg-type]
                 attached_sid = rt.get_attached_session_id(channel_key)
+                global_model = rt.get_default_model(provider)  # type: ignore[arg-type]
                 if not session:
-                    await bot.send(event, f"【{provider.capitalize()} 状态】\n• 当前无存续会话（下次发送需求将自动创建）")
+                    model_hint = f"`{global_model}`（全局默认）" if global_model else "跟随 CLI 默认"
+                    await bot.send(
+                        event,
+                        f"【{provider.capitalize()} 状态】\n"
+                        f"• 当前无存续会话（下次发送需求将自动创建）\n"
+                        f"• 默认模型：{model_hint}",
+                    )
                     return
                 snap = rt.get_active_run_snapshot(session.session_id)
                 pending = rt.get_pending_interactions(session_id=session.session_id)
                 st_label = "等待你确认审批/输入" if pending else ("正在执行中" if snap else "空闲")
+                if session.model:
+                    model_label = f"{session.model}（当前会话覆盖）"
+                elif global_model:
+                    model_label = f"{global_model}（全局默认）"
+                else:
+                    model_label = "跟随 CLI 默认"
                 lines = [
                     f"【{provider.capitalize()} 会话状态】",
                     f"• 会话 ID：{session.session_id}（远端：{session.remote_session_id[:12] or '未建连'}）",
                     f"• 运行状态：{st_label}" + (f"（已运行 {_format_duration(snap['elapsed_sec'])}）" if snap else ""),
                     f"• 连续模式：{'已开启（发 /exit 退出）' if attached_sid == session.session_id else '未开启'}",
-                    f"• 权限档位：{session.mode} | 模型：{session.model or '默认'} | 思考深度：{session.reasoning_effort or '默认'}",
+                    f"• 权限档位：{session.mode} | 模型：{model_label} | 思考深度：{session.reasoning_effort or '默认'}",
                     f"• 工作目录：{session.cwd}",
                     f"• 累计轮次：{session.turn_count} 轮 | Token：{session.total_input_tokens + session.total_output_tokens:,}",
                 ]
@@ -1039,25 +1054,27 @@ def main(bot, config):
                     await bot.send(event, msg if ok else f"⚠️ {msg}")
                 return
 
-            # model [name]
+            # model [name] — 默认直接全局生效（跨群/私聊统一），可选 `model session <name>` 仅覆盖当前会话
             if sub_low == "model" or sub_low.startswith("model "):
                 arg = sub_text[5:].strip()
-                session = rt.get_or_create_channel_session(
-                    channel_key=channel_key,
-                    provider=provider,  # type: ignore[arg-type]
-                    owner_user_id=str(event.user_id),
-                    group_id=str(group_id) if group_id is not None else None,
-                    source="qq",
-                )
+                existing_session = rt.store.get_active_session(channel_key, provider)  # type: ignore[arg-type]
+
+                async def _reply_model_msg(msg_text: str):
+                    if existing_session:
+                        await _send_and_link(bot, event, msg_text, existing_session.session_id, channel_key)
+                    else:
+                        await bot.send(event, msg_text)
+
                 if arg.lower() in ("reload", "refresh", "重载", "刷新"):
                     ok, msg = await asyncio.to_thread(
                         rt.reload_backend,
                         provider,  # type: ignore[arg-type]
-                        session.session_id,
+                        existing_session.session_id if existing_session else None,
                         True,
                     )
-                    await _send_and_link(bot, event, msg if ok else f"⚠️ {msg}", session.session_id, channel_key)
+                    await _reply_model_msg(msg if ok else f"⚠️ {msg}")
                     return
+
                 if not arg:
                     extra = ""
                     cli_default_model = ""
@@ -1065,47 +1082,84 @@ def main(bot, config):
                         ms = await asyncio.to_thread(rt.codex.list_models)
                         cli_cfg = await asyncio.to_thread(rt.codex.get_cli_default_config)
                         cli_default_model = cli_cfg.get("model", "")
-                        # 如果外部配置变更后刚好重置了本会话的旧模型，重新读取最新会话状态
-                        fresh_sess = rt.store.get_session(session.session_id)
-                        if fresh_sess:
-                            session = fresh_sess
+                        if existing_session:
+                            fresh_sess = rt.store.get_session(existing_session.session_id)
+                            if fresh_sess:
+                                existing_session = fresh_sess
                         if ms:
                             extra = "\n可用模型：" + ", ".join(m["id"] for m in ms[:10])
-                    if session.model:
-                        if cli_default_model and session.model != cli_default_model:
-                            cur_line = (
-                                f"当前模型：`{session.model}`（会话固定覆盖；CLI 当前默认：`{cli_default_model}`）"
-                            )
-                        else:
-                            cur_line = f"当前模型：`{session.model}`"
+                    global_model = rt.get_default_model(provider)  # type: ignore[arg-type]
+                    if existing_session and existing_session.model:
+                        fallback_label = global_model or cli_default_model or "跟随 CLI 默认"
+                        cur_line = (
+                            f"当前会话模型：`{existing_session.model}`（单会话覆盖；全局默认：`{fallback_label}`）"
+                        )
+                    elif global_model:
+                        cli_note = (
+                            f"；CLI 原生默认：`{cli_default_model}`"
+                            if cli_default_model and cli_default_model != global_model
+                            else ""
+                        )
+                        cur_line = f"当前全局默认模型：`{global_model}`（全群/私聊生效{cli_note}）"
                     else:
                         cur_line = (
-                            f"当前模型：跟随 CLI 默认（`{cli_default_model}`）"
+                            f"当前全局默认模型：跟随 CLI 默认（`{cli_default_model}`）"
                             if cli_default_model
-                            else "当前模型：跟随 CLI 默认配置"
+                            else "当前全局默认模型：跟随 CLI 默认配置"
                         )
+                    await _reply_model_msg(
+                        f"{cur_line}{extra}\n"
+                        f"全局切换：`{matched_prefix} model <模型名>`（跨群/私聊生效，发 `default` 恢复跟随 CLI 默认，发 `reload` 热重载外部配置）"
+                    )
+                    return
+
+                # 可选语法：`/codex model session <模型名>` 仅覆盖当前会话，不动全局默认
+                arg_parts = arg.split(None, 1)
+                if len(arg_parts) == 2 and arg_parts[0].lower() in ("session", "local", "当前", "仅本群"):
+                    local_arg = arg_parts[1].strip()
+                    session = rt.get_or_create_channel_session(
+                        channel_key=channel_key,
+                        provider=provider,  # type: ignore[arg-type]
+                        owner_user_id=str(event.user_id),
+                        group_id=str(group_id) if group_id is not None else None,
+                        source="qq",
+                    )
+                    local_target = "" if local_arg.lower() in ("default", "默认", "reset") else local_arg
+                    rt.update_session_settings(session.session_id, model=local_target)
+                    eff_global = rt.get_default_model(provider)  # type: ignore[arg-type]
+                    fallback_desc = f"全局默认 `{eff_global}`" if eff_global else "全局/CLI 默认配置"
                     await _send_and_link(
                         bot,
                         event,
-                        f"{cur_line}{extra}\n切换：`{matched_prefix} model <模型名>`（发 `default` 跟随 CLI 默认，发 `reload` 热重载外部配置）",
+                        f"🧠 已仅对当前会话切换模型为：`{local_target or fallback_desc}`",
                         session.session_id,
                         channel_key,
                     )
                     return
+
+                # 默认行为：全局设置默认模型，并同步清除历史会话的旧单会话覆盖，跨群/私聊立即统一生效
                 target_model = "" if arg.lower() in ("default", "默认", "reset") else arg
-                rt.update_session_settings(session.session_id, model=target_model)
-                cli_hint = ""
-                if not target_model and provider == "codex":
-                    cli_m = (await asyncio.to_thread(rt.codex.get_cli_default_config)).get("model", "")
-                    if cli_m:
-                        cli_hint = f"（当前为 `{cli_m}`）"
-                await _send_and_link(
-                    bot,
-                    event,
-                    f"🧠 已切换模型为：`{target_model or '跟随 CLI 默认配置'}`{cli_hint}",
-                    session.session_id,
-                    channel_key,
+                saved_model, cleared = rt.set_global_default_model(
+                    provider,  # type: ignore[arg-type]
+                    target_model,
+                    clear_session_overrides=True,
                 )
+                if saved_model:
+                    sync_note = f"（已同步覆盖 {cleared} 个历史会话）" if cleared else ""
+                    await _reply_model_msg(
+                        f"🧠 已全局切换 {provider.capitalize()} 默认模型为：`{saved_model}`\n"
+                        f"• 对所有群聊、私聊及后续新建会话立即生效{sync_note}"
+                    )
+                else:
+                    cli_hint = ""
+                    if provider == "codex":
+                        cli_m = (await asyncio.to_thread(rt.codex.get_cli_default_config)).get("model", "")
+                        if cli_m:
+                            cli_hint = f"（当前为 `{cli_m}`）"
+                    await _reply_model_msg(
+                        f"🧠 已恢复 {provider.capitalize()} 全局模型为跟随 CLI 默认配置{cli_hint}\n"
+                        f"• 对所有群聊、私聊及后续新建会话立即生效"
+                    )
                 return
 
             # effort [level] / thinking / reasoning
@@ -1126,7 +1180,8 @@ def main(bot, config):
                     if provider == "codex":
                         ms = await asyncio.to_thread(rt.codex.list_models)
                         if ms:
-                            cur_m = next((m for m in ms if session.model and m["id"] == session.model), None) or next((m for m in ms if m.get("is_default")), None)
+                            eff_model = rt.resolve_effective_model(session)
+                            cur_m = next((m for m in ms if eff_model and m["id"] == eff_model), None) or next((m for m in ms if m.get("is_default")), None)
                             if cur_m and cur_m.get("supported_reasoning_efforts"):
                                 m_effs = [str(e.get("effort") or "") for e in cur_m["supported_reasoning_efforts"] if e.get("effort")]
                                 if m_effs:

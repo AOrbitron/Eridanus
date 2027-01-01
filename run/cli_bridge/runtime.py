@@ -282,6 +282,85 @@ class CLIBridgeRuntime:
         cfg = self._get_cfg()
         return normalize_mode(cfg.get("default_mode", "full-auto"), "full-auto")
 
+    def get_default_model(self, provider: ProviderType) -> str:
+        """
+        读取指定引擎的全局默认模型：
+        1. 若 config.yaml 中存在 default_models.<provider>，以配置中心/config.yaml 为单一事实源（含显式清空 ""）；
+        2. 兼容平铺键 default_<provider>_model / default_model；
+        3. 未挂载 YAMLManager 或旧配置尚未写入该键时，回退读取 SQLite cli_meta 持久化值。
+        """
+        prov = "claude" if str(provider).strip().lower() == "claude" else "codex"
+        cfg = self._get_cfg()
+        if isinstance(cfg, dict) and cfg:
+            dm = cfg.get("default_models")
+            if isinstance(dm, dict) and prov in dm:
+                return str(dm.get(prov) or "").strip()
+            flat_key = f"default_{prov}_model"
+            if flat_key in cfg:
+                return str(cfg.get(flat_key) or "").strip()
+            if prov == "codex" and "default_model" in cfg:
+                return str(cfg.get("default_model") or "").strip()
+        return str(self.store.get_meta(f"global_default_model:{prov}", "") or "").strip()
+
+    def set_global_default_model(
+        self,
+        provider: ProviderType,
+        model: str,
+        *,
+        clear_session_overrides: bool = True,
+    ) -> Tuple[str, int]:
+        """
+        设置指定引擎的全局默认模型，并持久化至 cli_meta 与 run/cli_bridge/config.yaml。
+        默认同时清除历史会话中遗留的单会话 model 覆盖，确保跨群/私聊/新旧会话立刻统一生效。
+        返回 (clean_model, cleared_session_count)。
+        """
+        prov: ProviderType = "claude" if str(provider).strip().lower() == "claude" else "codex"
+        clean_model = str(model or "").strip()
+
+        # 1. 写入 SQLite cli_meta（无 YAMLManager 或单元测试环境亦可持久化）
+        try:
+            self.store.set_meta(f"global_default_model:{prov}", clean_model)
+        except Exception as exc:
+            logger.warning(f"[CLI] 写入全局默认模型 cli_meta 失败: {exc}")
+
+        # 2. 同步写回 run/cli_bridge/config.yaml（保留注释，YAMLManager 内部防回环不触发插件重载）
+        try:
+            from framework_common.framework_util.yamlLoader import YAMLManager
+            ym = YAMLManager._instance
+            if ym is not None and hasattr(ym, "cli_bridge") and hasattr(ym.cli_bridge, "config"):
+                cfg_obj = ym.cli_bridge.config
+                if isinstance(cfg_obj, dict):
+                    dm = cfg_obj.get("default_models")
+                    if not isinstance(dm, dict):
+                        dm = {"codex": "", "claude": ""}
+                        cfg_obj["default_models"] = dm
+                    dm[prov] = clean_model
+                    ym.save_yaml("config", "cli_bridge")
+        except Exception as exc:
+            logger.warning(f"[CLI] 持久化全局默认模型到 config.yaml 失败（已回退 SQLite 保存）: {exc}")
+
+        cleared = 0
+        if clear_session_overrides:
+            try:
+                cleared = self.store.clear_all_session_models(prov)
+            except Exception as exc:
+                logger.warning(f"[CLI] 清理旧会话模型覆盖失败: {exc}")
+
+        logger.info(
+            f"[CLI] 已更新 {prov} 全局默认模型为 `{clean_model or '跟随 CLI 默认'}`"
+            + (f"（已同步清理 {cleared} 个旧会话单独覆盖）" if cleared else "")
+        )
+        self.emit("global", "default_model_updated", {
+            "provider": prov,
+            "model": clean_model,
+            "cleared_overrides": cleared,
+        })
+        return clean_model, cleared
+
+    def resolve_effective_model(self, session: SessionRecord) -> str:
+        """解析某会话本轮实际传入底层后端的模型（优先级：单会话覆盖 > 全局默认模型 > 空串跟随 CLI 原生默认）。"""
+        return (session.model or "").strip() or self.get_default_model(session.provider)
+
     def get_default_reasoning_effort(self, provider: Optional[str] = None) -> str:
         cfg = self._get_cfg()
         return normalize_effort(cfg.get("default_reasoning_effort", ""), provider=provider, default="")
@@ -659,6 +738,9 @@ class CLIBridgeRuntime:
                 cleared = self.store.reset_stale_models("codex", old_model)
             except Exception as exc:
                 logger.debug(f"[CLI] 清理旧默认模型会话失败: {exc}")
+            # 若 Eridanus 全局默认模型恰好也是被替换掉的旧模型，一并清除以跟随新外部配置
+            if self.get_default_model("codex") == old_model:
+                self.set_global_default_model("codex", "", clear_session_overrides=False)
         logger.info(
             f"[CLI] Codex 外部配置已热重载（{old_model or '默认'} -> {new_model or '默认'}），"
             f"已复位 {cleared} 个旧默认模型会话"
@@ -684,25 +766,36 @@ class CLIBridgeRuntime:
             models = self.codex.list_models()
             cli_cfg = self.codex.get_cli_default_config()
             eff_default = cli_cfg.get("model") or next((m["id"] for m in models if m.get("is_default")), "")
-            if session_id and reset_session_model:
-                self.update_session_settings(session_id, model="")
+            prev_global = self.get_default_model("codex")
+            if reset_session_model:
+                self.set_global_default_model("codex", "", clear_session_overrides=True)
+                if session_id:
+                    self.update_session_settings(session_id, model="")
             prov_tag = f"（提供方：{cli_cfg['model_provider']}）" if cli_cfg.get("model_provider") else ""
             avail = ", ".join(m["id"] for m in models[:8]) if models else (eff_default or "无")
+            cleared_note = f"（已清除原全局覆盖 `{prev_global}`，同步跟随 CLI 默认）" if (reset_session_model and prev_global) else "（全部会话已同步为跟随 CLI 默认）"
             return (
                 True,
                 f"🔄 已热重载 Codex 配置并重启常驻进程{prov_tag}\n"
-                f"• 当前默认模型：`{eff_default or '跟随 CLI 默认'}`（会话已同步为跟随默认）\n"
+                f"• 当前默认模型：`{eff_default or '跟随 CLI 默认'}`{cleared_note}\n"
                 f"• 可用模型：{avail}",
             )
-        if session_id and reset_session_model:
-            self.update_session_settings(session_id, model="")
-        return True, "🔄 Claude 每次执行均即时读取最新配置，已将当前会话复位为跟随 CLI 默认模型。"
+        prev_global = self.get_default_model("claude")
+        if reset_session_model:
+            self.set_global_default_model("claude", "", clear_session_overrides=True)
+            if session_id:
+                self.update_session_settings(session_id, model="")
+        cleared_note = f"（已清除原全局覆盖 `{prev_global}`）" if (reset_session_model and prev_global) else ""
+        return True, f"🔄 Claude 每次执行均即时读取最新配置，已将全部会话复位为跟随 CLI 默认模型{cleared_note}。"
 
     def probe_backends(self) -> Dict[str, Any]:
         codex_info = self.codex.probe_info()
         claude_info = self.claude.probe_info()
         codex_models = self.codex.list_models() if codex_info.get("available") else []
         codex_cli_cfg = self.codex.get_cli_default_config() if codex_info.get("available") else {}
+        global_codex_model = self.get_default_model("codex")
+        global_claude_model = self.get_default_model("claude")
+        cli_codex_default = codex_cli_cfg.get("model", "")
         with self._lock:
             active_count = sum(1 for r in self._active_runs.values() if r.future and not r.future.done())
             pending_count = sum(1 for inter, _, _ in self._interactions.values() if not inter.resolved)
@@ -710,14 +803,25 @@ class CLIBridgeRuntime:
             "codex": {
                 **codex_info,
                 "models": codex_models,
-                "default_model": codex_cli_cfg.get("model", ""),
+                "default_model": global_codex_model or cli_codex_default,
+                "global_default_model": global_codex_model,
+                "cli_default_model": cli_codex_default,
                 "model_provider": codex_cli_cfg.get("model_provider", ""),
                 "default_reasoning_effort": codex_cli_cfg.get("model_reasoning_effort", ""),
                 "effort_levels": list(CODEX_EFFORT_LEVELS),
             },
-            "claude": {**claude_info, "effort_levels": list(CLAUDE_EFFORT_LEVELS)},
+            "claude": {
+                **claude_info,
+                "default_model": global_claude_model,
+                "global_default_model": global_claude_model,
+                "effort_levels": list(CLAUDE_EFFORT_LEVELS),
+            },
             "default_cwd": self.get_default_cwd(),
             "default_mode": self.get_default_mode(),
+            "default_models": {
+                "codex": global_codex_model,
+                "claude": global_claude_model,
+            },
             "default_reasoning_effort": self.get_default_reasoning_effort(),
             "active_runs": active_count,
             "pending_interactions": pending_count,
@@ -1027,13 +1131,14 @@ class CLIBridgeRuntime:
                         if updated:
                             self.emit(session_id, "session_updated", {"session": updated.to_dict()})
 
+                    effective_model = self.resolve_effective_model(rec)
                     if rec.provider == "codex":
                         res = self.codex.run_turn(
                             session_id=session_id,
                             prompt=current_prompt,
                             cwd=rec.cwd,
                             mode=rec.mode,
-                            model=rec.model,
+                            model=effective_model,
                             reasoning_effort=rec.reasoning_effort,
                             remote_thread_id=rec.remote_session_id,
                             image_paths=current_imgs,
@@ -1050,7 +1155,7 @@ class CLIBridgeRuntime:
                             prompt=current_prompt,
                             cwd=rec.cwd,
                             mode=rec.mode,
-                            model=rec.model,
+                            model=effective_model,
                             reasoning_effort=rec.reasoning_effort,
                             remote_session_id=rec.remote_session_id,
                             image_paths=current_imgs,

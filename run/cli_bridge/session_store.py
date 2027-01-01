@@ -439,6 +439,49 @@ class CLISessionStore:
             finally:
                 conn.close()
 
+    def get_meta(self, key: str, default: str = "") -> str:
+        """读取持久化元数据键值（cli_meta 表）。"""
+        k = str(key or "").strip()
+        if not k:
+            return default
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute("SELECT value FROM cli_meta WHERE key=?", (k,)).fetchone()
+                return str(row["value"]) if row is not None else default
+            finally:
+                conn.close()
+
+    def set_meta(self, key: str, value: str) -> None:
+        """写入持久化元数据键值（cli_meta 表）。"""
+        k = str(key or "").strip()
+        if not k:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO cli_meta(key, value) VALUES (?, ?)",
+                    (k, str(value if value is not None else "")),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def clear_all_session_models(self, provider: ProviderType) -> int:
+        """清除指定引擎所有会话的独立模型覆盖，使全部群聊/私聊会话统一跟随全局默认模型。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE cli_sessions SET model='', updated_at=? WHERE provider=? AND model!=''",
+                    (time.time(), provider),
+                )
+                conn.commit()
+                return int(cur.rowcount or 0)
+            finally:
+                conn.close()
+
     def reset_stale_models(self, provider: ProviderType, stale_model: str) -> int:
         """当外部 CLI 默认配置切换（如 CC Switch）时，将曾被自动回填为旧默认模型的会话复位为跟随默认。"""
         target = (stale_model or "").strip()

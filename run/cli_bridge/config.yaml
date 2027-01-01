@@ -7,6 +7,12 @@ permission_level: 999
 # 默认权限档位：full-auto（全自动执行）| ask（危险命令/文件修改/追问双向审批）| readonly（只读分析）
 default_mode: "full-auto"
 
+# 全局默认模型（留空表示跟随底层 CLI 自身配置，如 ~/.codex/config.toml）
+# 在 QQ 发送 `/codex model <模型名>` 或 `/claude model <模型名>` 后会自动更新并跨群/私聊全局持久化生效
+default_models:
+  codex: ""
+  claude: ""
+
 # 默认思考深度（留空表示跟随底层 CLI 自身配置，如 ~/.codex/config.toml 中的 model_reasoning_effort）
 # Codex 可选：none | minimal | low | medium | high | xhigh；Claude 可选：low | medium | high | xhigh | max
 default_reasoning_effort: ""
